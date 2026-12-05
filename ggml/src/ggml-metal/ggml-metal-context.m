@@ -71,6 +71,10 @@ struct ggml_metal {
     // extra command buffers for things like getting, setting and copying tensors
     NSMutableArray * cmd_bufs_ext;
 
+    // Continuum fork: each chunk's recorded encoder calls, by chunk index, for the chunked commit (ggml-metal-replay.h)
+    ggml_metal_replay_t * chunk_replays;
+    int n_chunk_replays;
+
     // buffers to release after async Metal operations complete
     // if Metal released them, it would do so on a Metal-internal thread without an autorelease pool, which could cause leaks
     NSMutableArray * buf_refs;
@@ -199,8 +203,27 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     }
 }
 
+// Continuum fork: chunk i's stream for the chunked commit, made on its first use (ggml-metal-replay.h)
+static ggml_metal_replay_t ggml_metal_chunk_replay(ggml_metal_t ctx, int i) {
+    if (i >= ctx->n_chunk_replays) {
+        const int n = MAX(i + 1, 2*ctx->n_chunk_replays);
+        ctx->chunk_replays = realloc(ctx->chunk_replays, n*sizeof(ggml_metal_replay_t));
+        GGML_ASSERT(ctx->chunk_replays != NULL);
+        for (int j = ctx->n_chunk_replays; j < n; ++j) {
+            ctx->chunk_replays[j] = ggml_metal_replay_init();
+        }
+        ctx->n_chunk_replays = n;
+    }
+    return ctx->chunk_replays[i];
+}
+
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    for (int i = 0; i < ctx->n_chunk_replays; ++i) { // Continuum fork: the chunked commit's streams
+        ggml_metal_replay_free(ctx->chunk_replays[i]);
+    }
+    free(ctx->chunk_replays);
 
     for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) { // the main thread's buffer is the last of the MAX + 1
         if (ctx->cmd_bufs[i].obj) {
@@ -592,7 +615,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
 
-            for (int i0 = 0; i0 < gf->n_nodes; ) {
+            // Continuum fork: a graph handed back under the same uid encodes each chunk as it did the first time, so
+            // each chunk's first encode is recorded and later ones replay it (ggml-metal-replay.h)
+            const bool replayable = gf->uid != 0 && ctx->debug_graph == 0;
+
+            for (int i0 = 0, chunk = 0; i0 < gf->n_nodes; ++chunk) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
@@ -604,19 +631,37 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [cmd_buf retain];
                 [cmd_buf enqueue];
 
-                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
-                        ctx->use_concurrency, false, ctx->debug_graph);
+                ggml_metal_replay_t replay = ggml_metal_chunk_replay(ctx, chunk);
+                if (replayable && ggml_metal_replay_ready(replay, gf->uid, i0, i1)) {
+                    ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd_buf, ctx->use_concurrency);
+                    ggml_metal_replay_run(replay, enc);
+                    ggml_metal_encoder_end_encoding(enc);
+                    ggml_metal_encoder_free(enc);
+                } else {
+                    if (replayable) {
+                        ggml_metal_replay_record(replay, gf->uid, i0, i1);
+                    }
+                    bool encoded_all = true;
 
-                for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
-                    const int res = ggml_metal_op_encode(ctx_op, idx);
-                    if (res == 0) {
-                        break;
+                    ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
+                            ctx->use_concurrency, false, ctx->debug_graph);
+
+                    for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                        const int res = ggml_metal_op_encode(ctx_op, idx);
+                        if (res == 0) {
+                            encoded_all = false;
+                            break;
+                        }
+
+                        idx += res - 1;
                     }
 
-                    idx += res - 1;
-                }
+                    ggml_metal_op_free(ctx_op);
 
-                ggml_metal_op_free(ctx_op);
+                    if (replayable) {
+                        ggml_metal_replay_finish(replay, encoded_all);
+                    }
+                }
 
                 [cmd_buf commit];
 
