@@ -311,11 +311,22 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 return;
             }
         }
-        id<MTLCommandBuffer> timed[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
-        for (int cb_idx = 0; cb_idx <= n_cb; ++cb_idx) {
-            timed[cb_idx] = ctx->cmd_bufs[cb_idx].obj;
+        // Continuum fork: the chunked commit's buffers (and the step's own copies) are the extra list; the
+        // multi-thread path's are cmd_bufs. Whichever this step used is what its timing reads.
+        const int n_ext = (int) ctx->cmd_bufs_ext.count;
+        if (n_ext > 0) {
+            id<MTLCommandBuffer> * timed = (id<MTLCommandBuffer> *) alloca(n_ext * sizeof(id<MTLCommandBuffer>));
+            for (int i = 0; i < n_ext; ++i) {
+                timed[i] = ctx->cmd_bufs_ext[i];
+            }
+            ggml_metal_timing_completed(timed, n_ext);
+        } else {
+            id<MTLCommandBuffer> timed[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+            for (int cb_idx = 0; cb_idx <= n_cb; ++cb_idx) {
+                timed[cb_idx] = ctx->cmd_bufs[cb_idx].obj;
+            }
+            ggml_metal_timing_completed(timed, n_cb + 1);
         }
-        ggml_metal_timing_completed(timed, n_cb + 1);
     }
 
     // release any completed extra command buffers

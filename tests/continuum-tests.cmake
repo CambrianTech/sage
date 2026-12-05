@@ -63,6 +63,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # one decode serves minds wearing different adapters, each on her own rows (src/llama-adapter-seq.h): -m a model
     llama_build(test-seq-adapters.cpp)
     llama_build(test-output-ring.cpp)
+    # one mind's decode step on the Core's own context (whole window, her storage mapped): -m a model
+    llama_build(test-core-step.cpp)
     llama_build_and_test(test-server-tokens-range.cpp)
     target_include_directories(test-server-tokens-range PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     target_link_libraries(test-server-tokens-range PRIVATE server-context)
