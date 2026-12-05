@@ -56,6 +56,17 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
 
+// Continuum fork: how each command buffer of a reused graph was encoded, process-wide since start
+// (ggml-metal-replay.h). A replay skips the op layer; every other outcome names why it encoded op by op.
+struct ggml_metal_replay_counts {
+    uint64_t replayed;      // encoded by replaying the stream its graph recorded
+    uint64_t unrecorded;    // no finished stream yet: the graph's first compute, or the last encode stopped early
+    uint64_t other_graph;   // the command buffer's stream was another graph's, or another node range of it
+    uint64_t buffers_freed; // a Metal buffer was freed after the stream was recorded
+    uint64_t frees;         // Metal buffers freed
+};
+GGML_BACKEND_API struct ggml_metal_replay_counts ggml_backend_metal_replay_counts(void);
+
 #ifdef __cplusplus
 }
 #endif
