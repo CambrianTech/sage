@@ -13,6 +13,7 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <unistd.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -2586,6 +2587,23 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
     }
 }
 
+// Host memory [ptr, ptr + size) as a shared MTLBuffer, without a copy. Metal wraps only page-aligned
+// ranges (newBufferWithBytesNoCopy returns nil otherwise), so the view covers the enclosing whole pages
+// and *offs is where ptr sits inside it; a blit touches only [*offs, *offs + size), never the neighbouring
+// bytes on those pages. Only a non-shared buffer (a discrete GPU) comes here: the persona save copies a
+// mind's K/V into an interior pointer of its arena, which aborted every save on the Radeon Pro 560X
+// (GGML_ASSERT(buf_dst), IntelMac 2026-12-05), while test-backend-ops passed on page-aligned mallocs.
+static id<MTLBuffer> ggml_metal_host_view(id<MTLDevice> dev, const void * ptr, size_t size, size_t * offs) {
+    const uintptr_t page  = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t begin = (uintptr_t) ptr & ~(page - 1);
+    const uintptr_t end   = ((uintptr_t) ptr + size + page - 1) & ~(page - 1);
+    *offs = (uintptr_t) ptr - begin;
+    return [dev newBufferWithBytesNoCopy:(void *) begin
+                                  length:end - begin
+                                 options:MTLResourceStorageModeShared
+                             deallocator:nil];
+}
+
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     if (buf->is_shared) {
         memcpy((char *) tensor->data + offset, data, size);
@@ -2594,11 +2612,8 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
 
     @autoreleasepool {
         // src
-        void * data_ptr = (void *)(uintptr_t) data; // "const cast" the src data
-        id<MTLBuffer> buf_src = [buf->dev->mtl_device newBufferWithBytesNoCopy:data_ptr
-                                                               length:size
-                                                              options:MTLResourceStorageModeShared
-                                                          deallocator:nil];
+        size_t src_offs = 0;
+        id<MTLBuffer> buf_src = ggml_metal_host_view(buf->dev->mtl_device, data, size, &src_offs);
 
         GGML_ASSERT(buf_src);
 
@@ -2616,7 +2631,7 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
             [encoder copyFromBuffer:buf_src
-                       sourceOffset:0
+                       sourceOffset:src_offs
                            toBuffer:bid_dst.metal
                   destinationOffset:bid_dst.offs
                                size:size];
@@ -2654,10 +2669,8 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
         bid_src.offs += offset;
 
         // dst
-        id<MTLBuffer> buf_dst = [buf->dev->mtl_device newBufferWithBytesNoCopy:data
-                                                               length:size
-                                                              options:MTLResourceStorageModeShared
-                                                          deallocator:nil];
+        size_t dst_offs = 0;
+        id<MTLBuffer> buf_dst = ggml_metal_host_view(buf->dev->mtl_device, data, size, &dst_offs);
 
         GGML_ASSERT(buf_dst);
 
@@ -2669,7 +2682,7 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
             [encoder copyFromBuffer:bid_src.metal
                        sourceOffset:bid_src.offs
                            toBuffer:buf_dst
-                  destinationOffset:0
+                  destinationOffset:dst_offs
                                size:size];
 
             [encoder endEncoding];
@@ -2727,11 +2740,8 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
     }
 
     @autoreleasepool {
-        void * data_ptr = (void *) min_data;
-        id<MTLBuffer> buf_src = [buf->dev->mtl_device newBufferWithBytesNoCopy:data_ptr
-                                                               length:max_data - min_data
-                                                              options:MTLResourceStorageModeShared
-                                                          deallocator:nil];
+        size_t span_offs = 0;
+        id<MTLBuffer> buf_src = ggml_metal_host_view(buf->dev->mtl_device, (const void *) min_data, max_data - min_data, &span_offs);
 
         GGML_ASSERT(buf_src);
 
@@ -2751,7 +2761,7 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
                 bid_dst.offs += offsets[i];
 
                 [encoder copyFromBuffer:buf_src
-                           sourceOffset:(uintptr_t) data[i] - min_data
+                           sourceOffset:span_offs + ((uintptr_t) data[i] - min_data)
                                toBuffer:bid_dst.metal
                       destinationOffset:bid_dst.offs
                                    size:sizes[i]];
@@ -2785,10 +2795,8 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
     }
 
     @autoreleasepool {
-        id<MTLBuffer> buf_dst = [buf->dev->mtl_device newBufferWithBytesNoCopy:(void *) min_data
-                                                               length:max_data - min_data
-                                                              options:MTLResourceStorageModeShared
-                                                          deallocator:nil];
+        size_t span_offs = 0;
+        id<MTLBuffer> buf_dst = ggml_metal_host_view(buf->dev->mtl_device, (const void *) min_data, max_data - min_data, &span_offs);
 
         GGML_ASSERT(buf_dst);
 
@@ -2810,7 +2818,7 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
                 [encoder copyFromBuffer:bid_src.metal
                            sourceOffset:bid_src.offs
                                toBuffer:buf_dst
-                      destinationOffset:(uintptr_t) data[i] - min_data
+                      destinationOffset:span_offs + ((uintptr_t) data[i] - min_data)
                                    size:sizes[i]];
             }
 
