@@ -242,6 +242,10 @@ llama_pos llama_persona_checkpoint_pos(const llama_persona_checkpoint * checkpoi
     return checkpoint->blocks.taken ? checkpoint->blocks.pos : -1;
 }
 
+size_t llama_persona_routing_bytes(const llama_persona * persona) {
+    return persona->routing.bytes();
+}
+
 llama_persona_traffic_receipt llama_persona_last_move(const llama_persona * persona) {
     const auto & m = persona->blocks.moved;
     return { m.kv, m.rs, m.kept_rows, m.waited, m.move };
