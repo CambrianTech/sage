@@ -186,16 +186,30 @@ static llama_persona_identity identity_of(const llama_persona * persona) {
     return { persona->tokens->persona(), persona->tokens->epoch() };
 }
 
+// Her lived routing moves with her blocks (llama-routing-rows.h): out of the table at her save, into it at her load
+// or bind, only when the move itself succeeded.
 int32_t llama_persona_save(llama_context * ctx, llama_seq_id seq_id, llama_persona * persona) {
-    return (int32_t) ctx->persona_save(seq_id, persona->blocks, identity_of(persona));
+    const llama_persona_move moved = ctx->persona_save(seq_id, persona->blocks, identity_of(persona));
+    if (moved == llama_persona_move::done) {
+        persona->routing = ctx->routing_take(seq_id);
+    }
+    return (int32_t) moved;
 }
 
 int32_t llama_persona_load(llama_context * ctx, llama_seq_id seq_id, uint32_t stream, llama_persona * persona) {
-    return (int32_t) ctx->persona_load(seq_id, stream, persona->blocks, identity_of(persona));
+    const llama_persona_move moved = ctx->persona_load(seq_id, stream, persona->blocks, identity_of(persona));
+    if (moved == llama_persona_move::done) {
+        ctx->routing_give(seq_id, std::move(persona->routing));
+    }
+    return (int32_t) moved;
 }
 
 int32_t llama_persona_bind(llama_context * ctx, llama_seq_id seq_id, llama_persona * persona) {
-    return (int32_t) ctx->persona_bind(seq_id, persona->blocks, identity_of(persona));
+    const llama_persona_move moved = ctx->persona_bind(seq_id, persona->blocks, identity_of(persona));
+    if (moved == llama_persona_move::done) {
+        ctx->routing_give(seq_id, std::move(persona->routing));
+    }
+    return (int32_t) moved;
 }
 
 // Whose blocks these are, as stamped by the last completed save (false before any).

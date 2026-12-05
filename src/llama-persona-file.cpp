@@ -33,9 +33,13 @@
 namespace {
 
 constexpr uint32_t MAGIC   = 0x31425043; // "CPB1"
-// 2: the stop's generation, and where her attention rows are (in her attached storage, or in this record).
-// 1 is read as a record holding her rows with no generation: the one migration of minds a format-1 stop preserved.
-constexpr uint32_t VERSION = 2;
+// 3: her lived routing after her recurrent rows (llama-routing-rows.h), so a lesson after a restart replays what she lived.
+// 2: the stop's generation, and where her attention rows are (in her attached storage, or in this record); read as a
+// record with no routing, which it holds none of: the one migration of minds a format-2 stop preserved.
+// 1 is read as a record holding her rows with no generation and no routing.
+constexpr uint32_t VERSION = 3;
+// her routing's ids per position and layer at most: one per expert a row uses, and no model past 256 experts routes
+constexpr uint32_t MAX_USED = 256;
 constexpr uint8_t ROWS_IN_RECORD  = 0;
 constexpr uint8_t ROWS_IN_STORAGE = 1;
 // one occupied cell on disk: index (u32), position, 2D extension x and y (i32 each), whether her sequence holds it (u8)
@@ -271,6 +275,13 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
         w.rows(b.rs.r);
         w.rows(b.rs.s);
     }
+    // her lived routing: its flags (positions x layers), then ids per flag, each one transfer
+    const auto & routing = persona->routing;
+    const uint32_t n_used = routing.lived.empty() ? 0 : (uint32_t) (routing.ids.size() / routing.lived.size());
+    w.put<uint32_t>(n_used);
+    w.put<uint64_t>(routing.lived.size());
+    w.raw(routing.lived);
+    w.raw(routing.ids);
     return finish_write(b, w, tmp, path);
 }
 
@@ -286,7 +297,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     const auto mismatch = (int32_t) llama_persona_move::file_mismatch;
     const uint32_t magic = r.get<uint32_t>();
     const uint32_t version = r.get<uint32_t>();
-    if (!r.ok || magic != MAGIC || (version != VERSION && version != 1)) {
+    if (!r.ok || magic != MAGIC || version < 1 || version > VERSION) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     const uint64_t owner = r.get<uint64_t>();
@@ -307,7 +318,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     // format 2: this stop's record only, and where her rows are. A record whose rows are in storage binds only to attached
     // storage of exactly the bytes it names (her own file, mapped by the caller); one whose rows are here fills any storage.
     uint8_t rows_in = ROWS_IN_RECORD;
-    if (version == VERSION) {
+    if (version >= 2) {
         const uint64_t written_in = r.get<uint64_t>();
         rows_in = r.get<uint8_t>();
         const uint64_t storage_bytes = r.get<uint64_t>();
@@ -375,6 +386,21 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     if (!r.ok || (rs_here && (!r.rows(rs_r, r_bytes) || !r.rows(rs_s, s_bytes)))) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
+    // her lived routing (format 3), bounded by this stream before anything is allocated: at most a flag per cell and layer,
+    // and ids per flag at most MAX_USED, exactly the flags times what each row used
+    llama_routing_rows routing;
+    if (version >= 3) {
+        const uint32_t n_used = r.get<uint32_t>();
+        const uint64_t n_flags = r.get<uint64_t>();
+        // every layer is an attention or a recurrent one (a hybrid has both), so their counts bound the layers routed
+        const uint64_t most = (uint64_t) stream_cells * (uint64_t) (g.k_row.size() + g.r_bytes.size());
+        if (!r.ok || n_used > MAX_USED || n_flags > most || (n_flags > 0 && n_used == 0)) {
+            return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        }
+        if (!r.raw(routing.lived, (size_t) n_flags) || !r.raw(routing.ids, (size_t) n_flags * n_used)) {
+            return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        }
+    }
     // every check passed: commit. Her cells start from the empty, stream-sized object her preparation made.
     llama_kv_cells restored;
     restored.resize(stream_cells);
@@ -413,6 +439,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         b.rs.r.swap(rs_r);
         b.rs.s.swap(rs_s);
     }
+    persona->routing = std::move(routing);
     b.seq = seq;
     b.owned = true;
     b.owner = owner;

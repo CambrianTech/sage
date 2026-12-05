@@ -255,6 +255,8 @@ struct llama_context {
     void routing_capture_fit(uint32_t n_tokens); // grown before a larger graph is built
     void routing_queue(const llm_graph_result * res, const llama_ubatch & ubatch); // after a serving ubatch computes
     void routing_settle();                                                         // at synchronize
+    llama_routing_rows routing_take(llama_seq_id seq);                             // a mind saved out takes her rows
+    void routing_give(llama_seq_id seq, llama_routing_rows && rows);               // a mind bound in brings them
     void drop_reusable_graphs(); // no cached graph is reused across a change it cannot see
     void set_graph_slots(size_t n);    // each mind's decode graph kept across a switch (llama-graph-slots.cpp)
     size_t graph_slots_bytes() const;

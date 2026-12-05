@@ -15,6 +15,7 @@
 #include "llama.h"
 
 #include "../src/llama-context.h"
+#include "../src/llama-persona.h"
 
 #include <algorithm>
 #include <atomic>
@@ -717,15 +718,24 @@ int main(int argc, char ** argv) {
 
     // 9. what this catches (CONTINUUM-ENGINE 4.16, restore is the norm): a restart that drops a mind. Her saved blocks
     // written to a file and read into a fresh persona bind and continue byte-identically; a file read under another
-    // owner or another epoch of her is refused and leaves that persona as it was (it still binds nothing).
+    // owner or another epoch of her is refused and leaves that persona as it was (it still binds nothing). On a
+    // mixture-of-experts base her lived routing moves with her (llama-routing-rows.h): out of the table at her save,
+    // through her record, back at her bind; a fresh mind bound after her brings none of hers (the M5, 2026-12-05).
     {
+        const bool routes = llama_set_routing_capture(f.ctx, true) == LLAMA_ROUTING_CAPTURE_RECORDING;
         auto st = [](int32_t s) { return (llama_persona_move) s; };
         const std::string path = (std::filesystem::temp_directory_path() / "test-persona-blocks-a.cpb").string();
         llama_persona * saved = llama_persona_init(f.ctx, 0xA, 1);
         require(saved != nullptr, "a persona to save");
         llama_memory_clear(llama_get_memory(f.ctx), true);
         f.prompt(0, 1);
+        llama_synchronize(f.ctx);
+        const llama_routing_rows lived = f.ctx->lived_routing.seqs.empty() ? llama_routing_rows {} : f.ctx->lived_routing.seqs[0];
+        require(!routes || !lived.lived.empty(), "serving recorded her routing");
+        fprintf(stderr, "routing: capture %s, %zu flags and %zu ids moved with her\n", routes ? "recording" : "off (no experts)", lived.lived.size(), lived.ids.size());
         require_move(st(llama_persona_save(f.ctx, 0, saved)), llama_persona_move::done, "a saved");
+        require(f.ctx->lived_routing.seqs.empty() || f.ctx->lived_routing.seqs[0].lived.empty(), "her routing left the table with her");
+        require(saved->routing.ids == lived.ids && saved->routing.lived == lived.lived, "her routing is hers once saved");
         require_move(st(llama_persona_write_file(saved, path.c_str(), 7)), llama_persona_move::done, "a written to her file");
         // a second save to her fixed path replaces the first (Windows CRT rename refuses an existing destination)
         require_move(st(llama_persona_write_file(saved, path.c_str(), 7)), llama_persona_move::done, "a written again over her file");
@@ -771,7 +781,26 @@ int main(int argc, char ** argv) {
         std::remove(cut.c_str());
         llama_memory_clear(llama_get_memory(f.ctx), true);
         require_move(st(llama_persona_bind(f.ctx, 0, back)), llama_persona_move::done, "a bound from her file");
+        require(f.ctx->lived_routing.seqs[0].ids == lived.ids && f.ctx->lived_routing.seqs[0].lived == lived.lived,
+            "her routing came back through her record");
+        if (routes) {
+            require(llama_pin_lived_routing(f.ctx, 0, 0, f.n_prompt), "a lesson may replay what she lived before the restart");
+            llama_set_pinned_experts(f.ctx, 0, 0, 0, 0, 0, nullptr);
+        }
         f.require_continues("a continues after a restart from her file", 0, ref_a0);
+        {
+            llama_persona * fresh = llama_persona_init(f.ctx, 0xC, 1);
+            require(fresh != nullptr, "a fresh mind");
+            require_move(st(llama_persona_save(f.ctx, 0, back)), llama_persona_move::done, "a saved out again");
+            require_move(st(llama_persona_bind(f.ctx, 0, fresh)), llama_persona_move::done, "a fresh mind bound where she was");
+            require(f.ctx->lived_routing.seqs[0].lived.empty(), "the fresh mind holds none of her routing");
+            // her continuation added positions past `lived`: what she held before the restart is still the head of hers
+            require(back->routing.lived.size() >= lived.lived.size() &&
+                std::equal(lived.lived.begin(), lived.lived.end(), back->routing.lived.begin()), "hers stays with her while another mind serves");
+            llama_persona_free(fresh);
+            llama_memory_clear(llama_get_memory(f.ctx), true);
+        }
+        llama_set_routing_capture(f.ctx, false);
         llama_persona_free(other);
         llama_persona_free(stale);
         llama_persona_free(back);

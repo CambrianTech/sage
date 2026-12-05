@@ -295,6 +295,30 @@ void llama_context::routing_queue(const llm_graph_result * res, const llama_ubat
     lived_routing.host_us += ggml_time_us() - t0;
 }
 
+// Her rows leave the table with her: everything serving queued for them lands first, then the table's slot for `seq`
+// is empty until the next mind bound there brings hers.
+llama_routing_rows llama_context::routing_take(llama_seq_id seq) {
+    synchronize(); // queued routing lands at synchronize (routing_settle)
+    if (seq < 0 || (size_t) seq >= lived_routing.seqs.size()) {
+        return {};
+    }
+    llama_routing_rows rows = std::move(lived_routing.seqs[seq]);
+    lived_routing.seqs[seq] = {};
+    return rows;
+}
+
+void llama_context::routing_give(llama_seq_id seq, llama_routing_rows && rows) {
+    if (seq < 0) {
+        return;
+    }
+    synchronize(); // nothing queued for the previous mind may land over hers
+    if ((size_t) seq >= lived_routing.seqs.size()) {
+        lived_routing.seqs.resize((size_t) seq + 1);
+    }
+    lived_routing.seqs[seq] = std::move(rows);
+    rows = {};
+}
+
 void llama_context::routing_settle() {
     if (routing_used == 0) {
         return;
