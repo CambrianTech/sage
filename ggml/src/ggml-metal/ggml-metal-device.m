@@ -2003,7 +2003,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 default:
                     return false;
             }
-            return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
+            // the vec kernels (fewer than 20 queries: every decode step) use no simdgroup matrices; declining them on a
+            // device without (Intel and AMD GPUs in Macs, pre-Apple7) put every decode step's attention on the CPU when a
+            // graph builds the FA op itself, its K/V copied off the card each layer (IntelMac Radeon Pro 560X, 2026-12-05:
+            // continuum's core decoded a 4B at 1.7 tok/s vs 8.2 in llama-bench). Larger batches need simdgroup matrices.
+            return has_simdgroup_mm || ggml_metal_op_flash_attn_ext_use_vec(op);
         case GGML_OP_LIGHTNING_INDEXER:
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
                 return false;
