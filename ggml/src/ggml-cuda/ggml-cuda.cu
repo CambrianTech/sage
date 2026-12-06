@@ -4558,6 +4558,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_VIEW:
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
+            // metadata only: no kernel, and a leaf (NONE) has no src[0] (the 5090 2026-12-06 84e3c7a94: these fell
+            // into the unary check below and read a null src[0] at scheduler init)
+            return true;
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_SIN:
