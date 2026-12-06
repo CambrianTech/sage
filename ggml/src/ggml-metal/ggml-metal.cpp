@@ -739,9 +739,9 @@ void ggml_backend_metal_set_abort_callback(ggml_backend_t backend, ggml_abort_ca
 }
 
 // Continuum fork: ggml_backend_paced_columns_t for a Metal backend (ggml-metal-pace.h)
-static int64_t ggml_backend_metal_paced_columns(ggml_backend_t backend, size_t weight_bytes) {
+static int64_t ggml_backend_metal_paced_columns(ggml_backend_t backend, int64_t columns) {
     GGML_ASSERT(ggml_backend_is_metal(backend));
-    return ggml_metal_paced_columns((ggml_metal_t) backend->context, weight_bytes);
+    return ggml_metal_paced_columns((ggml_metal_t) backend->context, columns);
 }
 
 bool ggml_backend_metal_supports_family(ggml_backend_t backend, int family) {
