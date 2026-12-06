@@ -912,6 +912,10 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
     });
 }
 
+int64_t ggml_metal_paced_columns(ggml_metal_t ctx, size_t weight_bytes) {
+    return ctx->pace ? ggml_metal_pace_columns(ctx->pace, (double) weight_bytes) : 0;
+}
+
 void ggml_metal_set_abort_callback(ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data) {
     ctx->abort_callback = abort_callback;
     ctx->abort_callback_data = user_data;

@@ -151,6 +151,15 @@ struct ggml_metal_pace_chunk ggml_metal_pace_chunk_at(ggml_metal_pace_t pace, st
     return chunk;
 }
 
+int64_t ggml_metal_pace_columns(ggml_metal_pace_t pace, double weight_bytes) {
+    const double per_column = pace_rate(pace, GGML_OP_MUL_MAT) * weight_bytes;
+    if (per_column <= 0.0) {
+        return 1;
+    }
+    const double columns = PACE_CHUNK_SECONDS / per_column;
+    return columns < 1.0 ? 1 : (int64_t) columns;
+}
+
 void ggml_metal_pace_commit(ggml_metal_pace_t pace, id<MTLCommandBuffer> cmd_buf, struct ggml_metal_pace_chunk chunk) {
     if (pace->count == PACE_IN_FLIGHT) {
         pace_retire_oldest(pace);
