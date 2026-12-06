@@ -14,11 +14,12 @@ enum { PACE_IN_FLIGHT = 2 };
 static const double PACE_CHUNK_SECONDS = (1.0 / 60.0) / PACE_IN_FLIGHT;
 
 struct ggml_metal_pace {
-    id<MTLCommandBuffer> ring[PACE_IN_FLIGHT]; // committed and not yet measured, oldest at head
-    double               ring_units[PACE_IN_FLIGHT];
+    id<MTLCommandBuffer>         ring[PACE_IN_FLIGHT]; // committed and not yet measured, oldest at head
+    struct ggml_metal_pace_chunk ring_chunk[PACE_IN_FLIGHT];
     int                  head;
     int                  count;
     double               seconds_per_unit;     // from the latest finished chunk; 0 until one has finished
+    long                 over[GGML_OP_COUNT];  // chunks that ran past two frames, by heaviest op
 };
 
 ggml_metal_pace_t ggml_metal_pace_init(bool has_unified_memory, bool drives_display) {
@@ -32,10 +33,19 @@ static void pace_retire_oldest(ggml_metal_pace_t pace) {
     id<MTLCommandBuffer> cmd_buf = pace->ring[pace->head];
     [cmd_buf waitUntilCompleted];
     const double seconds = cmd_buf.GPUEndTime - cmd_buf.GPUStartTime;
-    const double units   = pace->ring_units[pace->head];
+    const struct ggml_metal_pace_chunk chunk = pace->ring_chunk[pace->head];
     // a failed buffer is reported by ggml_metal_synchronize; it measures nothing here
-    if (cmd_buf.status == MTLCommandBufferStatusCompleted && seconds > 0.0 && units > 0.0) {
-        pace->seconds_per_unit = seconds / units;
+    if (cmd_buf.status == MTLCommandBufferStatusCompleted && seconds > 0.0 && chunk.units > 0.0) {
+        const double estimated = chunk.units * pace->seconds_per_unit;
+        pace->seconds_per_unit = seconds / chunk.units;
+        if (seconds > 2.0 * PACE_IN_FLIGHT * PACE_CHUNK_SECONDS) {
+            const long n = ++pace->over[chunk.heaviest_op];
+            if ((n & (n - 1)) == 0) {
+                GGML_LOG_WARN("%s: a chunk of %d nodes led by %s held the display GPU %.0f ms (estimated %.0f ms); %ld such chunks\n",
+                        __func__, chunk.end - chunk.begin, ggml_op_name((enum ggml_op) chunk.heaviest_op), seconds * 1e3,
+                        estimated * 1e3, n);
+            }
+        }
     }
     [cmd_buf release];
     pace->ring[pace->head] = nil;
@@ -81,30 +91,35 @@ static double pace_units(const struct ggml_tensor * node) {
     }
 }
 
-int ggml_metal_pace_chunk_end(ggml_metal_pace_t pace, struct ggml_cgraph * gf, int i0, double * units) {
+struct ggml_metal_pace_chunk ggml_metal_pace_chunk_at(ggml_metal_pace_t pace, struct ggml_cgraph * gf, int i0) {
     const int n_nodes = ggml_graph_n_nodes(gf);
-    double chunk_units = 0.0;
-    int i1 = i0;
+    struct ggml_metal_pace_chunk chunk = { .begin = i0, .end = i0, .units = 0.0, .heaviest_op = GGML_OP_NONE };
+    double heaviest = -1.0;
     do {
-        const int group = ggml_metal_fusion_max(gf, i1);
-        const int end   = i1 + group < n_nodes ? i1 + group : n_nodes;
-        for (int j = i1; j < end; ++j) {
-            chunk_units += pace_units(ggml_graph_node(gf, j));
+        const int group = ggml_metal_fusion_max(gf, chunk.end);
+        const int end   = chunk.end + group < n_nodes ? chunk.end + group : n_nodes;
+        for (int j = chunk.end; j < end; ++j) {
+            const struct ggml_tensor * node = ggml_graph_node(gf, j);
+            const double u = pace_units(node);
+            chunk.units += u;
+            if (u > heaviest) {
+                heaviest = u;
+                chunk.heaviest_op = node->op;
+            }
         }
-        i1 += group;
+        chunk.end = end;
         // unmeasured, a chunk is one group: the first chunks to finish measure the rate for the rest
-    } while (i1 < n_nodes && pace->seconds_per_unit > 0.0 && chunk_units * pace->seconds_per_unit < PACE_CHUNK_SECONDS);
-    *units = chunk_units;
-    return i1 < n_nodes ? i1 : n_nodes;
+    } while (chunk.end < n_nodes && pace->seconds_per_unit > 0.0 && chunk.units * pace->seconds_per_unit < PACE_CHUNK_SECONDS);
+    return chunk;
 }
 
-void ggml_metal_pace_commit(ggml_metal_pace_t pace, id<MTLCommandBuffer> cmd_buf, double units) {
+void ggml_metal_pace_commit(ggml_metal_pace_t pace, id<MTLCommandBuffer> cmd_buf, struct ggml_metal_pace_chunk chunk) {
     if (pace->count == PACE_IN_FLIGHT) {
         pace_retire_oldest(pace);
     }
     [cmd_buf commit];
     const int tail = (pace->head + pace->count) % PACE_IN_FLIGHT;
     pace->ring[tail]       = [cmd_buf retain];
-    pace->ring_units[tail] = units;
+    pace->ring_chunk[tail] = chunk;
     pace->count++;
 }

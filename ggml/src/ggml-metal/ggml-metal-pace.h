@@ -29,13 +29,23 @@ typedef struct ggml_metal_pace * ggml_metal_pace_t;
 ggml_metal_pace_t ggml_metal_pace_init(bool has_unified_memory, bool drives_display);
 void              ggml_metal_pace_free(ggml_metal_pace_t pace);
 
-// The end of the chunk starting at node i0: whole fusable groups (a fusion cannot span two command buffers) until the
-// estimated GPU time reaches the chunk's share. *units receives the chunk's work units, for ggml_metal_pace_commit.
-int ggml_metal_pace_chunk_end(ggml_metal_pace_t pace, struct ggml_cgraph * gf, int i0, double * units);
+// A chunk of the graph: nodes [begin, end), its estimated work units, and its heaviest node's op (the one named when
+// the chunk runs past its share).
+struct ggml_metal_pace_chunk {
+    int    begin;
+    int    end;
+    double units;
+    int    heaviest_op; // enum ggml_op as int: this header stays free of ggml.h
+};
 
-// Commit an encoded chunk of the given work units: first waits until fewer than PACE_IN_FLIGHT chunks are unfinished,
-// measuring each finished chunk's GPU seconds per unit.
-void ggml_metal_pace_commit(ggml_metal_pace_t pace, id<MTLCommandBuffer> cmd_buf, double units);
+// The chunk starting at node i0: whole fusable groups (a fusion cannot span two command buffers) until the estimated GPU
+// time reaches the chunk's share.
+struct ggml_metal_pace_chunk ggml_metal_pace_chunk_at(ggml_metal_pace_t pace, struct ggml_cgraph * gf, int i0);
+
+// Commit an encoded chunk: first waits until fewer than PACE_IN_FLIGHT chunks are unfinished, measuring each finished
+// chunk's GPU seconds per unit. A chunk that ran past two frames is reported with its heaviest op (at 1, 2, 4, ...
+// such chunks per op): on a display GPU that is the desktop held for as long.
+void ggml_metal_pace_commit(ggml_metal_pace_t pace, id<MTLCommandBuffer> cmd_buf, struct ggml_metal_pace_chunk chunk);
 
 #ifdef __cplusplus
 }
