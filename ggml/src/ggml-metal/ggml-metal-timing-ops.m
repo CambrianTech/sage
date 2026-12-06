@@ -25,11 +25,13 @@ bool ggml_metal_timing_per_op(void) {
 }
 
 // Rolling sums by leading op, printed every REPORT_EVERY graphs.
-enum { REPORT_EVERY = 256 };
+enum { REPORT_EVERY = 64 };
 static double op_seconds[GGML_OP_COUNT];
 static long   op_kernels[GGML_OP_COUNT]; // command buffers that ran GPU work
 static long   op_nodes[GGML_OP_COUNT];   // kept graph nodes those covered (more than kernels where fused)
 static int    n_graphs;
+static double op_max[GGML_OP_COUNT];       // the longest kernel of the op since the last report
+static long long op_max_ne[GGML_OP_COUNT][2][4]; // that kernel's node and first source shapes (an attention's K: its cache length)
 
 static void report(void) {
     double total = 0.0;
@@ -47,6 +49,11 @@ static void report(void) {
         fprintf(stderr, "ggml_metal_timing:   %-18s %7.3f ms a graph (%5.1f%%), %6.1f kernels over %6.1f nodes, %7.2f us a kernel\n",
                 ggml_op_name((enum ggml_op) o), op_seconds[o] * 1000.0 / n_graphs, 100.0 * op_seconds[o] / total,
                 (double) op_kernels[o] / n_graphs, (double) op_nodes[o] / n_graphs, op_seconds[o] * 1e6 / op_kernels[o]);
+        fprintf(stderr, "ggml_metal_timing:   %-18s longest %8.3f ms at [%lld, %lld, %lld, %lld] from [%lld, %lld, %lld, %lld]\n",
+                ggml_op_name((enum ggml_op) o), op_max[o] * 1000.0,
+                op_max_ne[o][0][0], op_max_ne[o][0][1], op_max_ne[o][0][2], op_max_ne[o][0][3],
+                op_max_ne[o][1][0], op_max_ne[o][1][1], op_max_ne[o][1][2], op_max_ne[o][1][3]);
+        op_max[o] = 0.0;
         op_seconds[o] = 0.0;
         op_kernels[o] = 0;
         op_nodes[o]   = 0;
@@ -85,8 +92,19 @@ int ggml_metal_timing_run_per_op(struct ggml_metal_device * dev, struct ggml_cgr
             if (covered <= 0 || cmd_buf.status != MTLCommandBufferStatusCompleted) {
                 status = GGML_STATUS_FAILED;
             } else {
-                const enum ggml_op lead = ggml_graph_node(gf, kept[k])->op;
-                op_seconds[lead] += cmd_buf.GPUEndTime - cmd_buf.GPUStartTime;
+                const struct ggml_tensor * node = ggml_graph_node(gf, kept[k]);
+                const enum ggml_op lead = node->op;
+                const double seconds = cmd_buf.GPUEndTime - cmd_buf.GPUStartTime;
+                op_seconds[lead] += seconds;
+                if (seconds > op_max[lead]) {
+                    op_max[lead] = seconds;
+                    // an attention's K is its second source; anything else names its first
+                    const struct ggml_tensor * src = lead == GGML_OP_FLASH_ATTN_EXT ? node->src[1] : node->src[0];
+                    for (int d = 0; d < 4; ++d) {
+                        op_max_ne[lead][0][d] = node->ne[d];
+                        op_max_ne[lead][1][d] = src ? src->ne[d] : 0;
+                    }
+                }
                 op_kernels[lead] += 1;
                 op_nodes[lead]   += covered;
                 k += covered;
