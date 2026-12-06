@@ -1362,9 +1362,11 @@ ggml_metal_device_t ggml_metal_device_init(int device, int phys, int n_devices) 
                 dev->props.device_virt = phys == 0 ? device : 0;
 
 #if TARGET_OS_OSX
-                dev->props.is_integrated = dev->mtl_device.isLowPower;
+                dev->props.is_integrated  = dev->mtl_device.isLowPower;
+                dev->props.drives_display = !dev->mtl_device.isHeadless;
 #else
-                dev->props.is_integrated = false;
+                dev->props.is_integrated  = false;
+                dev->props.drives_display = true; // the device's own screen
 #endif
 
                 // SIMD-scoped reductions: Apple7+, and the Mac2 family (Intel and AMD GPUs in Macs) per Apple's
