@@ -35,6 +35,7 @@ struct ggml_metal_pace_chunk {
     int    begin;
     int    end;
     double units;
+    double estimated_seconds; // units times the rate this chunk was sized with
     int    heaviest_op; // enum ggml_op as int: this header stays free of ggml.h
 };
 
