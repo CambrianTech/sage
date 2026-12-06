@@ -604,9 +604,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
-                double units = 0.0;
+                struct ggml_metal_pace_chunk chunk = { 0 };
                 if (ctx->pace) {
-                    i1 = ggml_metal_pace_chunk_end(ctx->pace, gf, i0, &units);
+                    chunk = ggml_metal_pace_chunk_at(ctx->pace, gf, i0);
+                    i1    = chunk.end;
                 } else {
                     while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
                         i1 += ggml_metal_fusion_max(gf, i1);
@@ -633,7 +634,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ggml_metal_op_free(ctx_op);
 
                 if (ctx->pace) {
-                    ggml_metal_pace_commit(ctx->pace, cmd_buf, units);
+                    ggml_metal_pace_commit(ctx->pace, cmd_buf, chunk);
                 } else {
                     [cmd_buf commit];
                 }
