@@ -30,6 +30,7 @@ struct ggml_metal_pace {
     double               building_seconds[GGML_OP_COUNT]; // the chunk being sized: estimated seconds by op
     double               ring_seconds[PACE_IN_FLIGHT][GGML_OP_COUNT];
     long                 over[GGML_OP_COUNT];             // chunks that ran past two frames, by heaviest op
+    double               longest;                         // the longest chunk since the last ggml_metal_pace_columns
 };
 
 static double pace_rate(const struct ggml_metal_pace * pace, int op) {
@@ -62,6 +63,7 @@ static void pace_retire_oldest(ggml_metal_pace_t pace) {
         } else {
             pace->shared_rate = seconds / chunk.units; // the first chunks, sized unmeasured
         }
+        pace->longest = seconds > pace->longest ? seconds : pace->longest;
         if (seconds > 2.0 * PACE_IN_FLIGHT * PACE_CHUNK_SECONDS) {
             const long n = ++pace->over[chunk.heaviest_op];
             if ((n & (n - 1)) == 0) {
@@ -151,13 +153,16 @@ struct ggml_metal_pace_chunk ggml_metal_pace_chunk_at(ggml_metal_pace_t pace, st
     return chunk;
 }
 
-int64_t ggml_metal_pace_columns(ggml_metal_pace_t pace, double weight_bytes) {
-    const double per_column = pace_rate(pace, GGML_OP_MUL_MAT) * weight_bytes;
-    if (per_column <= 0.0) {
-        return 1;
+int64_t ggml_metal_pace_columns(ggml_metal_pace_t pace, int64_t columns) {
+    const double longest = pace->longest;
+    pace->longest = 0.0;
+    if (longest <= 0.0) {
+        return columns; // nothing finished since the last ask
     }
-    const double columns = PACE_CHUNK_SECONDS / per_column;
-    return columns < 1.0 ? 1 : (int64_t) columns;
+    // kernel time is linear in columns (per-op timing, IntelMac 12-06): scale to the share, at most doubling per ask
+    const double  scaled = (double) columns * PACE_CHUNK_SECONDS / longest;
+    const int64_t next   = scaled > 2.0 * (double) columns ? 2 * columns : (int64_t) scaled;
+    return next < 1 ? 1 : next;
 }
 
 void ggml_metal_pace_commit(ggml_metal_pace_t pace, id<MTLCommandBuffer> cmd_buf, struct ggml_metal_pace_chunk chunk) {
