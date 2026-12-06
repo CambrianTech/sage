@@ -2353,7 +2353,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_paced(output_all), embd_all); // Continuum: llama-context-paced.cpp
         if (!mctx) {
             return -2;
         }

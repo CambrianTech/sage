@@ -28,6 +28,7 @@ set(LLAMA_CORE_SOURCES
     llama-context-opt-measure.cpp
     llama-context-learn.cpp
     llama-context-learn-tiles.cpp
+    llama-context-paced.cpp
     llama-context-lesson.cpp
     llama-walk.cpp
     llama-lived-routing.cpp
