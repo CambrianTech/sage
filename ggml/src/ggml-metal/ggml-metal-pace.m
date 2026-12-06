@@ -61,8 +61,9 @@ static void pace_retire_oldest(ggml_metal_pace_t pace) {
         if (seconds > 2.0 * PACE_IN_FLIGHT * PACE_CHUNK_SECONDS) {
             const long n = ++pace->over[chunk.heaviest_op];
             if ((n & (n - 1)) == 0) {
-                GGML_LOG_WARN("%s: a chunk of %d nodes led by %s held the display GPU %.0f ms (estimated %.0f ms); %ld such chunks\n",
-                        __func__, chunk.end - chunk.begin, ggml_op_name((enum ggml_op) chunk.heaviest_op), seconds * 1e3,
+                GGML_LOG_WARN("%s: a chunk of %d nodes led by %s [%lld, %lld, %lld, %lld] held the display GPU %.0f ms (estimated %.0f ms); %ld such chunks\n",
+                        __func__, chunk.end - chunk.begin, ggml_op_name((enum ggml_op) chunk.heaviest_op),
+                        chunk.heaviest_ne[0], chunk.heaviest_ne[1], chunk.heaviest_ne[2], chunk.heaviest_ne[3], seconds * 1e3,
                         chunk.estimated_seconds * 1e3, n);
             }
         }
@@ -135,6 +136,9 @@ struct ggml_metal_pace_chunk ggml_metal_pace_chunk_at(ggml_metal_pace_t pace, st
             if (e > heaviest) {
                 heaviest = e;
                 chunk.heaviest_op = node->op;
+                for (int d = 0; d < 4; ++d) {
+                    chunk.heaviest_ne[d] = node->ne[d];
+                }
             }
         }
         chunk.end = end;
