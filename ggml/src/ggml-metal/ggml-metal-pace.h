@@ -44,11 +44,13 @@ struct ggml_metal_pace_chunk {
 // time reaches the chunk's share.
 struct ggml_metal_pace_chunk ggml_metal_pace_chunk_at(ggml_metal_pace_t pace, struct ggml_cgraph * gf, int i0);
 
-// How many columns one matrix multiply over `weight_bytes` of weights may take so that its kernel, which no chunk can
-// split, fits a chunk's share: from the measured MUL_MAT rate, at least 1, and 1 while unmeasured (the first graphs then
-// measure it). The caller sizes its micro-batch by it: on the Radeon a 16-column matmul was one 30 ms kernel, the
-// desktop's wait p90 63 ms; at 4 columns 19 ms (IntelMac, 2026-12-06).
-int64_t ggml_metal_pace_columns(ggml_metal_pace_t pace, double weight_bytes);
+// The columns (tokens) the next micro-batch may take, from the longest chunk measured since the last ask, when the
+// graphs since then ran at `columns`. No chunk splits one kernel, and a matrix multiply's kernel grows with its columns:
+// on the Radeon a 16-column matmul was one 30 ms kernel and the desktop waited 63 ms at p90; at 4 columns 19 ms
+// (IntelMac, 2026-12-06). Controlled both ways on what was measured, never on an estimate (a per-op rate learned from
+// mixed chunks still read a 16-column chunk at 8 ms that ran 40, desktop p90 35 ms): scaled to the share in proportion,
+// since kernel time is linear in columns, at most doubling per ask. Every ask starts a new measurement.
+int64_t ggml_metal_pace_columns(ggml_metal_pace_t pace, int64_t columns);
 
 // Commit an encoded chunk: first waits until fewer than PACE_IN_FLIGHT chunks are unfinished, measuring each finished
 // chunk's GPU seconds per unit. A chunk that ran past two frames is reported with its heaviest op (at 1, 2, 4, ...
