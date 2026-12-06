@@ -1756,7 +1756,7 @@ int main(int argc, char ** argv) {
         lopt.adapter        = adapter;
         // a reply learning in tiles walks exactly (UNIFIED-PAGING.md, "A long reply learns in tiles")
         // a reply past one ubatch learns only through the exact walk (llama_opt_learn refuses it otherwise)
-        lopt.walk_exact     = getenv("WALK_LIVE_TILES") != nullptr || getenv("WALK_LIVE_EXACT_ONLY") != nullptr
+        lopt.walk_exact     = getenv("WALK_LIVE_TILES") != nullptr || getenv("WALK_LIVE_WINDOWS") != nullptr || getenv("WALK_LIVE_EXACT_ONLY") != nullptr
                            || getenv("WALK_LIVE_GRAPH_SMALL_UBATCH") != nullptr || getenv("WALK_LIVE_SMALL_RESTORE_BATCH") != nullptr;
         lopt.static_admission = [](ggml_backend_buffer_type_t, const char *, size_t, void * data) {
             ++static_cast<admission_counts *>(data)->statics;
@@ -1895,7 +1895,7 @@ int main(int argc, char ** argv) {
             decode_span(ctx, 0, tokens.data(), 0, r0);
             decode_span(ctx, 2, neighbour, 0, 200);
         }
-        ggml_opt_result_t tile_result = (getenv("WALK_LIVE_TILES") || getenv("WALK_LIVE_LOSS")) ? ggml_opt_result_init() : nullptr; // diagnostic: the learned loss
+        ggml_opt_result_t tile_result = (getenv("WALK_LIVE_TILES") || getenv("WALK_LIVE_WINDOWS") || getenv("WALK_LIVE_LOSS")) ? ggml_opt_result_init() : nullptr; // diagnostic: the learned loss
         GGML_ASSERT(llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, tile_result));
         // What this catches (Codex on the join): tiles that lose the gradient a later token carries into the
         // earlier ones, a walk that disturbs her neighbour between its steps, or a restore that is not her served
@@ -1907,6 +1907,21 @@ int main(int argc, char ** argv) {
         // from a stride checkpoint to each tile (Codex: that replay must still be one tile per unit)
         if (getenv("WALK_LIVE_HOST_BUDGET")) { llama_opt_set_walk_host_budget(ctx, (size_t) atoll(getenv("WALK_LIVE_HOST_BUDGET"))); }
         if (getenv("WALK_LIVE_TILES")) { GGML_ASSERT(llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8) == streams); }
+        // What this catches (MIND-PARTS 8c, "the lesson plans its windows by logic"): uneven windows ending where the
+        // lesson's structure ends lose the exact step. WALK_LIVE_WINDOWS="e1,e2,...": reply rows, ascending, where each
+        // window ends (the last = the reply's rows); the step, her cache and the neighbour must match as for tiles.
+        if (const char * env = getenv("WALK_LIVE_WINDOWS")) {
+            std::vector<uint32_t> ends;
+            for (const char * p = env; *p; ) {
+                ends.push_back((uint32_t) strtoul(p, const_cast<char **>(&p), 10));
+                if (*p == ',') { ++p; }
+            }
+            const bool windowed = llama_opt_learn_windows(ctx, ends.data(), (uint32_t) ends.size());
+            if (windowed != streams) {
+                fprintf(stderr, "FAILED: windows %s: %s\n", windowed ? "accepted" : "refused", llama_opt_failure(ctx));
+            }
+            GGML_ASSERT(windowed == streams);
+        }
         // Diagnostic: change only scheduling boundaries, not the served graph/window
         // or the independent whole-reply gradient oracle. No production chunk policy.
         if (getenv("WALK_LIVE_SMALL_CHUNKS")) {

@@ -2410,6 +2410,9 @@ extern "C" {
     // for the whole reply. Call after begin, before the first step; the optimizer must walk exactly. Steps go
     // through llama_opt_learn_step; restoration follows as for any reply.
     LLAMA_API bool llama_opt_learn_tile(struct llama_context * ctx, uint32_t tile);
+    // Continuum (MIND-PARTS.md 8c): the same walk over a lesson's planned windows instead of equal tiles: `ends` are the
+    // reply rows, ascending, where each window ends (the last = the reply's n). Exact whatever the windows.
+    LLAMA_API bool llama_opt_learn_windows(struct llama_context * ctx, const uint32_t * ends, uint32_t n_ends);
     // What the last tiled step did: the rows it decoded (a span tile, a forward tile, the rows its train decodes) and
     // the rows it trained. The lane's measure of one unit's work, and the proof no unit does more than its tile.
     struct llama_opt_learn_unit { uint32_t decoded; uint32_t trained; };

@@ -64,6 +64,40 @@ struct llama_context::opt_tiles {
 void llama_context::opt_tiles_free::operator()(opt_tiles * tiles) const { delete tiles; }
 
 bool llama_context::opt_learn_tile(uint32_t tile) {
+    return opt_learn_tiled(tile, {});
+}
+
+// A lesson's planned windows (MIND-PARTS.md 8c: "the lesson plans its windows by logic"): `ends` are the reply rows,
+// ascending, where each window ends, the last the reply's length. The walk is the tile walk's, with each window one
+// unit's chunk: the gradient is exact whatever the windows (test-walk-exact), only their count and size change.
+bool llama_context::opt_learn_windows(const uint32_t * ends, uint32_t n_ends) {
+    if (!opt_reply || ends == nullptr || n_ends == 0) {
+        opt_fail("llama_opt_learn_windows: begin a reply first, and give at least one window");
+        return false;
+    }
+    const auto & s = *opt_reply;
+    std::vector<uint32_t> edges;
+    edges.reserve(n_ends);
+    uint32_t widest = 0, from = 0;
+    for (uint32_t i = 0; i < n_ends; ++i) {
+        if (ends[i] <= from) {
+            opt_fail("llama_opt_learn_windows: window ends must rise (window " + std::to_string(i) + " ends at "
+                + std::to_string(ends[i]) + ", after " + std::to_string(from) + ")");
+            return false;
+        }
+        widest = std::max(widest, ends[i] - from);
+        from = ends[i];
+        edges.push_back((uint32_t) s.prefix + ends[i]);
+    }
+    if ((int32_t) from != s.n_train) {
+        opt_fail("llama_opt_learn_windows: the last window ends at " + std::to_string(from) + ", the reply has "
+            + std::to_string(s.n_train) + " rows");
+        return false;
+    }
+    return opt_learn_tiled(widest, std::move(edges));
+}
+
+bool llama_context::opt_learn_tiled(uint32_t tile, std::vector<uint32_t> edges) {
     if (!opt_reply || opt_reply->restoring || opt_reply->cursor != 0 || opt_reply->graph_nodes != 0 || opt_reply->tiles) {
         opt_fail("llama_opt_learn_tile: call it once, after begin and before the first step");
         return false;
@@ -92,6 +126,9 @@ bool llama_context::opt_learn_tile(uint32_t tile) {
     }
     auto tiles = std::unique_ptr<opt_tiles, opt_tiles_free>(new opt_tiles(*this, s, tile));
     opt_walk & walk = tiles->walk;
+    if (!edges.empty()) {
+        walk.plan = llama_walk_plan::of(tiles->labels, walk.n_ctx, tile, edges);
+    }
     if (walk.plan.last_label < 0) {
         opt_fail("llama_opt_learn_tile: the reply has no labelled row");
         return false;
@@ -316,5 +353,8 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
 }
 
 bool llama_opt_learn_tile(llama_context * ctx, uint32_t tile) { return ctx && ctx->opt_learn_tile(tile); }
+bool llama_opt_learn_windows(llama_context * ctx, const uint32_t * ends, uint32_t n_ends) {
+    return ctx && ctx->opt_learn_windows(ends, n_ends);
+}
 
 llama_opt_learn_unit llama_opt_learn_last_unit(const llama_context * ctx) { return ctx ? ctx->opt_last_unit : llama_opt_learn_unit{0, 0}; }

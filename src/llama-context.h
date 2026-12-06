@@ -370,6 +370,8 @@ struct llama_context {
     bool opt_lesson_admits(int64_t n_labels) const;
     void opt_lesson_evaluated(int64_t n_labels);
     bool opt_learn_tile(uint32_t tile);
+    bool opt_learn_windows(const uint32_t * ends, uint32_t n_ends);
+    bool opt_learn_tiled(uint32_t tile, std::vector<uint32_t> edges);
     bool opt_tiles_past_ubatch();
     bool opt_tiles_admit(const llama_token * labels, int32_t n);
     llama_opt_learn_status opt_tiles_step();

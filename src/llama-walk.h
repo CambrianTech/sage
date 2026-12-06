@@ -48,7 +48,10 @@ struct llama_walk_plan {
     uint32_t n_labels   = 0;
     int64_t  first      = -1;    // the exact walk's period end: the chunk its reverse pass trains last
 
-    static llama_walk_plan of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch);
+    // `edges`: positions, ascending, where a chunk must end (a lesson's planned windows); a chunk also ends every
+    // n_batch positions and where a run ends. Empty: cut every n_batch only.
+    static llama_walk_plan of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch,
+            const std::vector<uint32_t> & edges = {});
 
     // positions [begin, end) of a run, and the longest run's length (what the exact walk's K/V
     // gradient holds: a run's, never the window's)

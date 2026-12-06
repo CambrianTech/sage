@@ -8,7 +8,8 @@
 
 #include <algorithm>
 
-llama_walk_plan llama_walk_plan::of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch) {
+llama_walk_plan llama_walk_plan::of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch,
+        const std::vector<uint32_t> & edges) {
     GGML_ASSERT(n_batch > 0 && labels.size() >= n_ctx);
     llama_walk_plan plan;
     for (int64_t i = (int64_t) n_ctx - 1; i >= 0; --i) {
@@ -24,8 +25,13 @@ llama_walk_plan llama_walk_plan::of(const std::vector<llama_token> & labels, uin
             ++end;
         }
         const size_t j0 = plan.chunks.size();
-        for (uint32_t c0 = p; c0 < end; c0 += n_batch) {
-            const uint32_t n = std::min(c0 + n_batch, end) - c0;
+        for (uint32_t c0 = p, n = 0; c0 < end; c0 += n) {
+            uint32_t to = std::min(c0 + n_batch, end);
+            const auto edge = std::upper_bound(edges.begin(), edges.end(), c0);
+            if (edge != edges.end() && *edge < to) {
+                to = *edge;
+            }
+            n = to - c0;
             plan.chunks.push_back({ c0, n, labelled ? n : 0 });
             plan.n_labels += labelled ? n : 0;
         }
