@@ -37,6 +37,7 @@ struct ggml_metal_pace_chunk {
     double units;
     double estimated_seconds; // units times the rate this chunk was sized with
     int    heaviest_op; // enum ggml_op as int: this header stays free of ggml.h
+    long long heaviest_ne[4]; // that node's shape, named in the report with its op
 };
 
 // The chunk starting at node i0: whole fusable groups (a fusion cannot span two command buffers) until the estimated GPU
