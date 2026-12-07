@@ -1,0 +1,5 @@
+# llama-switch-bench: a switch between two minds, the Core today vs one shared cell pool (Continuum fork)
+set(TARGET llama-switch-bench)
+add_executable(${TARGET} switch-bench.cpp)
+target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
