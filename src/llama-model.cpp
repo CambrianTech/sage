@@ -18,6 +18,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-weights-view.h"
 
 #include "llama.h"
 #include "models/models.h"
@@ -1857,6 +1858,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 break;
             }
         }
+    }
+
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && !llama_weights_viewed(devices, n_gpu_layers)) {
+        ml.use_mmap = false;
     }
 
     // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
