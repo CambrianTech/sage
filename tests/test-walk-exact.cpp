@@ -34,6 +34,7 @@
 #include <string>
 #include <chrono>
 #include <vector>
+#include <memory>
 #include <functional>
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -1282,8 +1283,6 @@ static void sum_cost_row(const llama_adapter_lora *, const char *, const char *,
 
 static int tile_cost_gate(const common_params & params, llama_model * model, const std::string & init,
                           const std::vector<llama_token> & tokens, const char * tiles) {
-    std::vector<uint8_t> all(g_window + 1, 1);
-    all[0] = 0;
     int failed = 0;
     bool measured = false;
     printf("  window  tile  cost MiB  actual MiB  cost/actual  walk host cost MiB  walk host actual MiB\n");
@@ -1295,29 +1294,57 @@ static int tile_cost_gate(const common_params & params, llama_model * model, con
             fprintf(stderr, "FAILED: a tile of %u rows in a window of %u: each tile must be within the window\n", tile, g_window);
             return 1;
         }
+        // a fresh context per side: the cost on one, and on the other the live path it prices (llama_opt_learn_begin and
+        // llama_opt_learn_tile, as the core's walk runs a lesson), a final partial tile included
+        struct learner {
+            llama_adapter_lora * adapter;
+            llama_context * ctx;
+            llama_opt_params lopt;
+            ~learner() { llama_free(ctx); llama_adapter_lora_free(adapter); }
+        };
+        // owned once: its destructor frees what it holds, so it is never copied
+        auto make = [&]() {
+            auto l = std::unique_ptr<learner>(new learner{ llama_adapter_lora_init(model, init.c_str()), make_ctx(params, model, tile), {} });
+            float scale = 1.0f;
+            GGML_ASSERT(l->adapter && l->ctx && llama_set_adapters_lora(l->ctx, &l->adapter, 1, &scale) == 0);
+            l->lopt.param_filter   = llama_opt_param_filter_all;
+            l->lopt.get_opt_pars   = sgd_pars;
+            l->lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+            l->lopt.adapter        = l->adapter;
+            l->lopt.walk_exact     = true;
+            GGML_ASSERT(llama_opt_init(l->ctx, model, l->lopt));
+            return l;
+        };
         cost_rows rows;
         {
-            llama_adapter_lora * adapter = llama_adapter_lora_init(model, init.c_str());
-            llama_context * ctx = make_ctx(params, model, tile);
-            float scale = 1.0f;
-            GGML_ASSERT(adapter && ctx && llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
-            llama_opt_params lopt{};
-            lopt.param_filter   = llama_opt_param_filter_all;
-            lopt.get_opt_pars   = sgd_pars;
-            lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
-            lopt.adapter        = adapter;
-            lopt.walk_exact     = true;
-            GGML_ASSERT(llama_opt_init(ctx, model, lopt));
-            if (!llama_opt_learn_cost(ctx, lopt, tile, g_window, g_window, sum_cost_row, &rows)) {
-                fprintf(stderr, "FAILED: no cost for a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(ctx));
+            auto l = make();
+            if (!llama_opt_learn_cost(l->ctx, l->lopt, tile, g_window, g_window, sum_cost_row, &rows)) {
+                fprintf(stderr, "FAILED: no cost for a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(l->ctx));
                 return 1;
             }
-            llama_free(ctx);
-            llama_adapter_lora_free(adapter);
         }
-        size_t walk_host = 0;
-        step_delta(params, model, init, tokens, all, tile, true, 0, &walk_host);
-        const size_t actual = g_last_graph_bytes;
+        size_t actual = 0, walk_host = 0;
+        {
+            auto l = make();
+            GGML_ASSERT(tokens.size() > g_window);
+            const std::vector<llama_token> lesson(tokens.begin(), tokens.begin() + g_window);
+            const std::vector<llama_token> labels(tokens.begin() + 1, tokens.begin() + g_window + 1);
+            ggml_opt_result_t result = ggml_opt_result_init();
+            if (!llama_opt_learn_begin(l->ctx, 0, 0, lesson.data(), labels.data(), (int32_t) g_window, nullptr, 0, result) ||
+                    !llama_opt_learn_tile(l->ctx, tile)) {
+                fprintf(stderr, "FAILED: the live walk did not begin a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(l->ctx));
+                return 1;
+            }
+            llama_opt_learn_status status;
+            while ((status = llama_opt_learn_step(l->ctx)) == LLAMA_OPT_LEARN_MORE) {}
+            if (status != LLAMA_OPT_LEARN_DONE || llama_opt_failed(l->ctx)) {
+                fprintf(stderr, "FAILED: the live walk of a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(l->ctx));
+                return 1;
+            }
+            actual = llama_opt_graph_bytes(l->ctx);
+            walk_host = llama_opt_walk_host_bytes(l->ctx);
+            ggml_opt_result_free(result);
+        }
         // nothing measured is no evidence: a walk that prepared no device graph or host memory fails the gate
         const bool under = actual == 0 || walk_host == 0 || rows.device < actual || rows.walk_host < walk_host;
         failed |= under;
