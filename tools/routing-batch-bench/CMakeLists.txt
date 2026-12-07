@@ -1,0 +1,5 @@
+# llama-routing-batch-bench: do minds whose tokens route to the same experts batch cheaper? (Continuum fork)
+set(TARGET llama-routing-batch-bench)
+add_executable(${TARGET} routing-batch-bench.cpp)
+target_link_libraries(${TARGET} PRIVATE llama ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
