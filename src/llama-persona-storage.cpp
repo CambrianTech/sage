@@ -129,7 +129,7 @@ llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks &
 // while no stream views it (her blocks are built once, before any bind).
 llama_kv_storage::llama_kv_storage(llama_kv_storage && other) noexcept
     : ctxs(std::move(other.ctxs)), bufs(std::move(other.bufs)), k(std::move(other.k)), v(std::move(other.v)),
-      attached_bytes(other.attached_bytes) {
+      attached_bytes(other.attached_bytes), device_views(other.device_views) {
     GGML_ASSERT(other.viewer == nullptr && "a viewed storage never moves");
 }
 
@@ -140,6 +140,7 @@ llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexce
     k    = std::move(other.k);
     v    = std::move(other.v);
     attached_bytes = other.attached_bytes;
+    device_views   = other.device_views;
     return *this;
 }
 
