@@ -28,7 +28,21 @@ void dequantize_q4_K_words(device const block_q4_K * xb, short il, thread float4
 
     const short  is = (il/4) * 2;
     const short  i4 = il & 3;
-    const uchar2 sc = get_scale_min_k4_just2(is, i4/2, xb->scales);
+    // the 12 scale bytes as three words (they start 4 bytes in); the same picks as get_scale_min_k4_just2
+    device const uint * sw = (device const uint *)(xb->scales);
+    const short  k  = i4/2;
+    uchar2 sc;
+    if (is < 4) {
+        const uchar4 s0 = as_type<uchar4>(sw[0]);
+        const uchar4 s1 = as_type<uchar4>(sw[1]);
+        sc = uchar2(s0[is + k] & 63, s1[is + k] & 63);
+    } else {
+        const uchar4 s0 = as_type<uchar4>(sw[0]);
+        const uchar4 s1 = as_type<uchar4>(sw[1]);
+        const uchar4 s2 = as_type<uchar4>(sw[2]);
+        sc = uchar2((s2[is - 4 + k] & 0xF) | ((s0[is - 4 + k] & 0xc0) >> 2),
+                    (s2[is - 4 + k] >> 4)  | ((s1[is - 4 + k] & 0xc0) >> 2));
+    }
     const float2 dm = (float2) *((device const half2 *) xb);
     const float  dl = dm[0] * sc[0];
     const float  ml = dm[1] * sc[1];
