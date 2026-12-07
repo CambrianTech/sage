@@ -44,7 +44,10 @@ static ggml_metal_pipeline_with_params pipeline_mul_mm_tiled(ggml_metal_library_
     // the tile's width: one 32-column tile costs about what a 64-column one does at its fill, so 64 only past 32 columns
     const int  nr1    = op->src[1]->ne[1] > TILE_COLUMNS ? 2*TILE_COLUMNS : TILE_COLUMNS;
     const bool bc_out = op->ne[0] % 64 != 0 || op->ne[1] % nr1 != 0;
-    const int  nsk    = nr1 == TILE_COLUMNS ? 2 : 1; // WIP measure: two K groups a 32-column tile
+    // a 32-column tile, the micro-batch of a paced device, takes two K groups: qwen3.5-4b Q4_K_M pp512 58.0 -> 65.8 tok/s
+    // on the Radeon (2026-12-07). Per shape it gains where the grid has few threadgroups (the 2560 x 9216 down projection
+    // 3.30 -> 2.58 ms at 32 columns) and costs a little on wide ones (14336 x 4096: 4.53 -> 5.30 ms).
+    const int  nsk    = nr1 == TILE_COLUMNS ? 2 : 1;
 
     GGML_ASSERT(op->src[1]->ne[2] <= INT16_MAX && op->src[1]->ne[3] <= INT16_MAX);
     const int16_t ne12 = (int16_t) op->src[1]->ne[2];
