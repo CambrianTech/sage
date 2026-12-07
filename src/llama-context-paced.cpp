@@ -11,7 +11,8 @@
 
 #include <algorithm>
 
-uint32_t llama_context::n_ubatch_paced(bool output_all) {
+// The smallest micro-batch any backend asks for, 0 when none bounds its kernels; asked once, it is a fact of the device.
+uint32_t llama_context::paced_ubatch() {
     if (!paced_resolved) {
         paced_resolved = true;
         for (auto & backend : backends) {
@@ -24,10 +25,24 @@ uint32_t llama_context::n_ubatch_paced(bool output_all) {
             }
         }
     }
+    return paced_columns;
+}
+
+// The tokens the scheduler reserves its graph memory for: the paced micro-batch on a paced device, since a serving decode
+// never runs wider there; n_ubatch elsewhere. On IntelMac's Radeon (4 GB) the reserve at n_ubatch 2048 was 2.12 GB of
+// compute beside 2.70 GB of weights and 1.17 GB of KV, past the device, so every graph paged (2026-12-07: live prefill
+// 1.7 tok/s against 65.8 in the bench). A wider graph (a learn step, spans read whole) is admitted when it comes.
+uint32_t llama_context::n_ubatch_reserved() {
+    const uint32_t paced = paced_ubatch();
+    return paced == 0 ? cparams.n_ubatch : std::min(paced, cparams.n_ubatch);
+}
+
+uint32_t llama_context::n_ubatch_paced(bool output_all) {
+    const uint32_t paced = paced_ubatch();
     const bool trains = cparams.training || balloc->get_n_labels() > 0 || opt_reply || opt_walk_active;
     const bool whole  = !cparams.causal_attn || (output_all && balloc->has_spans());
-    if (trains || whole || paced_columns == 0) {
+    if (trains || whole || paced == 0) {
         return cparams.n_ubatch;
     }
-    return std::min(paced_columns, cparams.n_ubatch);
+    return std::min(paced, cparams.n_ubatch);
 }

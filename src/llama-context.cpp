@@ -803,7 +803,7 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    const uint32_t n_tokens = std::min(cparams.n_ctx, n_ubatch_reserved()); // Continuum: llama-context-paced.cpp
 
     const size_t max_nodes = this->graph_max_nodes();
     sched_max_nodes = max_nodes; // Continuum
@@ -1092,7 +1092,7 @@ bool llama_context::memory_update(bool optimize) {
         }
 
         const uint32_t n_seqs = cparams.n_seq_max;
-        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const uint32_t n_tokens = std::min(cparams.n_ctx, n_ubatch_reserved()); // Continuum: llama-context-paced.cpp
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
 
