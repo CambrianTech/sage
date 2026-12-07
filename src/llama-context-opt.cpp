@@ -306,15 +306,10 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
 
     // one target token per row: no one-hot tensor as wide as the vocabulary beside the logits
     ggml_opt_params opt_params = opt_params_for(lopt_params);
-    opt_ctx = ggml_opt_init(opt_params);
+    opt_ctx = opt_new_optimizer(lopt_params, opt_params);
     opt_bind_admission(opt_ctx, lopt_params);
-    if (lopt_params.static_storage != nullptr) {
-        auto & kept = opt_storages[lopt_params.adapter] = lopt_params; // the provider outlives the optimizer it feeds
-        ggml_opt_set_static_storage(opt_ctx, opt_static_storage, &kept);
-    }
     opt_workspace_admission = lopt_params.workspace_admission;
     opt_workspace_admission_data = lopt_params.workspace_admission_data;
-    ggml_opt_set_alloc_budget(opt_ctx, opt_memory_budget);
     opt_params_base = opt_params;
 
     llama_opt_param_filter param_filter = lopt_params.param_filter;
@@ -361,6 +356,20 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     return true;
 }
 
+// One shadow's optimizer, the first on a context and every later one alike: its static state (gradient accumulators,
+// moments) goes in the caller's block when the caller gives one, never in a buffer of the backend's own (a second
+// mind's optimizer created without its block kept its moments in device memory no one counted and no restart
+// restored, the M5, 2026-12-07: one block on disk for four minds committing)
+ggml_opt_context_t llama_context::opt_new_optimizer(const llama_opt_params & lopt_params, const ggml_opt_params & params) {
+    ggml_opt_context_t optimizer = ggml_opt_init(params);
+    ggml_opt_set_alloc_budget(optimizer, opt_memory_budget);
+    if (lopt_params.static_storage != nullptr) {
+        auto & kept = opt_storages[lopt_params.adapter] = lopt_params; // the provider outlives the optimizer it feeds
+        ggml_opt_set_static_storage(optimizer, opt_static_storage, &kept);
+    }
+    return optimizer;
+}
+
 // Another mind's shadow on a configured serving context. Only the active shadow's tensors are
 // parameters, so a graph never carries a parameter the active optimizer was not built with; each
 // shadow keeps its own optimizer (moments, accumulators), so a switch back resumes where it was.
@@ -395,8 +404,7 @@ bool llama_context::opt_select(const llama_adapter_lora * adapter, struct llama_
         params.get_opt_pars    = lopt_params.get_opt_pars;
         params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
         params.optimizer       = lopt_params.optimizer_type;
-        opt_ctx = ggml_opt_init(params);
-        ggml_opt_set_alloc_budget(opt_ctx, opt_memory_budget);
+        opt_ctx = opt_new_optimizer(lopt_params, params);
         opt_minds.emplace(adapter, opt_ctx);
         LLAMA_LOG_INFO("%s: a new shadow's optimizer: %lld adapter tensors trainable (%zu shadows)\n", __func__,
                 (long long) n_params, opt_minds.size());

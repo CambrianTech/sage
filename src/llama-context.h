@@ -296,6 +296,7 @@ struct llama_context {
     const char * opt_untrainable(const llama_adapter_lora * adapter, const struct llama_opt_params & lopt_params) const;
     // make `adapter` the trained shadow, creating its optimizer the first time it trains
     bool opt_select(const llama_adapter_lora * adapter, struct llama_opt_params lopt_params);
+    ggml_opt_context_t opt_new_optimizer(const llama_opt_params & lopt_params, const ggml_opt_params & params);
     // forget `adapter`'s optimizer (its moments go); false when it has none
     bool opt_release(const llama_adapter_lora * adapter);
     bool opt_release_workspace();

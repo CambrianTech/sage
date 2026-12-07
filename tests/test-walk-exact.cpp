@@ -1001,9 +1001,11 @@ struct lesson_block {
     void *      base     = nullptr;
     size_t      cap      = 0;
     bool        restored = false;
+    int         given    = 0; // how many optimizers were placed in this block
     static const size_t header = 16384; // one page on every host this runs on, so the tensors start page-aligned
     static bool give(size_t bytes, uint64_t layout, size_t alignment, llama_opt_block * out, void * ud) {
         auto * b = static_cast<lesson_block *>(ud);
+        ++b->given;
         if (header % alignment != 0 || header + bytes > b->cap) { return false; }
         auto * words = static_cast<uint64_t *>(b->base);
         if (b->restored && words[1] != layout) { return false; } // written for another layout: refused
@@ -1013,6 +1015,18 @@ struct lesson_block {
         out->steps    = static_cast<int64_t *>(b->base); // word 0: the steps; word 1: the layout
         out->restored = b->restored;
         return true;
+    }
+    // a fresh file of `cap` bytes past the header, mapped shared for the whole test
+    static lesson_block mapped(const std::string & path, size_t cap) {
+        lesson_block b;
+        b.path = path;
+        b.cap  = header + cap;
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        GGML_ASSERT(fd >= 0 && ftruncate(fd, (off_t) b.cap) == 0);
+        b.base = mmap(nullptr, b.cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        GGML_ASSERT(b.base != MAP_FAILED);
+        close(fd);
+        return b;
     }
     // demote: everything written back to its file, its resident pages given up; the next read faults them in
     void demote() const {
@@ -1032,16 +1046,7 @@ struct lesson_block {
 static void lesson_block_decode(const common_params & params, llama_model * model, const std::string & init,
                                 const std::vector<llama_token> & tokens) {
     const int32_t context = 64, reply = 96;
-    lesson_block block;
-    block.path = init + ".optimizer.block";
-    block.cap  = lesson_block::header + (64u << 20);
-    {
-        const int fd = open(block.path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
-        GGML_ASSERT(fd >= 0 && ftruncate(fd, (off_t) block.cap) == 0);
-        block.base = mmap(nullptr, block.cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        GGML_ASSERT(block.base != MAP_FAILED);
-        close(fd);
-    }
+    lesson_block block = lesson_block::mapped(init + ".optimizer.block", 64u << 20);
     auto adam = [](void *) {
         auto p = ggml_opt_get_default_optimizer_params(nullptr);
         p.adamw.alpha = LR;
@@ -1155,6 +1160,69 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
     printf("  her optimizer block: demoted between steps equals the owned buffer, restored it keeps its moments and its count: OK\n");
     munmap(block.base, block.cap);
     std::remove(block.path.c_str());
+}
+
+// what this catches (Codex, 2026-12-07, llama-context-opt.cpp opt_select): two minds' shadows on one serving context,
+// each with her own block, learning A, B, A. Only the first optimizer on a context was placed in its block; every later
+// mind's moments went to a buffer of the backend's own, counted by no one and restored by no restart. Each block is
+// given exactly once and holds exactly its own mind's committed steps.
+static void two_shadows_two_blocks(const common_params & params, llama_model * model, const std::string & init,
+                                   const std::vector<llama_token> & tokens) {
+    const int32_t context = 64, reply = 32;
+    lesson_block blocks[2] = { lesson_block::mapped(init + ".a.block", 64u << 20), lesson_block::mapped(init + ".b.block", 64u << 20) };
+    auto cp = common_context_params_to_llama(params);
+    cp.n_ctx = 512;
+    cp.n_batch = cp.n_ubatch = 128;
+    cp.kv_unified = true;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    GGML_ASSERT(ctx);
+    llama_adapter_lora * adapters[2] = { llama_adapter_lora_init(model, init.c_str()), llama_adapter_lora_init(model, init.c_str()) };
+    float scales[2] = { 1.0f, 1.0f };
+    GGML_ASSERT(adapters[0] && adapters[1] && llama_set_adapters_lora(ctx, adapters, 2, scales) == 0);
+    auto adam = [](void *) {
+        auto p = ggml_opt_get_default_optimizer_params(nullptr);
+        p.adamw.alpha = LR;
+        return p;
+    };
+    llama_batch batch = llama_opt_batch_init(128);
+    walk_batch_clear(batch);
+    for (int32_t i = 0; i < context; ++i) {
+        walk_batch_add(batch, tokens[i], i, {0}, false);
+    }
+    GGML_ASSERT(walk_decode(ctx, batch) == 0);
+    int32_t at = context;
+    for (const int mind : { 0, 1, 0 }) {
+        llama_opt_params op{};
+        op.param_filter = llama_opt_param_filter_all;
+        op.get_opt_pars = adam;
+        op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+        op.adapter = adapters[mind];
+        op.static_storage = lesson_block::give;
+        op.static_storage_data = &blocks[mind];
+        GGML_ASSERT(llama_opt_init(ctx, model, op));
+        GGML_ASSERT(llama_opt_lesson(ctx, reply));
+        walk_batch_clear(batch);
+        for (int32_t i = 0; i < reply; ++i, ++at) {
+            walk_batch_add(batch, tokens[at], at, {0}, false);
+            batch.label[batch.n_tokens - 1] = tokens[at + 1];
+        }
+        GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        std::fill(batch.label, batch.label + batch.n_tokens, -1);
+        llama_synchronize(ctx);
+    }
+    printf("  two shadows: A given %d, %lld steps; B given %d, %lld steps\n", blocks[0].given, (long long) blocks[0].steps(),
+           blocks[1].given, (long long) blocks[1].steps());
+    GGML_ASSERT(blocks[0].given == 1 && blocks[0].steps() == 2);
+    GGML_ASSERT(blocks[1].given == 1 && blocks[1].steps() == 1);
+    GGML_ASSERT(llama_opt_shadow_steps(ctx, adapters[0]) == 2 && llama_opt_shadow_steps(ctx, adapters[1]) == 1);
+    llama_opt_batch_free(batch);
+    llama_free(ctx);
+    for (auto * adapter : adapters) { llama_adapter_lora_free(adapter); }
+    for (auto & block : blocks) {
+        munmap(block.base, block.cap);
+        std::remove(block.path.c_str());
+    }
+    printf("  two shadows on one context, A B A: each optimizer in its own mind's block, each block her own steps: OK\n");
 }
 #endif
 
@@ -1544,6 +1612,7 @@ int main(int argc, char ** argv) {
         lesson_rows_decode(params, model, init, tokens, true, GGML_TYPE_Q8_0);
 #if defined(__unix__) || defined(__APPLE__)
         lesson_block_decode(params, model, init, tokens);
+        two_shadows_two_blocks(params, model, init, tokens);
 #endif
         std::remove(init.c_str());
         llama_model_free(model);
