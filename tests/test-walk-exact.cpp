@@ -1285,12 +1285,16 @@ static int tile_cost_gate(const common_params & params, llama_model * model, con
     std::vector<uint8_t> all(g_window + 1, 1);
     all[0] = 0;
     int failed = 0;
+    bool measured = false;
     printf("  window  tile  cost MiB  actual MiB  cost/actual  walk host cost MiB  walk host actual MiB\n");
     for (const char * p = tiles; *p; ) {
         char * end = nullptr;
         const uint32_t tile = (uint32_t) strtoul(p, &end, 10);
         p = *end == ',' ? end + 1 : end;
-        if (tile == 0 || tile > g_window) { break; }
+        if (tile == 0 || tile > g_window) {
+            fprintf(stderr, "FAILED: a tile of %u rows in a window of %u: each tile must be within the window\n", tile, g_window);
+            return 1;
+        }
         cost_rows rows;
         {
             llama_adapter_lora * adapter = llama_adapter_lora_init(model, init.c_str());
@@ -1314,11 +1318,17 @@ static int tile_cost_gate(const common_params & params, llama_model * model, con
         size_t walk_host = 0;
         step_delta(params, model, init, tokens, all, tile, true, 0, &walk_host);
         const size_t actual = g_last_graph_bytes;
-        const bool under = rows.device < actual;
+        // nothing measured is no evidence: a walk that prepared no device graph or host memory fails the gate
+        const bool under = actual == 0 || walk_host == 0 || rows.device < actual || rows.walk_host < walk_host;
         failed |= under;
         printf("  %6u  %4u  %8.1f  %10.1f  %11.3f  %18.1f  %20.1f%s\n", g_window, tile, rows.device / 1048576.0, actual / 1048576.0,
                 actual ? (double) rows.device / (double) actual : 0.0, rows.walk_host / 1048576.0, walk_host / 1048576.0, under ? "  BELOW" : "");
         fflush(stdout);
+        measured = true;
+    }
+    if (!measured) {
+        fprintf(stderr, "FAILED: no tile was measured\n");
+        return 1;
     }
     return failed;
 }
