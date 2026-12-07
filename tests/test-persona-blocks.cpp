@@ -278,21 +278,30 @@ int main(int argc, char ** argv) {
             f.prompt(0, 2);
             const std::vector<float> b_in_place = f.decode_one(0, 7 % f.n_vocab, f.n_prompt);
 
+            // two fresh minds with storage of their own, bound fresh: their rows live in it from their first token
+            llama_persona_blocks pa, pb;
+            std::vector<uint8_t> mem_pa(storage + 2 * page), mem_pb(storage + 2 * page);
+            for (auto * m : { &pa, &pb }) {
+                require_move(ctx.persona_prepare(*m), llama_persona_move::done, "prepare a mind to draft");
+            }
+            require_move(llama_get_memory(f.ctx)->persona_attach_storage(pa, aligned(mem_pa), attachable), llama_persona_move::done, "A's drafting storage");
+            require_move(llama_get_memory(f.ctx)->persona_attach_storage(pb, aligned(mem_pb), attachable), llama_persona_move::done, "B's drafting storage");
             llama_memory_clear(llama_get_memory(f.ctx), true);
+            require_move(ctx.persona_load(0, 0, pb, B), llama_persona_move::done, "B bound fresh");
             f.prompt(0, 2);
-            require_move(ctx.persona_save(0, b, B), llama_persona_move::done, "B parked before A drafts");
-            llama_memory_clear(llama_get_memory(f.ctx), true);
+            require_move(ctx.persona_save(0, pb, B), llama_persona_move::done, "B parked before A drafts");
+            require_move(ctx.persona_load(0, 0, pa, A), llama_persona_move::done, "A bound fresh");
             draft();
-            require_move(ctx.persona_save(0, a, A), llama_persona_move::done, "A parked mid-draft");
-            require(a.rs.rs_idx > 0 || a.rs.rs_pend > 0, "her pending rollback is parked with her on the Core");
-            require_move(ctx.persona_load(0, 0, b, B), llama_persona_move::done, "B onto the cell A left mid-draft");
+            require_move(ctx.persona_save(0, pa, A), llama_persona_move::done, "A parked mid-draft");
+            require(pa.rs.rs_idx > 0 || pa.rs.rs_pend > 0, "her pending rollback is parked with her on the Core");
+            fprintf(stderr, "core: mid-draft rs_idx=%u rs_pend=%u rs_max=%u\n", pa.rs.rs_idx, pa.rs.rs_pend, pa.rs.rs_max);
+            require_move(ctx.persona_load(0, 0, pb, B), llama_persona_move::done, "B onto the cell A left mid-draft");
             require_identical("core: B on the cell A left mid-draft continues as B alone", b_in_place, f.decode_one(0, 7 % f.n_vocab, f.n_prompt));
-            require_move(ctx.persona_save(0, b, B), llama_persona_move::done, "B parked again");
+            require_move(ctx.persona_save(0, pb, B), llama_persona_move::done, "B parked again");
             llama_memory_clear(llama_get_memory(f.ctx), true); // the memory's own rows zeroed: she resumes from what she took
-            require_move(ctx.persona_load(0, 0, a, A), llama_persona_move::done, "A back mid-draft");
+            require_move(ctx.persona_load(0, 0, pa, A), llama_persona_move::done, "A back mid-draft");
             require_identical("core: A resumes her pending draft", in_place, f.decode_one(0, 7 % f.n_vocab, f.n_prompt + 1));
-            require_move(ctx.persona_save(0, a, A), llama_persona_move::done, "A parked after the check");
-            fprintf(stderr, "core: mid-draft rs_idx=%u rs_pend=%u rs_max=%u\n", a.rs.rs_idx, a.rs.rs_pend, a.rs.rs_max);
+            require_move(ctx.persona_save(0, pa, A), llama_persona_move::done, "A parked after the check");
 
             // her file mid-draft (her rows in it), and her record mid-draft over her attached storage (her rows in it)
             for (const bool attached : { false, true }) {
