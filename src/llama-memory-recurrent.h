@@ -115,6 +115,9 @@ public:
     // cell each layer's r, s and p tensors are exactly her rows, so binding her points them at her storage and parking
     // her points them back; no row is copied.
     bool persona_by_pointer() const;
+    // her rows per cell in each state tensor: every rollback group, or one under replay (the pending columns are in r,
+    // and a rollback is applied by the step that verifies, so between steps her state is one row)
+    uint32_t persona_groups() const;
     std::vector<ggml_tensor *> persona_tensors() const; // per layer r, s, p (nullptr where absent), layer-major
     void persona_view(llama_rs_storage * storage);
     void persona_copy_with(const llama_persona_copier * copier) override;
@@ -122,7 +125,6 @@ public:
     bool persona_clear_view(); // zero what the memory reads now, never a parked mind's storage
     size_t persona_storage_bytes() const override;
     bool persona_storage_viewable() const override;
-    llama_persona_move persona_reserve_storage(llama_persona_blocks & blocks) const override;
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
 
     // an undo of a draft is pending on this sequence: its next read takes a snapshot group, not the

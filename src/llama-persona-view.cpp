@@ -2,8 +2,9 @@
 // caches merge without touching it.
 #include "llama-persona-view.h"
 
+#include "ggml-cpu.h"
+
 #include <algorithm>
-#include <map>
 
 namespace llama_persona_view {
 
@@ -62,49 +63,15 @@ bool viewable(const std::vector<ggml_tensor *> & own) {
     return props.caps.buffer_from_host_ptr;
 }
 
-llama_persona_move reserve(const std::vector<ggml_tensor *> & own, tensors & out) {
-    if (bytes(own) == 0) {
-        return llama_persona_move::unsupported;
-    }
-    tensors fresh;
-    std::map<ggml_backend_buffer_type_t, ggml_context *> by_type;
-    for (const ggml_tensor * t : own) {
-        if (t == nullptr) {
-            fresh.t.push_back(nullptr);
-            continue;
-        }
-        const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
-        auto it = by_type.find(buft);
-        if (it == by_type.end()) {
-            ggml_context * ctx = metadata_for(own.size());
-            if (ctx == nullptr) {
-                return llama_persona_move::out_of_memory;
-            }
-            fresh.ctxs.emplace_back(ctx);
-            it = by_type.emplace(buft, ctx).first;
-        }
-        fresh.t.push_back(ggml_new_tensor(it->second, t->type, GGML_MAX_DIMS, t->ne));
-    }
-    for (const auto & [buft, ctx] : by_type) {
-        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
-        if (buf == nullptr) {
-            return llama_persona_move::out_of_memory;
-        }
-        ggml_backend_buffer_clear(buf, 0);
-        fresh.bufs.emplace_back(buf);
-    }
-    out = std::move(fresh);
-    return llama_persona_move::done;
-}
-
 llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, tensors & out) {
     if (base == nullptr) {
         return llama_persona_move::unsupported;
     }
     const placement probe = lay_out(own, no_placement);
-    if (!probe.one_device || probe.dev == nullptr || !viewable(own)) {
+    if (!probe.one_device || probe.dev == nullptr) {
         return llama_persona_move::unsupported;
     }
+    const bool device_views = viewable(own);
     if (n < probe.bytes) {
         return llama_persona_move::layout_mismatch;
     }
@@ -117,7 +84,9 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
     for (const ggml_tensor * t : own) {
         fresh.t.push_back(t ? ggml_new_tensor(ctx, t->type, GGML_MAX_DIMS, t->ne) : nullptr);
     }
-    ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(probe.dev, base, n, probe.largest);
+    // the one difference by device: who reads the bytes where they lie
+    ggml_backend_buffer_t buf = device_views ? ggml_backend_dev_buffer_from_host_ptr(probe.dev, base, n, probe.largest)
+                                             : ggml_backend_cpu_buffer_from_ptr(base, n);
     if (buf == nullptr) {
         return llama_persona_move::out_of_memory;
     }
@@ -130,6 +99,7 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
     if (!placed) {
         return llama_persona_move::layout_mismatch;
     }
+    fresh.device_views = device_views;
     out = std::move(fresh);
     return llama_persona_move::done;
 }

@@ -27,12 +27,10 @@ size_t bytes(const std::vector<ggml_tensor *> & own);
 // Whether the device of `own` wraps host memory, so her storage can be the caller's (her mapped file).
 bool viewable(const std::vector<ggml_tensor *> & own);
 
-// Her storage in the memory's own buffer types (VRAM on a discrete GPU), cleared once as the memory clears its own, so
-// no padding a kernel reads is NaN.
-llama_persona_move reserve(const std::vector<ggml_tensor *> & own, tensors & out);
-
-// Her storage over `base..base+n`, memory the caller owns, in one device buffer that wraps it where it lies
-// (`ggml_backend_dev_buffer_from_host_ptr`; Metal: newBufferWithBytesNoCopy). Nothing is cleared: the bytes are hers.
+// Her storage over `base..base+n`, memory the caller owns, in one buffer over it where it lies, laid out the same on
+// every device. Where the device wraps host memory (`ggml_backend_dev_buffer_from_host_ptr`; Metal:
+// newBufferWithBytesNoCopy) the stream views it (`out.device_views`); where it cannot (a discrete GPU) it is a host
+// buffer, her rows' home, and moves copy rows between it and the stream. Nothing is cleared: the bytes are hers.
 llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, tensors & out);
 
 // Point each of `own` at the matching tensor of `to` (`nullptr`: back at its own memory). `saved` records the own

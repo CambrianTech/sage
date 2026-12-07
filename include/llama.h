@@ -1058,15 +1058,14 @@ extern "C" {
     // Continuum fork (UNIFIED-PAGING.md, slice 2): her KV in storage the caller owns (a block of the block layer: her
     // mapped file), for life. storage_bytes is how much one mind's storage takes on this context (0: the memory has no
     // storage a stream can view). attach builds her storage over base..base+bytes, once, before her first bind; from
-    // then on binding her points the stream at it and saving her points it away, and no byte is copied. The memory
-    // must outlive her. unsupported where a KV device cannot wrap host memory; layout_mismatch when bytes is short.
+    // then on, where the KV device views host memory, binding her points the stream at it and saving her points it
+    // away, and no byte is copied; where it cannot (a discrete GPU) her storage is her rows' home on the host and a
+    // move copies rows between it and the stream (only the rows past those the stream still holds). The memory must
+    // outlive her. layout_mismatch when bytes is short.
     LLAMA_API size_t  llama_persona_storage_bytes(const struct llama_context * ctx);
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
-    // Whether her storage can be caller memory (the KV device wraps host memory). Where it cannot, storage_reserve
-    // gives her storage in the fork's own device memory (VRAM), hers for life and viewed the same way; out_of_memory
-    // when it does not fit, and she moves by row copy until room is made.
+    // Whether the KV device views her storage where it lies (a move by pointer), or copies through it.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);
-    LLAMA_API int32_t llama_persona_storage_reserve(struct llama_context * ctx, struct llama_persona * persona);
 
     // Continuum fork (CONTINUUM-ENGINE 4.16; UNIFIED-PAGING slice 2): her record on disk and back, so a restart demotes
     // her instead of dropping her. write_file writes what a completed save holds (file_mismatch when none) to `path`

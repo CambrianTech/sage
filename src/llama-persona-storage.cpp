@@ -43,6 +43,7 @@ llama_kv_storage split(llama_persona_tensors && built) {
     llama_kv_storage out;
     out.ctxs = std::move(built.ctxs);
     out.bufs = std::move(built.bufs);
+    out.device_views = built.device_views;
     for (size_t i = 0; i + 1 < built.t.size(); i += 2) {
         out.k.push_back(built.t[i]);
         out.v.push_back(built.t[i + 1]);
@@ -104,25 +105,8 @@ bool llama_kv_cache::persona_storage_viewable() const {
     return persona_storage_bytes() > 0 && llama_persona_view::viewable(persona_tensors());
 }
 
-// Her storage reserved in the cache's own buffer types (VRAM on a discrete GPU), hers for life and viewed exactly as an
-// attached one. out_of_memory leaves her without storage: she moves by row copy until room is made.
-llama_persona_move llama_kv_cache::persona_reserve_storage(llama_persona_blocks & blocks) const {
-    if (persona_storage_bytes() == 0) {
-        return llama_persona_move::unsupported;
-    }
-    if (blocks.kv.storage.held()) {
-        return llama_persona_move::stream_not_empty;
-    }
-    llama_persona_tensors built;
-    const llama_persona_move reserved = llama_persona_view::reserve(persona_tensors(), built);
-    if (reserved == llama_persona_move::done) {
-        blocks.kv.storage = split(std::move(built));
-    }
-    return reserved;
-}
-
-// Her storage built over `base..base+bytes`, memory the caller owns (a mapped file, UNIFIED-PAGING.md slice 2).
-// Refused as unsupported where a KV device cannot wrap host memory (CUDA reserves instead).
+// Her storage built over `base..base+bytes`, memory the caller owns (her mapped file, UNIFIED-PAGING.md "One kind of
+// block"), on every device: viewed where the device wraps host memory, her rows' home that moves copy through elsewhere.
 llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
     if (!persona_by_pointer()) {
         return llama_persona_move::unsupported;

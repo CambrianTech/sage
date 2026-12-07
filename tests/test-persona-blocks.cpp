@@ -211,23 +211,17 @@ int main(int argc, char ** argv) {
         // each mind's storage is memory this test owns (the block layer's role: her mapped file), attached before her
         // first move; page-aligned by hand so the check runs the same on every platform
         const size_t storage = llama_persona_storage_bytes(f.ctx);
-        // the size is the capability: 0 where a KV device cannot wrap host memory (CUDA), whose minds keep the row-copy
-        // move. The A/B switches and her file are checked either way; attaching and the fresh bind only where it can.
-        const bool attaches = storage > 0 && llama_get_memory(f.ctx)->persona_storage_viewable();
-        fprintf(stderr, "core: her storage: %s\n", attaches ? "attached (caller memory)" : "reserved on the device");
+        // her storage attaches on every device (UNIFIED-PAGING.md "One kind of block"): viewed where the KV device wraps
+        // host memory, her rows' home that moves copy through where it cannot (CUDA). Both run every check below.
+        require(storage > 0, "the Core has storage for her");
+        fprintf(stderr, "core: her storage: attached, %s\n", llama_persona_storage_viewable(f.ctx) ? "viewed by the device" : "copied through (a discrete device)");
         const size_t page = 1u << 16;
-        std::vector<uint8_t> mem_a(attaches ? storage + 2 * page : 0), mem_b(attaches ? storage + 2 * page : 0);
+        std::vector<uint8_t> mem_a(storage + 2 * page), mem_b(storage + 2 * page);
         auto aligned = [&](std::vector<uint8_t> & m) { return reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(m.data()) + page - 1) & ~(uintptr_t) (page - 1)); };
         const size_t attachable = storage + page; // whole pages past the aligned start
-        if (attaches) {
         require_move(llama_get_memory(f.ctx)->persona_attach_storage(a, aligned(mem_a), attachable), llama_persona_move::done, "A's storage attached");
         require_move(llama_get_memory(f.ctx)->persona_attach_storage(b, aligned(mem_b), attachable), llama_persona_move::done, "B's storage attached");
         require_move(llama_get_memory(f.ctx)->persona_attach_storage(a, aligned(mem_a), attachable), llama_persona_move::stream_not_empty, "attached once");
-        } else {
-            // a device that cannot wrap host memory (CUDA): her storage reserved in its own memory, viewed the same way
-            require_move(llama_get_memory(f.ctx)->persona_reserve_storage(a), llama_persona_move::done, "A's storage reserved on the device");
-            require_move(llama_get_memory(f.ctx)->persona_reserve_storage(b), llama_persona_move::done, "B's storage reserved on the device");
-        }
         llama_memory_clear(llama_get_memory(f.ctx), true);
         f.prompt(0, 1);                                   // A in the stream
         require_move(ctx.persona_save(0, a, A), llama_persona_move::done, "A out to bring B in");
@@ -254,7 +248,7 @@ int main(int argc, char ** argv) {
         // what this catches (the Rust engine binds a new mind before her first token, 2026-11-25): a fresh bind of
         // blocks never saved (no sequence yet) renaming sequence -1, which wrote past the cells' arrays and corrupted
         // the heap. Fresh blocks with attached storage bind, decode straight into it, and continue as her control.
-        if (attaches) {
+        {
             llama_persona_blocks fresh;
             require_move(ctx.persona_prepare(fresh), llama_persona_move::done, "prepare a fresh mind");
             std::vector<uint8_t> mem_c(storage + 2 * page);
@@ -264,24 +258,6 @@ int main(int argc, char ** argv) {
             f.require_continues("a fresh mind bound before her first token", 0, ref_a);
             require_move(ctx.persona_save(0, fresh, A), llama_persona_move::done, "the fresh mind out");
             require(fresh.seq == 0, "her blocks carry the sequence she was saved from");
-        }
-        // what this catches (the 5090: a device that cannot wrap host memory fell back to the row copy, 74-109 ms per
-        // switch): storage the fork reserves in the device's own memory, bound fresh and viewed like attached storage.
-        // Reserving works on every device, so this runs here too, and CUDA's path is checked on every machine.
-        {
-            llama_persona_blocks reserved;
-            require_move(ctx.persona_prepare(reserved), llama_persona_move::done, "prepare a mind for reserved storage");
-            require_move(llama_get_memory(f.ctx)->persona_reserve_storage(reserved), llama_persona_move::done, "her storage reserved on the device");
-            if (!attaches) { // the fresh-bind check above ran only where storage attaches: there B is still in the stream
-                require_move(ctx.persona_save(0, b, B), llama_persona_move::done, "B out before the reserved mind");
-            }
-            require_move(ctx.persona_load(0, 0, reserved, A), llama_persona_move::done, "a reserved mind into the empty stream");
-            f.prompt(0, 1);
-            f.require_continues("a mind on reserved storage", 0, ref_a);
-            require_move(ctx.persona_save(0, reserved, A), llama_persona_move::done, "the reserved mind out");
-            require_move(ctx.persona_load(0, 0, reserved, A), llama_persona_move::done, "the reserved mind back by pointer");
-            require(f.pos_max(0) == f.n_prompt + 1, "she holds her prompt and the two tokens she decoded");
-            require_move(ctx.persona_save(0, reserved, A), llama_persona_move::done, "the reserved mind out again");
         }
         uintmax_t with_rows = 0; // her file with her rows in it, for the same prompt: what her record must undercut
         // her file from her own storage, read into a fresh persona and bound on the Core: she continues as her control
@@ -314,7 +290,7 @@ int main(int argc, char ** argv) {
         // buffer at every stop and back at every restore, though her attached storage (her mapped file) already holds
         // them. With storage attached her record carries none of her rows; a fresh persona that attaches the same memory
         // takes only her record and continues as her control. Without attached storage the record is refused.
-        if (attaches) {
+        {
             auto st = [](int32_t s) { return (llama_persona_move) s; };
             const std::string path = (std::filesystem::temp_directory_path() / "test-persona-core-attached.cpb").string();
             std::vector<uint8_t> mem_c(storage + 2 * page);

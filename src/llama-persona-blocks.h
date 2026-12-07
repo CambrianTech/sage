@@ -31,7 +31,13 @@ struct llama_kv_storage {
     // nonzero only when her storage is memory the caller owns (her mapped file): her rows are already in it, so
     // her record never carries them, and a record that says so binds only to storage of exactly these bytes
     size_t attached_bytes = 0;
+    // whether the device reads and writes her storage where it lies (unified memory, the CPU, or storage reserved in
+    // the device's own memory), so the stream views it; otherwise (a discrete GPU over her mapped file) it is her rows'
+    // home on the host and a move copies rows between it and the stream (UNIFIED-PAGING.md, "One kind of block")
+    bool device_views = false;
     bool held() const { return !k.empty(); }
+    bool viewed() const { return held() && device_views; }
+    bool copied() const { return held() && !device_views; }
 
     llama_kv_storage() = default;
     llama_kv_storage(const llama_kv_storage &) = delete;
@@ -45,9 +51,9 @@ struct llama_kv_storage {
 // the stream's by swap; the stream receives an already-empty object, so a move never resets or walks cells)
 struct llama_kv_stream_blocks {
     uint32_t                          n_rows = 0;
-    // the Core (one stream): her KV in her own storage, exchanged by pointer (k and v below stay empty)
+    // the Core (one stream): her KV in her own storage (k and v below stay empty), viewed or copied through
     llama_kv_storage                  storage;
-    // no storage of her own (a discrete device): her rows copied out, held in pinned host memory
+    // no storage of her own (a memory of several streams): her rows copied out into host memory of the fork's
     std::vector<llama_persona_rows> k;     // per KV layer: n_rows rows of K
     std::vector<llama_persona_rows> v;     // per KV layer: n_rows rows of V (empty for a layer without V)
     // which rows these are: set when a stream is loaded from them, cleared when the CPU writes them (a file restore).
@@ -69,6 +75,7 @@ struct llama_persona_tensors {
     std::vector<ggml_context_ptr>        ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
     std::vector<ggml_tensor *>           t;
+    bool                                 device_views = false; // see llama_kv_storage::device_views
 };
 
 // her recurrent state in storage of her own, for life, on the Core (one cell, so each layer's r, s and p tensors are
@@ -81,6 +88,8 @@ struct llama_rs_storage {
     // the memory viewing this storage now, or nullptr: a storage dropped while viewed first points it back
     llama_memory_recurrent * viewer = nullptr;
     bool held() const { return !own.t.empty(); }
+    bool viewed() const { return held() && own.device_views; }
+    bool copied() const { return held() && !own.device_views; }
 
     llama_rs_storage() = default;
     llama_rs_storage(const llama_rs_storage &) = delete;

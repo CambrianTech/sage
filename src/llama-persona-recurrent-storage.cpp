@@ -14,6 +14,10 @@ bool llama_memory_recurrent::persona_by_pointer() const {
     return size == 1;
 }
 
+uint32_t llama_memory_recurrent::persona_groups() const {
+    return rs_replay ? 1 : 1 + n_rs_seq;
+}
+
 std::vector<ggml_tensor *> llama_memory_recurrent::persona_tensors() const {
     std::vector<ggml_tensor *> own;
     own.reserve(3 * r_l.size());
@@ -56,16 +60,6 @@ size_t llama_memory_recurrent::persona_storage_bytes() const {
 
 bool llama_memory_recurrent::persona_storage_viewable() const {
     return persona_storage_bytes() > 0 && llama_persona_view::viewable(persona_tensors());
-}
-
-llama_persona_move llama_memory_recurrent::persona_reserve_storage(llama_persona_blocks & blocks) const {
-    if (persona_storage_bytes() == 0) {
-        return llama_persona_move::unsupported;
-    }
-    if (blocks.rs.storage.held()) {
-        return llama_persona_move::stream_not_empty;
-    }
-    return llama_persona_view::reserve(persona_tensors(), blocks.rs.storage.own);
 }
 
 llama_persona_move llama_memory_recurrent::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
@@ -114,18 +108,6 @@ size_t llama_memory_hybrid::persona_storage_bytes() const {
 
 bool llama_memory_hybrid::persona_storage_viewable() const {
     return mem_attn->persona_storage_viewable() && (mem_recr->persona_storage_bytes() == 0 || mem_recr->persona_storage_viewable());
-}
-
-llama_persona_move llama_memory_hybrid::persona_reserve_storage(llama_persona_blocks & blocks) const {
-    const llama_persona_move attn = mem_attn->persona_reserve_storage(blocks);
-    if (attn != llama_persona_move::done || mem_recr->persona_storage_bytes() == 0) {
-        return attn;
-    }
-    const llama_persona_move recr = mem_recr->persona_reserve_storage(blocks);
-    if (recr != llama_persona_move::done) {
-        blocks.kv.storage = llama_kv_storage {}; // both parts or neither: she is never half by pointer
-    }
-    return recr;
 }
 
 llama_persona_move llama_memory_hybrid::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
