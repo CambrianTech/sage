@@ -203,15 +203,10 @@ bool llama_opt_measure_shadow_graph(llama_context * ctx, llama_opt_params params
 // device maps host memory (Metal, the CPU); refused, by the allocation's name, where it cannot yet (pinned staging)
 static bool opt_static_storage(size_t bytes, uint64_t layout, ggml_backend_buffer_type_t buft, ggml_opt_static_block * out, void * user_data) {
     const auto * params = static_cast<const llama_opt_params *>(user_data);
+    if (!llama_buft_maps_host(buft)) {
+        return false; // her shadow was placed where it cannot be mapped (llama_adapter_lora_init_placed SHADOW never is)
+    }
     ggml_backend_dev_t dev = ggml_backend_buft_is_host(buft) ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : ggml_backend_buft_get_device(buft);
-    if (dev == nullptr) {
-        return false;
-    }
-    ggml_backend_dev_props props;
-    ggml_backend_dev_get_props(dev, &props);
-    if (!props.caps.buffer_from_host_ptr) {
-        return false;
-    }
     llama_opt_block block = { nullptr, 0, nullptr, false };
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
     if (!params->static_storage(bytes, layout, alignment, &block, params->static_storage_data) || block.data == nullptr || block.size < bytes ||

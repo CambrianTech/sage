@@ -1162,6 +1162,75 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
     std::remove(block.path.c_str());
 }
 
+// what this catches: a shadow on a device that cannot map her block (CUDA) is placed in host memory with her block
+// (llama_adapter_lora_init_placed HOST, what SHADOW does there): her step must equal the same lesson's step with her
+// on the device, the optimizer's update landing in her host tensors and block, never on a device copy of them
+static void host_shadow_same_step(const common_params & params, llama_model * model, const std::string & init,
+                                  const std::vector<llama_token> & tokens) {
+    const int32_t context = 64, reply = 96;
+    auto run = [&](llama_adapter_placement placement, int64_t * steps) {
+        lesson_block block = lesson_block::mapped(init + ".placed.block", 64u << 20);
+        auto cp = common_context_params_to_llama(params);
+        cp.n_ctx = 512;
+        cp.n_batch = cp.n_ubatch = 128;
+        cp.kv_unified = true;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        llama_adapter_lora * adapter = llama_adapter_lora_init_placed(model, init.c_str(), placement);
+        float scale = 1.0f;
+        GGML_ASSERT(ctx && adapter && llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+        llama_opt_params op{};
+        op.param_filter = llama_opt_param_filter_all;
+        op.get_opt_pars = [](void *) {
+            auto p = ggml_opt_get_default_optimizer_params(nullptr);
+            p.adamw.alpha = LR;
+            p.adamw.wd = 0.0f;
+            return p;
+        };
+        op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+        op.adapter = adapter;
+        op.static_storage = lesson_block::give;
+        op.static_storage_data = &block;
+        GGML_ASSERT(llama_opt_init(ctx, model, op));
+        const auto before = adapter_params(adapter);
+        llama_batch batch = llama_opt_batch_init(128);
+        walk_batch_clear(batch);
+        for (int32_t i = 0; i < context; ++i) {
+            walk_batch_add(batch, tokens[i], i, {0}, false);
+        }
+        GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        for (int32_t lesson = 0; lesson < 2; ++lesson) {
+            GGML_ASSERT(llama_opt_lesson(ctx, reply));
+            walk_batch_clear(batch);
+            for (int32_t i = 0; i < reply; ++i) {
+                const int32_t at = context + lesson * reply + i;
+                walk_batch_add(batch, tokens[at], at, {0}, false);
+                batch.label[batch.n_tokens - 1] = tokens[at + 1];
+            }
+            GGML_ASSERT(walk_decode(ctx, batch) == 0);
+            std::fill(batch.label, batch.label + batch.n_tokens, -1);
+        }
+        llama_synchronize(ctx);
+        *steps = block.steps();
+        GGML_ASSERT(block.given == 1);
+        auto delta = adapter_params(adapter);
+        for (size_t i = 0; i < delta.size(); ++i) {
+            delta[i] -= before[i];
+        }
+        llama_opt_batch_free(batch);
+        llama_free(ctx);
+        llama_adapter_lora_free(adapter);
+        munmap(block.base, block.cap);
+        std::remove(block.path.c_str());
+        return delta;
+    };
+    int64_t device_steps = 0, host_steps = 0;
+    const auto device = run(LLAMA_ADAPTER_PLACEMENT_DEVICE, &device_steps);
+    const auto host   = run(LLAMA_ADAPTER_PLACEMENT_HOST, &host_steps);
+    GGML_ASSERT(device_steps == 2 && host_steps == 2);
+    GGML_ASSERT(same_step(compare("two AdamW lessons, her shadow and block in host memory, vs on the device", host, device)));
+    printf("  her shadow in host memory steps as on the device, her optimizer in her block: OK\n");
+}
+
 // what this catches (Codex, 2026-12-07, llama-context-opt.cpp opt_select): two minds' shadows on one serving context,
 // each with her own block, learning A, B, A. Only the first optimizer on a context was placed in its block; every later
 // mind's moments went to a buffer of the backend's own, counted by no one and restored by no restart. Each block is
@@ -1613,6 +1682,7 @@ int main(int argc, char ** argv) {
 #if defined(__unix__) || defined(__APPLE__)
         lesson_block_decode(params, model, init, tokens);
         two_shadows_two_blocks(params, model, init, tokens);
+        host_shadow_same_step(params, model, init, tokens);
 #endif
         std::remove(init.c_str());
         llama_model_free(model);

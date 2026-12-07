@@ -347,6 +347,15 @@ static void llama_adapter_lora_build(llama_model & model, const char * path_lora
             }
         }
 
+        if (adapter.placement == LLAMA_ADAPTER_PLACEMENT_HOST ||
+                (adapter.placement == LLAMA_ADAPTER_PLACEMENT_SHADOW && !llama_buft_maps_host(buft))) {
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (!cpu_dev) {
+                throw std::runtime_error(format("%s: no CPU backend found", __func__));
+            }
+            buft = ggml_backend_dev_buffer_type(cpu_dev);
+        }
+
         LLAMA_LOG_DEBUG("%s: lora for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
 
         ggml_context * dev_ctx = ctx_for_buft(buft);
@@ -507,6 +516,33 @@ llama_adapter_lora * llama_adapter_lora_init_admitted(llama_model * model, const
     auto * adapter = new llama_adapter_lora(model);
     try {
         llama_adapter_lora_init_impl(*model, path, *adapter, nullptr, user_data, callback);
+        return adapter;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        delete adapter;
+        return nullptr;
+    }
+}
+
+bool llama_buft_maps_host(ggml_backend_buffer_type_t buft) {
+    if (ggml_backend_buft_is_host(buft)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    return props.caps.buffer_from_host_ptr;
+}
+
+llama_adapter_lora * llama_adapter_lora_init_placed(llama_model * model, const char * path, llama_adapter_placement placement) {
+    if (!model || !path) { return nullptr; }
+    auto * adapter = new llama_adapter_lora(model);
+    adapter->placement = placement;
+    try {
+        llama_adapter_lora_init_impl(*model, path, *adapter);
         return adapter;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());

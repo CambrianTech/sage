@@ -896,6 +896,18 @@ extern "C" {
                                                      size_t bytes, bool host, void * user_data);
     LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init_admitted(struct llama_model * model,
             const char * path, llama_adapter_admission_callback callback, void * user_data);
+    // Where an adapter's tensors live. DEVICE: beside the weight each adapts (serving's genes). SHADOW: a shadow that
+    // learns, where her optimizer's block can be mapped (MIND-PARTS §8c point 3): beside the weight on a device that
+    // wraps host memory (Metal, the CPU), host tensors on one that cannot (CUDA, Vulkan), so her optimizer state is her
+    // gene's block and her step runs beside her, holding no device byte. HOST: host tensors everywhere (what SHADOW
+    // does on CUDA, testable on any device).
+    enum llama_adapter_placement {
+        LLAMA_ADAPTER_PLACEMENT_DEVICE = 0,
+        LLAMA_ADAPTER_PLACEMENT_SHADOW = 1,
+        LLAMA_ADAPTER_PLACEMENT_HOST   = 2,
+    };
+    LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init_placed(struct llama_model * model,
+            const char * path, enum llama_adapter_placement placement);
     LLAMA_API bool llama_adapter_lora_measure(struct llama_model * model, const char * path,
             llama_adapter_memory_callback callback, void * user_data);
     LLAMA_API bool llama_adapter_lora_measure_metadata(const struct llama_model * model,
