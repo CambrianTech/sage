@@ -13,6 +13,8 @@ namespace {
 struct placement {
     ggml_backend_dev_t dev        = nullptr;
     bool               one_device = true;
+    // every tensor in host memory with no device to name (the CPU's own buffer type: upstream leaves its device unset)
+    bool               host       = true;
     size_t             bytes      = 0;
     size_t             largest    = 0;
 };
@@ -30,6 +32,7 @@ placement lay_out(const std::vector<ggml_tensor *> & own, Each && each) {
         const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         out.one_device = out.one_device && (out.dev == nullptr || out.dev == dev);
         out.dev = dev;
+        out.host = out.host && dev == nullptr && ggml_backend_buft_is_host(buft);
         out.bytes = GGML_PAD(out.bytes, ggml_backend_buft_get_alignment(buft));
         each(i, out.bytes);
         out.bytes += ggml_nbytes(t);
@@ -48,15 +51,25 @@ ggml_context * metadata_for(size_t n) {
 
 } // namespace
 
+// Where her rows can have a home: on one device, or all in the CPU's own host memory. The memory decides how she
+// moves, never her consumer: a device that wraps host memory, and the CPU's own memory, view her storage by pointer;
+// a discrete device copies through it.
+static bool homed(const placement & p) {
+    return p.one_device && (p.dev != nullptr || p.host);
+}
+
 size_t bytes(const std::vector<ggml_tensor *> & own) {
     const placement p = lay_out(own, no_placement);
-    return p.one_device && p.dev != nullptr ? p.bytes : 0;
+    return homed(p) ? p.bytes : 0;
 }
 
 bool viewable(const std::vector<ggml_tensor *> & own) {
     const placement p = lay_out(own, no_placement);
-    if (!p.one_device || p.dev == nullptr) {
+    if (!homed(p)) {
         return false;
+    }
+    if (p.dev == nullptr) {
+        return true; // the CPU reads host memory where it lies
     }
     ggml_backend_dev_props props;
     ggml_backend_dev_get_props(p.dev, &props);
@@ -68,7 +81,7 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
         return llama_persona_move::unsupported;
     }
     const placement probe = lay_out(own, no_placement);
-    if (!probe.one_device || probe.dev == nullptr) {
+    if (!homed(probe)) {
         return llama_persona_move::unsupported;
     }
     const bool device_views = viewable(own);
@@ -85,8 +98,8 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
         fresh.t.push_back(t ? ggml_new_tensor(ctx, t->type, GGML_MAX_DIMS, t->ne) : nullptr);
     }
     // the one difference by device: who reads the bytes where they lie
-    ggml_backend_buffer_t buf = device_views ? ggml_backend_dev_buffer_from_host_ptr(probe.dev, base, n, probe.largest)
-                                             : ggml_backend_cpu_buffer_from_ptr(base, n);
+    ggml_backend_buffer_t buf = device_views && probe.dev != nullptr ? ggml_backend_dev_buffer_from_host_ptr(probe.dev, base, n, probe.largest)
+                                                                     : ggml_backend_cpu_buffer_from_ptr(base, n);
     if (buf == nullptr) {
         return llama_persona_move::out_of_memory;
     }
