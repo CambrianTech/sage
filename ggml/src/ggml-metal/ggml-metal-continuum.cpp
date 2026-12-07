@@ -30,15 +30,21 @@ static bool use_mm_tiled(const struct ggml_tensor * op, bool has_simdgroup_mm) {
            op->src[1]->ne[1] > 8 && op->src[0]->ne[0] >= 32;
 }
 
+static const int TILE_COLUMNS = 32;
+
+int ggml_metal_continuum_tile_columns(void) {
+    return TILE_COLUMNS;
+}
+
 static ggml_metal_pipeline_with_params pipeline_mul_mm_tiled(ggml_metal_library_t lib, const ggml_tensor * op) {
     char base[256];
     char name[256];
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
     // the tile's width: one 32-column tile costs about what a 64-column one does at its fill, so 64 only past 32 columns
-    const int  nr1    = op->src[1]->ne[1] > 32 ? 64 : 32;
+    const int  nr1    = op->src[1]->ne[1] > TILE_COLUMNS ? 2*TILE_COLUMNS : TILE_COLUMNS;
     const bool bc_out = op->ne[0] % 64 != 0 || op->ne[1] % nr1 != 0;
-    const int  nsk    = nr1 == 32 ? 2 : 1; // WIP measure: two K groups a 32-column tile
+    const int  nsk    = nr1 == TILE_COLUMNS ? 2 : 1; // WIP measure: two K groups a 32-column tile
 
     GGML_ASSERT(op->src[1]->ne[2] <= INT16_MAX && op->src[1]->ne[3] <= INT16_MAX);
     const int16_t ne12 = (int16_t) op->src[1]->ne[2];

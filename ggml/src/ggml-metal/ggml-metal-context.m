@@ -9,6 +9,7 @@
 #import "ggml-metal-fusion.h"
 #import "ggml-metal-timing.h" // Continuum fork: GGML_METAL_TIMING=1 measures each step's encode, GPU work and idle gap
 #import "ggml-metal-pace.h"   // Continuum fork: a discrete GPU driving a display gets its graph in paced chunks
+#import "ggml-metal-continuum.h" // Continuum fork: its micro-batch is one tile column of the matmul
 #import "ggml-metal-replay.h" // Continuum fork: a reused graph replays the encoder calls its first compute recorded
 
 #import <Foundation/Foundation.h>
@@ -912,8 +913,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
     });
 }
 
-int64_t ggml_metal_paced_columns(ggml_metal_t ctx, int64_t columns) {
-    return ctx->pace ? ggml_metal_pace_columns(ctx->pace, columns) : 0;
+int64_t ggml_metal_paced_columns(ggml_metal_t ctx) {
+    return ctx->pace ? ggml_metal_continuum_tile_columns() : 0;
 }
 
 void ggml_metal_set_abort_callback(ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data) {

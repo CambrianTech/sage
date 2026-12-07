@@ -373,11 +373,8 @@ struct llama_context {
     // Continuum: the micro-batch a serving decode splits at, bounded by a backend that sizes its kernels
     // (llama-context-paced.cpp); n_ubatch for a decode that trains or reads in one pass
     uint32_t n_ubatch_paced(bool output_all);
-    struct paced_backend { ggml_backend_t backend; ggml_backend_paced_columns_t columns; };
-    std::vector<paced_backend> paced_backends;
-    bool     paced_resolved    = false;
-    uint32_t paced_columns     = 1; // unmeasured, one column: the first graphs measure the device
-    uint32_t paced_prev_tokens = 0; // the last paced decode's tokens: only a decode that filled its width measures it
+    bool     paced_resolved = false;
+    uint32_t paced_columns  = 0; // the smallest a backend asked for, 0 when none bounds its kernels
     llama_opt_learn_status opt_tiles_step();
     bool opt_tiles_unit(opt_tiles & tiles);
     llama_opt_learn_unit opt_last_unit = {0, 0}; // the last tiled step's work (llama_opt_learn_last_unit)
