@@ -41,24 +41,6 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
-bool ggml_metal_op_mul_mat_use_mm_tiled(const struct ggml_tensor * op, bool has_simdgroup_mm) {
-    switch (op->src[0]->type) {
-        case GGML_TYPE_F32:  case GGML_TYPE_F16:
-        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
-            break;
-        default:
-            return false;
-    }
-    // the same shapes kernel_mul_mm takes, on the devices it cannot run on
-    return !has_simdgroup_mm &&
-           !ggml_is_transposed(op->src[0]) &&
-           !ggml_is_transposed(op->src[1]) &&
-           op->src[1]->type == GGML_TYPE_F32 &&
-           op->src[1]->ne[1] > 8 && op->src[0]->ne[0] >= 32;
-}
-
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
