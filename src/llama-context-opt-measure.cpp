@@ -62,6 +62,10 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     // lesson reads. A tile ends inside its unit and keeps nothing, so no second arena is priced beside it: it grows
     // into the scheduler serving already holds. Its host memory is the walk's own plan's (llama_walk_plan).
     const bool tile = phases == opt_measure_phase::tile;
+    // AN IN-PLACE STEP (MIND-PARTS §8c, "Her shadow is a part of her unit"): her newest `reply_rows` rows labelled in an
+    // ordinary decode at the end of a context of `lesson_rows`, reading her cache as serving does and committing in the
+    // step: no walk, no accumulator, nothing retained after it, so no second arena beside it
+    const bool in_place = phases == opt_measure_phase::in_place_step;
     cparams.walk_active = tile;
     llama_walk_acc acc; // declared after the guard: unbound before the guard restores cparams
     const llama_memory_recurrent * recr = nullptr;
@@ -109,7 +113,7 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     // whole-reply graph API executes one commit graph, even across node yields;
     // it never executes the accumulation-only graph. Avoid building that unused
     // graph on the serving loop. Each measured phase still gets fresh metadata.
-    for (int phase = phases == opt_measure_phase::whole_reply_commit ? 1 : 0; phase < 2; ++phase) {
+    for (int phase = phases == opt_measure_phase::whole_reply_commit || in_place ? 1 : 0; phase < 2; ++phase) {
         const bool commit = phase == 1;
         llm_graph_result res(max_nodes);
         llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
@@ -123,8 +127,8 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         ubatch.label_weight = label_weights.data();
         // opt_learn_step requests public logits at every labelled row; reserving a batch leaves output flags zero
         one_sequence_with_outputs(ubatch, chunk);
-        if (tile) {
-            // at the horizon's end: the most cached positions a tile of it reads and taps
+        if (tile || in_place) {
+            // at the horizon's end: the most cached positions a tile of it reads and taps (an in-place step's: reads)
             for (uint32_t d = 0; d < ubatch.n_pos; ++d) {
                 for (uint32_t i = 0; i < chunk; ++i) {
                     ubatch.pos[d*chunk + i] = (llama_pos) (lesson_rows - chunk + i);
@@ -175,7 +179,7 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     // Price the second arena with the same scheduler planner, never a ratio.
     // A tile retains nothing: no second arena.
     cparams.training = false;
-    if (!tile) {
+    if (!tile && !in_place) {
         llm_graph_result res(max_nodes);
         llama_batch_allocr serving_batch(model.hparams.n_pos_per_embd());
         const auto serving_tokens = std::min(saved_cparams.n_ubatch, saved_cparams.n_ctx_seq);

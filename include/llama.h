@@ -2287,6 +2287,11 @@ extern "C" {
             uint32_t tile, uint32_t reply, uint32_t lesson, llama_opt_memory_callback callback, void * user_data);
     LLAMA_API bool llama_opt_measure_memory(struct llama_context * ctx,
             llama_opt_memory_callback callback, void * user_data);
+    // What one in-place step of `params.adapter` costs: her newest `rows` rows labelled in an ordinary decode at the end
+    // of a context of `context` rows, committed in the step, nothing retained. Rows: optimizer_*_required,
+    // shared_compute_required/held per buffer type.
+    LLAMA_API bool llama_opt_in_place_cost(struct llama_context * ctx, struct llama_opt_params params,
+            uint32_t rows, uint32_t context, llama_opt_memory_callback callback, void * user_data);
 
 
     // The bytes this context's memory holds on non-host (GPU) buffers: the K/V cache for the whole

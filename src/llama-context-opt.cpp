@@ -193,6 +193,12 @@ bool llama_opt_learn_cost(llama_context * ctx, llama_opt_params params, uint32_t
             llama_context::opt_measure_phase::tile, reply, lesson, tile);
 }
 
+bool llama_opt_in_place_cost(llama_context * ctx, llama_opt_params params, uint32_t rows, uint32_t context,
+        llama_opt_memory_callback callback, void * user_data) {
+    return ctx && rows > 0 && ctx->opt_measure_shadow(params, callback, user_data,
+            llama_context::opt_measure_phase::in_place_step, rows, context);
+}
+
 bool llama_opt_measure_shadow_graph(llama_context * ctx, llama_opt_params params, uint32_t reply_rows, uint32_t lesson_rows,
         llama_opt_memory_callback callback, void * user_data) {
     return ctx && reply_rows > 0 && ctx->opt_measure_shadow(params, callback, user_data,

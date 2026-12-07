@@ -1162,6 +1162,18 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
     std::remove(block.path.c_str());
 }
 
+// a cost's rows summed: device compute required and held, the walk's host memory
+struct cost_rows {
+    size_t device = 0, held = 0, walk_host = 0;
+};
+
+static void sum_cost_row(const llama_adapter_lora *, const char *, const char *, const char * kind, size_t bytes, bool host, void * ud) {
+    auto * rows = static_cast<cost_rows *>(ud);
+    if (!host && strcmp(kind, "shared_compute_required") == 0) { rows->device += bytes; }
+    if (!host && strcmp(kind, "shared_compute_held") == 0) { rows->held += bytes; }
+    if (strcmp(kind, "walk_host_required") == 0) { rows->walk_host += bytes; }
+}
+
 // what this catches: a shadow on a device that cannot map her block (CUDA) is placed in host memory with her block
 // (llama_adapter_lora_init_placed HOST, what SHADOW does there): her step must equal the same lesson's step with her
 // on the device, the optimizer's update landing in her host tensors and block, never on a device copy of them
@@ -1199,6 +1211,11 @@ static void host_shadow_same_step(const common_params & params, llama_model * mo
         }
         GGML_ASSERT(walk_decode(ctx, batch) == 0);
         for (int32_t lesson = 0; lesson < 2; ++lesson) {
+            // what this catches: an in-place step priced below what it allocates would grow the arena serving holds
+            cost_rows priced, walked;
+            const uint32_t end = (uint32_t) (context + (lesson + 1) * reply);
+            GGML_ASSERT(llama_opt_in_place_cost(ctx, op, reply, end, sum_cost_row, &priced));
+            GGML_ASSERT(llama_opt_learn_cost(ctx, op, reply, reply, end, sum_cost_row, &walked));
             GGML_ASSERT(llama_opt_lesson(ctx, reply));
             walk_batch_clear(batch);
             for (int32_t i = 0; i < reply; ++i) {
@@ -1208,6 +1225,10 @@ static void host_shadow_same_step(const common_params & params, llama_model * mo
             }
             GGML_ASSERT(walk_decode(ctx, batch) == 0);
             std::fill(batch.label, batch.label + batch.n_tokens, -1);
+            const size_t used = llama_opt_graph_bytes(ctx);
+            printf("    in-place step %d (%s): priced %.2f MiB, the walk's tile %.2f MiB, used %.2f MiB\n", lesson,
+                   placement == LLAMA_ADAPTER_PLACEMENT_HOST ? "host" : "device", priced.device / 1048576.0, walked.device / 1048576.0, used / 1048576.0);
+            GGML_ASSERT(used <= priced.device);
         }
         llama_synchronize(ctx);
         *steps = block.steps();
@@ -1407,16 +1428,6 @@ static void lesson_row_cost(const common_params & params, llama_model * model, c
 // each size, against the device graph the exact walk actually prepared training a fully labelled window in tiles of
 // that size (its last tiles read the whole window, as the cost assumes), and its host accumulator against the walk's
 // own. Fails when a cost is below what a tile used.
-struct cost_rows {
-    size_t device = 0, held = 0, walk_host = 0;
-};
-
-static void sum_cost_row(const llama_adapter_lora *, const char *, const char *, const char * kind, size_t bytes, bool host, void * ud) {
-    auto * rows = static_cast<cost_rows *>(ud);
-    if (!host && strcmp(kind, "shared_compute_required") == 0) { rows->device += bytes; }
-    if (!host && strcmp(kind, "shared_compute_held") == 0) { rows->held += bytes; }
-    if (strcmp(kind, "walk_host_required") == 0) { rows->walk_host += bytes; }
-}
 
 static int tile_cost_gate(const common_params & params, llama_model * model, const std::string & init,
                           const std::vector<llama_token> & tokens, const char * tiles) {
