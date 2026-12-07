@@ -90,56 +90,39 @@ kernel void kernel_mul_mm_tiled(
         acc[j] = 0.f;
     }
 
-    // the next K step's weight and src1 values, loaded into registers while the current step multiplies: the loads'
-    // latency hides behind the multiply instead of stalling every step (with few threadgroups a unit, nothing else
-    // covers it)
-    half ta[16];
-    half tb[NV1];
+    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    auto fetch = [&](int loop_k) {
         if (is_same<T0_4x4, block_q>::value && FC_mul_mm_tiled_bc_inp) {
             // no dequantization: a row past ne00 reads as zero
             for (short i = 0; i < 16; i++) {
-                ta[i] = loop_k + 16*il + i < args.ne00 ? (half) *((device T0 *) x + i) : 0.h;
+                sa[(16*il0 + i)*NR0 + lr0] = loop_k + 16*il + i < args.ne00 ? (half) *((device T0 *) x + i) : 0.h;
             }
         } else {
             float4x4 temp_a;
             dequantize_func(x, il, temp_a);
+
             FOR_UNROLL (short i = 0; i < 16; i++) {
-                ta[i] = (half) temp_a[i/4][i%4];
+                sa[(16*il0 + i)*NR0 + lr0] = (half) temp_a[i/4][i%4];
             }
         }
+
         if (FC_mul_mm_tiled_bc_inp) {
             for (short i = 0; i < NV1; ++i) {
-                tb[i] = loop_k + iy + i < args.ne00 ? (half) *(y + i) : 0.h;
+                sb[(iy + i)*NR1 + lr1] = loop_k + iy + i < args.ne00 ? (half) *(y + i) : 0.h;
             }
         } else {
             FOR_UNROLL (short i = 0; i < NV1; ++i) {
-                tb[i] = (half) *(y + i);
+                sb[(iy + i)*NR1 + lr1] = (half) *(y + i);
             }
         }
+
         il = (il + 2 < nl) ? il + 2 : il % 2;
         x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+
         y += NK;
-    };
-
-    fetch(0);
-
-    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        FOR_UNROLL (short i = 0; i < 16; i++) {
-            sa[(16*il0 + i)*NR0 + lr0] = ta[i];
-        }
-        FOR_UNROLL (short i = 0; i < NV1; ++i) {
-            sb[(iy + i)*NR1 + lr1] = tb[i];
-        }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (loop_k + NK < args.ne00) {
-            fetch(loop_k + NK);
-        }
 
         threadgroup const half4 * a4 = (threadgroup const half4 *)(sa) + tr;
         threadgroup const half4 * b4 = (threadgroup const half4 *)(sb) + tc*(NC/4);
