@@ -67,7 +67,7 @@ static ggml_metal_pipeline_with_params pipeline_mul_mm_tiled(ggml_metal_library_
     res.nr0  = 64;
     res.nr1  = nr1;
     res.nsg  = 4;                              // 128 threads, each a 4 x (nr1/8) block of the 64 x nr1 tile
-    res.smem = (32*64 + 32*nr1)*sizeof(float); // the K step of the weight and of src1
+    res.smem = (32*64 + 32*nr1)*sizeof(ggml_fp16_t); // the K step of the weight and of src1, in half
 
     return res;
 }

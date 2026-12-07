@@ -45,9 +45,10 @@ kernel void kernel_mul_mm_tiled(
     constexpr int NL1 = NK/NV1;    // threads loading one src1 column's step
     constexpr int NC  = NR1/(NT/(NR0/4)); // output columns per thread: 4 or 8
 
-    // K-major: sa[k][row], sb[k][column], so a thread's 4 rows (or 4 columns) at one k are one float4
-    threadgroup float * sa = (threadgroup float *)(shmem);
-    threadgroup float * sb = sa + NK*NR0;
+    // K-major: sa[k][row], sb[k][column], so a thread's 4 rows (or 4 columns) at one k are one half4. Stored in half
+    // (as kernel_mul_mm stores them), accumulated in float: half the threadgroup memory, so more threadgroups fit a unit.
+    threadgroup half * sa = (threadgroup half *)(shmem);
+    threadgroup half * sb = sa + NK*NR0;
 
     const int im = tgpig.z;
     const int r0 = tgpig.y*NR0;
@@ -95,24 +96,24 @@ kernel void kernel_mul_mm_tiled(
         if (is_same<T0_4x4, block_q>::value && FC_mul_mm_tiled_bc_inp) {
             // no dequantization: a row past ne00 reads as zero
             for (short i = 0; i < 16; i++) {
-                sa[(16*il0 + i)*NR0 + lr0] = loop_k + 16*il + i < args.ne00 ? (float) *((device T0 *) x + i) : 0.f;
+                sa[(16*il0 + i)*NR0 + lr0] = loop_k + 16*il + i < args.ne00 ? (half) *((device T0 *) x + i) : 0.h;
             }
         } else {
             float4x4 temp_a;
             dequantize_func(x, il, temp_a);
 
             FOR_UNROLL (short i = 0; i < 16; i++) {
-                sa[(16*il0 + i)*NR0 + lr0] = temp_a[i/4][i%4];
+                sa[(16*il0 + i)*NR0 + lr0] = (half) temp_a[i/4][i%4];
             }
         }
 
         if (FC_mul_mm_tiled_bc_inp) {
             for (short i = 0; i < NV1; ++i) {
-                sb[(iy + i)*NR1 + lr1] = loop_k + iy + i < args.ne00 ? (float) *(y + i) : 0.f;
+                sb[(iy + i)*NR1 + lr1] = loop_k + iy + i < args.ne00 ? (half) *(y + i) : 0.h;
             }
         } else {
             FOR_UNROLL (short i = 0; i < NV1; ++i) {
-                sb[(iy + i)*NR1 + lr1] = (float) *(y + i);
+                sb[(iy + i)*NR1 + lr1] = (half) *(y + i);
             }
         }
 
@@ -123,13 +124,13 @@ kernel void kernel_mul_mm_tiled(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup const float4 * a4 = (threadgroup const float4 *)(sa) + tr;
-        threadgroup const float4 * b4 = (threadgroup const float4 *)(sb) + tc*(NC/4);
+        threadgroup const half4 * a4 = (threadgroup const half4 *)(sa) + tr;
+        threadgroup const half4 * b4 = (threadgroup const half4 *)(sb) + tc*(NC/4);
 
         FOR_UNROLL (short k = 0; k < NK; k++) {
-            const float4 a = a4[k*(NR0/4)];
+            const float4 a = (float4) a4[k*(NR0/4)];
             FOR_UNROLL (short q = 0; q < NC/4; q++) {
-                const float4 b = b4[k*(NR1/4) + q];
+                const float4 b = (float4) b4[k*(NR1/4) + q];
 
                 acc[4*q + 0] += a*b[0];
                 acc[4*q + 1] += a*b[1];
