@@ -324,8 +324,10 @@ int main(int argc, char ** argv) {
             require(with_rows > 0 && bytes < with_rows, "her record carries none of her attention rows (her recurrent rows stay in it)");
             fprintf(stderr, "core: her record %.1f KB over %.1f MB of attached storage, write %.2f ms, read %.2f ms\n", bytes / 1e3, storage / 1e6, written_us / 1e3, read_us / 1e3);
         }
-        fprintf(stderr, "core: depth %d, %d moves, %.3f ms per switch (save + bind), by pointer: %s\n", core_depth, moves,
-                moved_us / 1e3 / 2.0, a.kv.storage.held() && b.kv.storage.held() ? "yes (attached)" : "no");
+        // the move's kind from the storage itself (Codex on 5919f9264: the label read attachment, which every device
+        // has now, and said "by pointer" on CUDA, where every move copies)
+        fprintf(stderr, "core: depth %d, %d moves, %.3f ms per switch (save + bind), %s\n", core_depth, moves, moved_us / 1e3 / 2.0,
+                a.kv.storage.viewed() && b.kv.storage.viewed() ? "by pointer (viewed)" : "by copy through her storage");
         fprintf(stderr, "core: device waits %llu, skipped %llu (llama-device-fences)\n", (unsigned long long) f.ctx->device_fences().waits(),
                 (unsigned long long) f.ctx->device_fences().skips());
         return 0;
