@@ -37,15 +37,14 @@ kernel void kernel_mul_mm_tiled(
         ushort tiitg[[thread_index_in_threadgroup]]) {
     using T0_4x4 = typename value_type_4x4<T0>::type;
 
-    constexpr int NK  = 32; // K per step
-    constexpr int NT  = 2*NR0; // threads: two load each weight row's K step
-    constexpr int NL0 = NK/16; // threads loading one weight row's step: 16 values each
-    constexpr int NV1 = NR1*NK/NT; // src1 values each thread loads per step: 8 (NR1 32) or 16 (NR1 64)
+    constexpr int NK  = 32;  // K per step
+    constexpr int NT  = NR0; // threads: one loads each weight row's K step (both 16-value halves)
+    constexpr int NV1 = NR1*NK/NT; // src1 values each thread loads per step
     constexpr int NL1 = NK/NV1;    // threads loading one src1 column's step
-    constexpr int NC  = NR1/(NT/(NR0/4)); // output columns per thread: 4 or 8
+    constexpr int NC  = NR1/(NT/(NR0/8)); // output columns per thread
 
     // K-major: sa[k][row], sb[k][column], so a thread's 4 rows (or 4 columns) at one k are one half4. Stored in half
-    // (as kernel_mul_mm stores them), accumulated in float: half the threadgroup memory, so more threadgroups fit a unit.
+    // (as kernel_mul_mm stores them), accumulated in float.
     threadgroup half * sa = (threadgroup half *)(shmem);
     threadgroup half * sb = sa + NK*NR0;
 
@@ -57,20 +56,18 @@ kernel void kernel_mul_mm_tiled(
     const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
 
     // a thread never loads outside the matrix: an edge tile repeats its last row or column, never written out
-    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1;
+    const short lr0 = ((short)tiitg) < nr0 ? ((short)tiitg) : nr0 - 1;
     const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1;
-
-    const short il0 = (tiitg % NL0);
-
-    short il = il0;
 
     const int i12 = im % FC_mul_mm_tiled_ne12;
     const int i13 = im / FC_mul_mm_tiled_ne12;
 
     const uint64_t offset0 = (i12/FC_mul_mm_tiled_r2)*args.nb02 + (i13/FC_mul_mm_tiled_r3)*args.nb03;
-    const short    offset1 = il0/nl;
 
-    device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+    // the two 16-value halves of a K step, each walked as kernel_mul_mm walks one thread's (il0 0 and 1)
+    device const block_q * xrow = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0);
+    device const block_q * xh[2] = { xrow, xrow + 1/nl };
+    short ilh[2] = { 0, 1 };
 
     const short iy = NV1*(tiitg % NL1);
 
@@ -80,30 +77,36 @@ kernel void kernel_mul_mm_tiled(
         + args.nb11*(r1 + lr1)
         + args.nb10*iy);
 
-    // this thread's 4 x NC outputs: rows 4*tr .. 4*tr + 3, columns NC*tc .. NC*tc + NC - 1 of the tile
-    const short tr = tiitg % (NR0/4);
-    const short tc = tiitg / (NR0/4);
+    // this thread's 8 x NC outputs: rows 8*tr .. 8*tr + 7, columns NC*tc .. NC*tc + NC - 1 of the tile
+    const short tr = tiitg % (NR0/8);
+    const short tc = tiitg / (NR0/8);
 
-    float4 acc[NC];
+    float4 acc[2][NC];
     FOR_UNROLL (short j = 0; j < NC; j++) {
-        acc[j] = 0.f;
+        acc[0][j] = 0.f;
+        acc[1][j] = 0.f;
     }
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_tiled_bc_inp) {
-            // no dequantization: a row past ne00 reads as zero
-            for (short i = 0; i < 16; i++) {
-                sa[(16*il0 + i)*NR0 + lr0] = loop_k + 16*il + i < args.ne00 ? (half) *((device T0 *) x + i) : 0.h;
-            }
-        } else {
-            float4x4 temp_a;
-            dequantize_func(x, il, temp_a);
+        FOR_UNROLL (short h = 0; h < 2; h++) {
+            if (is_same<T0_4x4, block_q>::value && FC_mul_mm_tiled_bc_inp) {
+                // no dequantization: a row past ne00 reads as zero
+                for (short i = 0; i < 16; i++) {
+                    sa[(16*h + i)*NR0 + lr0] = loop_k + 16*ilh[h] + i < args.ne00 ? (half) *((device T0 *) xh[h] + i) : 0.h;
+                }
+            } else {
+                float4x4 temp_a;
+                dequantize_func(xh[h], ilh[h], temp_a);
 
-            FOR_UNROLL (short i = 0; i < 16; i++) {
-                sa[(16*il0 + i)*NR0 + lr0] = (half) temp_a[i/4][i%4];
+                FOR_UNROLL (short i = 0; i < 16; i++) {
+                    sa[(16*h + i)*NR0 + lr0] = (half) temp_a[i/4][i%4];
+                }
             }
+
+            ilh[h] = (ilh[h] + 2 < nl) ? ilh[h] + 2 : ilh[h] % 2;
+            xh[h]  = (ilh[h] < 2) ? xh[h] + (2 + nl - 1)/nl : xh[h];
         }
 
         if (FC_mul_mm_tiled_bc_inp) {
@@ -116,42 +119,42 @@ kernel void kernel_mul_mm_tiled(
             }
         }
 
-        il = (il + 2 < nl) ? il + 2 : il % 2;
-        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
-
         y += NK;
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup const half4 * a4 = (threadgroup const half4 *)(sa) + tr;
+        threadgroup const half4 * a4 = (threadgroup const half4 *)(sa) + 2*tr;
         threadgroup const half4 * b4 = (threadgroup const half4 *)(sb) + tc*(NC/4);
 
         FOR_UNROLL (short k = 0; k < NK; k++) {
-            const float4 a = (float4) a4[k*(NR0/4)];
+            const float4 a0 = (float4) a4[k*(NR0/4) + 0];
+            const float4 a1 = (float4) a4[k*(NR0/4) + 1];
             FOR_UNROLL (short q = 0; q < NC/4; q++) {
                 const float4 b = (float4) b4[k*(NR1/4) + q];
 
-                acc[4*q + 0] += a*b[0];
-                acc[4*q + 1] += a*b[1];
-                acc[4*q + 2] += a*b[2];
-                acc[4*q + 3] += a*b[3];
+                FOR_UNROLL (short c = 0; c < 4; c++) {
+                    acc[0][4*q + c] += a0*b[c];
+                    acc[1][4*q + c] += a1*b[c];
+                }
             }
         }
     }
 
     device float * D = (device float *) dst + (uint64_t) im*args.ne1*args.ne0;
 
-    const int row = r0 + 4*tr;
+    for (short h = 0; h < 2; h++) {
+        const int row = r0 + 8*tr + 4*h;
 
-    for (short j = 0; j < NC; j++) {
-        const int col = r1 + NC*tc + j;
+        for (short j = 0; j < NC; j++) {
+            const int col = r1 + NC*tc + j;
 
-        if (!FC_mul_mm_tiled_bc_out) {
-            *(device float4 *)(D + (uint64_t) col*args.ne0 + row) = acc[j];
-        } else if (col < args.ne1) {
-            for (short i = 0; i < 4; i++) {
-                if (row + i < args.ne0) {
-                    D[(uint64_t) col*args.ne0 + row + i] = acc[j][i];
+            if (!FC_mul_mm_tiled_bc_out) {
+                *(device float4 *)(D + (uint64_t) col*args.ne0 + row) = acc[h][j];
+            } else if (col < args.ne1) {
+                for (short i = 0; i < 4; i++) {
+                    if (row + i < args.ne0) {
+                        D[(uint64_t) col*args.ne0 + row + i] = acc[h][j][i];
+                    }
                 }
             }
         }

@@ -37,7 +37,7 @@ static ggml_metal_pipeline_with_params pipeline_mul_mm_tiled(ggml_metal_library_
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
     // the tile's width: one 32-column tile costs about what a 64-column one does at its fill, so 64 only past 32 columns
     const int  nr1    = op->src[1]->ne[1] > 32 ? 64 : 32;
-    const int  nr0    = nr1 == 32 ? 32 : 64; // WIP measure: half-height tiles at 32 columns
+    const int  nr0    = 64;
     const bool bc_out = op->ne[0] % nr0 != 0 || op->ne[1] % nr1 != 0;
 
     GGML_ASSERT(op->src[1]->ne[2] <= INT16_MAX && op->src[1]->ne[3] <= INT16_MAX);
@@ -67,7 +67,7 @@ static ggml_metal_pipeline_with_params pipeline_mul_mm_tiled(ggml_metal_library_
 
     res.nr0  = nr0;
     res.nr1  = nr1;
-    res.nsg  = nr0/16;                          // 2*nr0 threads, two loading each weight row's K step
+    res.nsg  = nr0/32;                          // nr0 threads, each an 8 x (nr1/8) block of the tile
     res.smem = (32*nr0 + 32*nr1)*sizeof(ggml_fp16_t); // the K step of the weight and of src1, in half
 
     return res;
