@@ -1285,6 +1285,30 @@ static int tile_cost_gate(const common_params & params, llama_model * model, con
                           const std::vector<llama_token> & tokens, const char * tiles) {
     int failed = 0;
     bool measured = false;
+    // a mixture-of-experts lesson replays the routing she served (llama_opt_learn refuses rows serving never routed), so
+    // the window is served once with capture on, as she lived it, and every tile size learns from that one record
+    char arch[64], used[32];
+    GGML_ASSERT(llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0);
+    const bool moe = llama_model_meta_val_str(model, (std::string(arch) + ".expert_used_count").c_str(), used, sizeof(used)) > 0;
+    lived_routing served;
+    if (moe) {
+        GGML_ASSERT(tokens.size() > g_window);
+        llama_context * ctx = make_ctx(params, model, g_window);
+        GGML_ASSERT(ctx && llama_set_routing_capture(ctx, true) == LLAMA_ROUTING_CAPTURE_RECORDING);
+        llama_batch batch = llama_opt_batch_init((int32_t) g_window);
+        walk_batch_clear(batch);
+        for (uint32_t i = 0; i < g_window; ++i) {
+            walk_batch_add(batch, tokens[i], (llama_pos) i, { 0 }, i + 1 == g_window);
+        }
+        GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        llama_opt_batch_free(batch);
+        served.n_layer = llama_model_n_layer(model);
+        served.n_used  = model_n_expert_used(model);
+        served.n_pos   = (int32_t) g_window;
+        served.ids.resize((size_t) served.n_layer * g_window * served.n_used);
+        GGML_ASSERT(llama_get_lived_routing(ctx, 0, 0, (int32_t) g_window, served.ids.data()));
+        llama_free(ctx);
+    }
     printf("  window  tile  cost MiB  actual MiB  cost/actual  walk host cost MiB  walk host actual MiB\n");
     for (const char * p = tiles; *p; ) {
         char * end = nullptr;
@@ -1329,6 +1353,11 @@ static int tile_cost_gate(const common_params & params, llama_model * model, con
             GGML_ASSERT(tokens.size() > g_window);
             const std::vector<llama_token> lesson(tokens.begin(), tokens.begin() + g_window);
             const std::vector<llama_token> labels(tokens.begin() + 1, tokens.begin() + g_window + 1);
+            if (moe) { // the live walk learns only what she served: her window's routing, carried in as a page-in carries it
+                GGML_ASSERT(llama_set_routing_capture(l->ctx, true) == LLAMA_ROUTING_CAPTURE_RECORDING);
+                GGML_ASSERT(llama_set_pinned_experts(l->ctx, 0, served.n_layer, served.n_used, 0, (int32_t) g_window, served.ids.data()));
+                GGML_ASSERT(llama_set_pinned_experts(l->ctx, 0, served.n_layer, served.n_used, 0, 0, nullptr));
+            }
             ggml_opt_result_t result = ggml_opt_result_init();
             if (!llama_opt_learn_begin(l->ctx, 0, 0, lesson.data(), labels.data(), (int32_t) g_window, nullptr, 0, result) ||
                     !llama_opt_learn_tile(l->ctx, tile)) {
