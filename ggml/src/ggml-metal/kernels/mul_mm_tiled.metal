@@ -26,7 +26,7 @@ constant short FC_mul_mm_tiled_r3     [[function_constant(FC_MUL_MM + 5)]];
 // the Radeon, 9 to 32 columns: 7.2 to 7.6 ms), so the encoder picks the width from the columns it has.
 template<
     typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread float4x4 &),
-    typename T0, typename T1, short NR0, short NR1>
+    typename T0, typename T1, short NR1>
 kernel void kernel_mul_mm_tiled(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * src0,
@@ -37,8 +37,9 @@ kernel void kernel_mul_mm_tiled(
         ushort tiitg[[thread_index_in_threadgroup]]) {
     using T0_4x4 = typename value_type_4x4<T0>::type;
 
+    constexpr int NR0 = 64; // weight rows (dst ne0) per threadgroup
     constexpr int NK  = 32; // K per step
-    constexpr int NT  = 2*NR0; // threads: two load each weight row's K step
+    constexpr int NT  = 128; // threads
     constexpr int NL0 = NK/16; // threads loading one weight row's step: 16 values each
     constexpr int NV1 = NR1*NK/NT; // src1 values each thread loads per step: 8 (NR1 32) or 16 (NR1 64)
     constexpr int NL1 = NK/NV1;    // threads loading one src1 column's step
@@ -158,24 +159,33 @@ kernel void kernel_mul_mm_tiled(
     }
 }
 
-typedef decltype(kernel_mul_mm_tiled<float4x4, 1, dequantize_f32, float, float, 64, 32>) mul_mm_tiled_t;
+typedef decltype(kernel_mul_mm_tiled<float4x4, 1, dequantize_f32, float, float, 32>) mul_mm_tiled_t;
 
-#define MUL_MM_TILED(name, block_q, nl, deq, T0) \
-template [[host_name("kernel_mul_mm_tiled_" #name "_f32_r64_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q, nl, deq, T0, float, 64, 32>; \
-template [[host_name("kernel_mul_mm_tiled_" #name "_f32_r64_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q, nl, deq, T0, float, 64, 64>; \
-template [[host_name("kernel_mul_mm_tiled_" #name "_f32_r32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q, nl, deq, T0, float, 32, 32>;
-
-MUL_MM_TILED(f32,    float4x4,     1,     dequantize_f32,    float)
-MUL_MM_TILED(f16,    half4x4,      1,     dequantize_f16,    half)
-MUL_MM_TILED(q4_0,   block_q4_0,   2,     dequantize_q4_0,   float)
-MUL_MM_TILED(q4_1,   block_q4_1,   2,     dequantize_q4_1,   float)
-MUL_MM_TILED(q5_0,   block_q5_0,   2,     dequantize_q5_0,   float)
-MUL_MM_TILED(q5_1,   block_q5_1,   2,     dequantize_q5_1,   float)
-MUL_MM_TILED(q8_0,   block_q8_0,   2,     dequantize_q8_0,   float)
-MUL_MM_TILED(q2_K,   block_q2_K,   QK_NL, dequantize_q2_K,   float)
-MUL_MM_TILED(q3_K,   block_q3_K,   QK_NL, dequantize_q3_K,   float)
-MUL_MM_TILED(q4_K,   block_q4_K,   QK_NL, dequantize_q4_K,   float)
-MUL_MM_TILED(q5_K,   block_q5_K,   QK_NL, dequantize_q5_K,   float)
-MUL_MM_TILED(q6_K,   block_q6_K,   QK_NL, dequantize_q6_K,   float)
-MUL_MM_TILED(iq4_nl, block_iq4_nl, 2,     dequantize_iq4_nl, float)
-MUL_MM_TILED(iq4_xs, block_iq4_xs, QK_NL, dequantize_iq4_xs, float)
+template [[host_name("kernel_mul_mm_tiled_f32_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<float4x4,      1,     dequantize_f32,    float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_f32_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<float4x4,      1,     dequantize_f32,    float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_f16_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<half4x4,       1,     dequantize_f16,    half,  float, 32>;
+template [[host_name("kernel_mul_mm_tiled_f16_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<half4x4,       1,     dequantize_f16,    half,  float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q4_0_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q4_0,    2,     dequantize_q4_0,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q4_0_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q4_0,    2,     dequantize_q4_0,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q4_1_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q4_1,    2,     dequantize_q4_1,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q4_1_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q4_1,    2,     dequantize_q4_1,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q5_0_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q5_0,    2,     dequantize_q5_0,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q5_0_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q5_0,    2,     dequantize_q5_0,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q5_1_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q5_1,    2,     dequantize_q5_1,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q5_1_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q5_1,    2,     dequantize_q5_1,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q8_0_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q8_0,    2,     dequantize_q8_0,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q8_0_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q8_0,    2,     dequantize_q8_0,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q2_K_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q2_K,    QK_NL, dequantize_q2_K,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q2_K_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q2_K,    QK_NL, dequantize_q2_K,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q3_K_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q3_K,    QK_NL, dequantize_q3_K,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q3_K_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q3_K,    QK_NL, dequantize_q3_K,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q4_K_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q4_K,    QK_NL, dequantize_q4_K,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q4_K_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q4_K,    QK_NL, dequantize_q4_K,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q5_K_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q5_K,    QK_NL, dequantize_q5_K,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q5_K_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q5_K,    QK_NL, dequantize_q5_K,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_q6_K_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q6_K,    QK_NL, dequantize_q6_K,   float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_q6_K_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_q6_K,    QK_NL, dequantize_q6_K,   float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_iq4_nl_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_iq4_nl,  2,     dequantize_iq4_nl, float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_iq4_nl_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_iq4_nl,  2,     dequantize_iq4_nl, float, float, 64>;
+template [[host_name("kernel_mul_mm_tiled_iq4_xs_f32_c32")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_iq4_xs,  QK_NL, dequantize_iq4_xs, float, float, 32>;
+template [[host_name("kernel_mul_mm_tiled_iq4_xs_f32_c64")]] kernel mul_mm_tiled_t kernel_mul_mm_tiled<block_iq4_xs,  QK_NL, dequantize_iq4_xs, float, float, 64>;
