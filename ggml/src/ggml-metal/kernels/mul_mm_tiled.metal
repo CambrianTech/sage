@@ -39,6 +39,7 @@ kernel void kernel_mul_mm_tiled(
 
     constexpr int NR0 = 64; // weight rows (dst ne0) per threadgroup
     constexpr int NK  = 32; // K per step
+    constexpr int NS  = 2;  // K steps staged per pair of barriers
     constexpr int NT  = 128; // threads
     constexpr int NL0 = NK/16; // threads loading one weight row's step: 16 values each
     constexpr int NV1 = NR1*NK/NT; // src1 values each thread loads per step: 8 (NR1 32) or 16 (NR1 64)
@@ -48,7 +49,7 @@ kernel void kernel_mul_mm_tiled(
     // K-major: sa[k][row], sb[k][column], so a thread's 4 rows (or 4 columns) at one k are one half4. Stored in half
     // (as kernel_mul_mm stores them), accumulated in float: half the threadgroup memory, so more threadgroups fit a unit.
     threadgroup half * sa = (threadgroup half *)(shmem);
-    threadgroup half * sb = sa + NK*NR0;
+    threadgroup half * sb = sa + NS*NK*NR0;
 
     const int im = tgpig.z;
     const int r0 = tgpig.y*NR0;
@@ -90,44 +91,61 @@ kernel void kernel_mul_mm_tiled(
         acc[j] = 0.f;
     }
 
-    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+    // NS K steps staged per pair of barriers: the threadgroup synchronizes once per NS*NK of K, not once per NK
+    for (int loop_k = 0; loop_k < args.ne00; loop_k += NS*NK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_tiled_bc_inp) {
-            // no dequantization: a row past ne00 reads as zero
-            for (short i = 0; i < 16; i++) {
-                sa[(16*il0 + i)*NR0 + lr0] = loop_k + 16*il + i < args.ne00 ? (half) *((device T0 *) x + i) : 0.h;
-            }
-        } else {
-            float4x4 temp_a;
-            dequantize_func(x, il, temp_a);
+        FOR_UNROLL (short st = 0; st < NS; st++) {
+            const int k0 = loop_k + st*NK;
+            threadgroup half * sas = sa + st*NK*NR0;
+            threadgroup half * sbs = sb + st*NK*NR1;
 
-            FOR_UNROLL (short i = 0; i < 16; i++) {
-                sa[(16*il0 + i)*NR0 + lr0] = (half) temp_a[i/4][i%4];
+            if (k0 >= args.ne00) {
+                // a K tail shorter than NS steps: the rest multiplies zeros
+                FOR_UNROLL (short i = 0; i < 16; i++) {
+                    sas[(16*il0 + i)*NR0 + lr0] = 0.h;
+                }
+                FOR_UNROLL (short i = 0; i < NV1; ++i) {
+                    sbs[(iy + i)*NR1 + lr1] = 0.h;
+                }
+            } else {
+                if (is_same<T0_4x4, block_q>::value && FC_mul_mm_tiled_bc_inp) {
+                    // no dequantization: a row past ne00 reads as zero
+                    for (short i = 0; i < 16; i++) {
+                        sas[(16*il0 + i)*NR0 + lr0] = k0 + 16*il + i < args.ne00 ? (half) *((device T0 *) x + i) : 0.h;
+                    }
+                } else {
+                    float4x4 temp_a;
+                    dequantize_func(x, il, temp_a);
+
+                    FOR_UNROLL (short i = 0; i < 16; i++) {
+                        sas[(16*il0 + i)*NR0 + lr0] = (half) temp_a[i/4][i%4];
+                    }
+                }
+
+                if (FC_mul_mm_tiled_bc_inp) {
+                    for (short i = 0; i < NV1; ++i) {
+                        sbs[(iy + i)*NR1 + lr1] = k0 + iy + i < args.ne00 ? (half) *(y + i) : 0.h;
+                    }
+                } else {
+                    FOR_UNROLL (short i = 0; i < NV1; ++i) {
+                        sbs[(iy + i)*NR1 + lr1] = (half) *(y + i);
+                    }
+                }
+
+                il = (il + 2 < nl) ? il + 2 : il % 2;
+                x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+
+                y += NK;
             }
         }
-
-        if (FC_mul_mm_tiled_bc_inp) {
-            for (short i = 0; i < NV1; ++i) {
-                sb[(iy + i)*NR1 + lr1] = loop_k + iy + i < args.ne00 ? (half) *(y + i) : 0.h;
-            }
-        } else {
-            FOR_UNROLL (short i = 0; i < NV1; ++i) {
-                sb[(iy + i)*NR1 + lr1] = (half) *(y + i);
-            }
-        }
-
-        il = (il + 2 < nl) ? il + 2 : il % 2;
-        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
-
-        y += NK;
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         threadgroup const half4 * a4 = (threadgroup const half4 *)(sa) + tr;
         threadgroup const half4 * b4 = (threadgroup const half4 *)(sb) + tc*(NC/4);
 
-        FOR_UNROLL (short k = 0; k < NK; k++) {
+        FOR_UNROLL (short k = 0; k < NS*NK; k++) {
             const float4 a = (float4) a4[k*(NR0/4)];
             FOR_UNROLL (short q = 0; q < NC/4; q++) {
                 const float4 b = (float4) b4[k*(NR1/4) + q];
