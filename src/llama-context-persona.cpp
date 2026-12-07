@@ -1,6 +1,7 @@
 // Continuum fork (CONTINUUM-ENGINE 4.14): a mind's KV moves through a context (save, load, bind, checkpoint, rewind)
 // and their public seam, kept beside llama-context.cpp so upstream's context merges without touching it.
 #include "llama-context.h"
+#include "llama-reserve.h" // Continuum
 
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -322,4 +323,38 @@ int32_t llama_persona_storage_reserve(llama_context * ctx, llama_persona * perso
         return (int32_t) llama_persona_move::unsupported;
     }
     return (int32_t) memory->persona_reserve_storage(persona->blocks);
+}
+
+int32_t llama_persona_storage_commit(llama_context * ctx, uint32_t rows) {
+    const llama_memory_t memory = llama_get_memory(ctx);
+    if (memory == nullptr) {
+        return (int32_t) llama_persona_move::unsupported;
+    }
+    return (int32_t) (memory->persona_commit_view(rows) ? llama_persona_move::done : llama_persona_move::out_of_memory);
+}
+
+int32_t llama_persona_storage_demote(llama_context * ctx, llama_persona * persona, uint32_t keep) {
+    const llama_memory_t memory = llama_get_memory(ctx);
+    if (memory == nullptr) {
+        return (int32_t) llama_persona_move::unsupported;
+    }
+    llama_synchronize(ctx); // nothing queued still reads or writes the rows given back
+    persona->blocks.pending.settle();
+    return (int32_t) memory->persona_demote_storage(persona->blocks, keep);
+}
+
+size_t llama_persona_storage_held(const llama_persona * persona) {
+    size_t bytes = 0;
+    for (const auto & buf : persona->blocks.kv.storage.bufs) {
+        bytes += llama_reserve::held(buf.get());
+    }
+    for (const auto & buf : persona->blocks.rs.storage.own.bufs) {
+        bytes += llama_reserve::held(buf.get());
+    }
+    return bytes;
+}
+
+uint32_t llama_persona_storage_rows_away(const llama_persona * persona) {
+    const llama_kv_storage & st = persona->blocks.kv.storage;
+    return st.away ? persona->blocks.kv.n_rows - st.away_from : 0;
 }

@@ -35,6 +35,11 @@ llama_persona_move reserve(const std::vector<ggml_tensor *> & own, tensors & out
 // (`ggml_backend_dev_buffer_from_host_ptr`; Metal: newBufferWithBytesNoCopy). Nothing is cleared: the bytes are hers.
 llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, tensors & out);
 
+// Her storage as `reserve` lays it out, but in a reserved range of each buffer type with nothing committed
+// (llama-reserve.h): only the rows she writes ever hold device memory. unsupported where a backend cannot reserve; never
+// allocated whole (a whole window per mind is what oversubscribed the 5090, 2026-11-27).
+llama_persona_move reserve_on_touch(const std::vector<ggml_tensor *> & own, tensors & out);
+
 // Point each of `own` at the matching tensor of `to` (`nullptr`: back at its own memory). `saved` records the own
 // memory on first use. A built graph holds the old addresses: the context drops its graphs after every move.
 void point(const std::vector<ggml_tensor *> & own, const std::vector<ggml_tensor *> * to, std::vector<memory> & saved);

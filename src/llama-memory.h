@@ -60,6 +60,10 @@ struct llama_memory_bufs {
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> bufs;
 
     const bool no_alloc;
+
+    // Continuum (llama-reserve.h): tensors laid out in a reserved range of their device, committed where they are used,
+    // where the device's backend reserves; elsewhere allocated whole as always
+    bool reserve = false;
 };
 
 enum llama_memory_status {
@@ -228,6 +232,14 @@ struct llama_memory_i {
     }
     virtual llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
         (void) blocks; (void) base; (void) bytes;
+        return llama_persona_move::unsupported;
+    }
+    // Continuum (llama-reserve.h): the first `rows` rows of what the stream views committed before a step writes or reads
+    // them (true where memory is allocated whole); a parked mind's reserved storage demoted: her rows to her host rows,
+    // her device memory released, until her next bind commits and uploads them
+    virtual bool persona_commit_view(uint32_t rows) const { (void) rows; return true; }
+    virtual llama_persona_move persona_demote_storage(llama_persona_blocks & blocks, uint32_t keep) const {
+        (void) blocks; (void) keep;
         return llama_persona_move::unsupported;
     }
     // Continuum: how a mind's rows move when she has no storage the memory can view (llama-persona-rows.h); the

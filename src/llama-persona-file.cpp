@@ -10,6 +10,7 @@
 // fingerprints, layer and cell counts, a complete read), so a refused read leaves her as she was.
 
 #include "llama.h"
+#include "llama-reserve.h" // Continuum
 #include "llama-persona.h"
 #include "ggml-backend.h"
 
@@ -68,7 +69,12 @@ struct writer {
     // The buffer is the device's pinned host memory where it has one (CUDA): the DMA lands where the write reads, with
     // no driver bounce copy through pageable memory. A device without one (CPU, Metal's shared memory) has no faster
     // host memory to offer, so the buffer is ordinary memory.
+    // every row on the device (her recurrent storage: whole or none)
     void rows_of(const std::vector<ggml_tensor *> & layers, const std::vector<size_t> & row, uint32_t n_rows) {
+        rows_of(layers, row, n_rows, n_rows, {});
+    }
+    void rows_of(const std::vector<ggml_tensor *> & layers, const std::vector<size_t> & row, uint32_t n_rows, uint32_t on_device,
+                 const std::vector<llama_persona_rows> & away) {
         put<uint32_t>((uint32_t) layers.size());
         size_t largest = 0;
         ggml_backend_buffer_type_t pinned = nullptr;
@@ -83,11 +89,15 @@ struct writer {
         std::vector<uint8_t> ordinary(held ? 0 : largest);
         uint8_t * staging = held ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(held.get())) : ordinary.data();
         for (size_t i = 0; i < layers.size() && ok; ++i) {
-            const size_t n = layers[i] ? row[i] * n_rows : 0;
+            const size_t n    = layers[i] ? row[i] * n_rows : 0;
+            const size_t here = layers[i] ? row[i] * std::min(on_device, n_rows) : 0;
             put<uint64_t>(n);
-            if (n > 0) {
-                ggml_backend_tensor_get(layers[i], staging, 0, n);
-                out(staging, n);
+            if (here > 0) {
+                ggml_backend_tensor_get(layers[i], staging, 0, here);
+                out(staging, here);
+            }
+            if (n > here) { // given back: her host rows hold rows [on_device, n_rows) exactly
+                out(away[i].data(), n - here);
             }
         }
     }
@@ -229,8 +239,10 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     if (attached > 0) {
         // nothing: her rows are her storage
     } else if (b.kv.storage.held()) {
-        w.rows_of(b.kv.storage.k, b.geometry.k_row, b.kv.n_rows);
-        w.rows_of(b.kv.storage.v, b.geometry.v_row, b.kv.n_rows);
+        // rows on the device, then any given back (llama-reserve.h) from her host rows: one layer's rows in order
+        const uint32_t on_device = b.kv.storage.away ? b.kv.storage.away_from : b.kv.n_rows;
+        w.rows_of(b.kv.storage.k, b.geometry.k_row, b.kv.n_rows, on_device, b.kv.k);
+        w.rows_of(b.kv.storage.v, b.geometry.v_row, b.kv.n_rows, on_device, b.kv.v);
     } else {
         w.rows(b.kv.k);
         w.rows(b.kv.v);
@@ -414,7 +426,17 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     b.pending.settle(); // her rows are replaced below: none of her old ones may still be in flight
     b.kv.n_rows = n_rows;
     b.kv.rows_id = 0;   // written by the CPU: no stream holds these rows
-    if (b.kv.storage.held()) {
+    if (b.kv.storage.held() && b.kv.storage.reserved) {
+        // storage committed on touch (llama-reserve.h): her rows wait in her host rows and are committed and uploaded
+        // at her bind, so a restore takes no device memory before she is scheduled
+        b.kv.k.swap(k);
+        b.kv.v.swap(v);
+        for (ggml_tensor * t : b.kv.storage.k) { llama_reserve::release_rows(t, 0); }
+        for (ggml_tensor * t : b.kv.storage.v) { llama_reserve::release_rows(t, 0); }
+        b.kv.storage.committed_rows = 0;
+        b.kv.storage.away = true;
+        b.kv.storage.away_from = 0;
+    } else if (b.kv.storage.held()) {
         // the Core's pointer move: her rows land in her own storage, one transfer per layer
         for (size_t i = 0; i < k.size(); ++i) {
             if (!k[i].empty()) { ggml_backend_tensor_set(b.kv.storage.k[i], k[i].data(), 0, k[i].size()); }

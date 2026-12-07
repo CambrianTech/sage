@@ -200,6 +200,13 @@ public:
     void persona_view(llama_kv_storage * storage);
     // zero what the stream reads now (its own buffers or a mind's), never a parked mind's storage
     bool persona_clear_view();
+    // Continuum (llama-reserve.h): rows of what the stream views committed before work touches them; false: no room
+    bool persona_commit_view(uint32_t rows) const override;
+    bool persona_commit_for(const slot_info & sinfo) const;
+    bool persona_commit_rows(const std::vector<ggml_tensor *> & tensors, uint32_t rows, uint32_t & committed) const;
+    bool persona_commit_storage(const llama_kv_storage & storage, uint32_t rows) const;
+    static void persona_copy_rows(ggml_tensor * from, ggml_tensor * to, uint32_t rows);
+    llama_persona_move persona_demote_storage(llama_persona_blocks & blocks, uint32_t keep) const override;
     size_t persona_storage_bytes() const override;
     bool persona_storage_viewable() const override;
     llama_persona_move persona_reserve_storage(llama_persona_blocks & blocks) const override;
@@ -378,6 +385,7 @@ private:
     llama_memory_bufs ctxs_bufs;
     std::vector<llama_persona_memory> persona_own;        // per layer K then V: the stream's own memory, before its first view
     llama_kv_storage *          persona_viewed = nullptr; // the mind's storage the stream views now, or nullptr
+    mutable uint32_t            persona_own_committed = 0; // rows of the stream's own memory committed (llama-reserve.h)
     const llama_persona_copier * persona_copier = nullptr; // how her rows move without storage of her own (the context's)
     std::vector<uint32_t>       persona_clean;            // per stream: its first rows still equal to the rows it was loaded from
     std::vector<uint64_t>       persona_clean_of;         // per stream: whose rows those are (llama_kv_stream_blocks::rows_id; 0: none)

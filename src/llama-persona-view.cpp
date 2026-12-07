@@ -1,6 +1,7 @@
 // Continuum fork (UNIFIED-PAGING.md, slices 2 and 2c): see llama-persona-view.h. Kept in its own file so upstream's
 // caches merge without touching it.
 #include "llama-persona-view.h"
+#include "llama-reserve.h"
 
 #include <algorithm>
 #include <map>
@@ -45,6 +46,28 @@ ggml_context * metadata_for(size_t n) {
     return ggml_init(params);
 }
 
+// her tensors shaped as `own`, one metadata context per buffer type, nothing allocated (false: no metadata memory)
+bool shaped(const std::vector<ggml_tensor *> & own, tensors & fresh, std::map<ggml_backend_buffer_type_t, ggml_context *> & by_type) {
+    for (const ggml_tensor * t : own) {
+        if (t == nullptr) {
+            fresh.t.push_back(nullptr);
+            continue;
+        }
+        const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        auto it = by_type.find(buft);
+        if (it == by_type.end()) {
+            ggml_context * ctx = metadata_for(own.size());
+            if (ctx == nullptr) {
+                return false;
+            }
+            fresh.ctxs.emplace_back(ctx);
+            it = by_type.emplace(buft, ctx).first;
+        }
+        fresh.t.push_back(ggml_new_tensor(it->second, t->type, GGML_MAX_DIMS, t->ne));
+    }
+    return true;
+}
+
 } // namespace
 
 size_t bytes(const std::vector<ggml_tensor *> & own) {
@@ -68,22 +91,8 @@ llama_persona_move reserve(const std::vector<ggml_tensor *> & own, tensors & out
     }
     tensors fresh;
     std::map<ggml_backend_buffer_type_t, ggml_context *> by_type;
-    for (const ggml_tensor * t : own) {
-        if (t == nullptr) {
-            fresh.t.push_back(nullptr);
-            continue;
-        }
-        const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
-        auto it = by_type.find(buft);
-        if (it == by_type.end()) {
-            ggml_context * ctx = metadata_for(own.size());
-            if (ctx == nullptr) {
-                return llama_persona_move::out_of_memory;
-            }
-            fresh.ctxs.emplace_back(ctx);
-            it = by_type.emplace(buft, ctx).first;
-        }
-        fresh.t.push_back(ggml_new_tensor(it->second, t->type, GGML_MAX_DIMS, t->ne));
+    if (!shaped(own, fresh, by_type)) {
+        return llama_persona_move::out_of_memory;
     }
     for (const auto & [buft, ctx] : by_type) {
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
@@ -91,6 +100,26 @@ llama_persona_move reserve(const std::vector<ggml_tensor *> & own, tensors & out
             return llama_persona_move::out_of_memory;
         }
         ggml_backend_buffer_clear(buf, 0);
+        fresh.bufs.emplace_back(buf);
+    }
+    out = std::move(fresh);
+    return llama_persona_move::done;
+}
+
+llama_persona_move reserve_on_touch(const std::vector<ggml_tensor *> & own, tensors & out) {
+    if (bytes(own) == 0) {
+        return llama_persona_move::unsupported;
+    }
+    tensors fresh;
+    std::map<ggml_backend_buffer_type_t, ggml_context *> by_type;
+    if (!shaped(own, fresh, by_type)) {
+        return llama_persona_move::out_of_memory;
+    }
+    for (const auto & [buft, ctx] : by_type) {
+        ggml_backend_buffer_t buf = llama_reserve::alloc(ctx, buft);
+        if (buf == nullptr) {
+            return llama_persona_move::unsupported;
+        }
         fresh.bufs.emplace_back(buf);
     }
     out = std::move(fresh);

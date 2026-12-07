@@ -1063,10 +1063,23 @@ extern "C" {
     LLAMA_API size_t  llama_persona_storage_bytes(const struct llama_context * ctx);
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
     // Whether her storage can be caller memory (the KV device wraps host memory). Where it cannot, storage_reserve
-    // gives her storage in the fork's own device memory (VRAM), hers for life and viewed the same way; out_of_memory
-    // when it does not fit, and she moves by row copy until room is made.
+    // gives her storage in the fork's own device memory: her whole window reserved as address space, device memory
+    // committed only for the rows she writes (ggml-backend-reserve.h; unsupported where the device cannot reserve,
+    // never allocated whole). Viewed the same way as attached storage.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);
     LLAMA_API int32_t llama_persona_storage_reserve(struct llama_context * ctx, struct llama_persona * persona);
+    // The first `rows` rows of what the stream views given device memory now, ahead of the steps that will write them
+    // (a step commits its own rows otherwise, and finds no slot when there is no room): out_of_memory when the device
+    // has no room, done otherwise (at once where memory is allocated whole).
+    LLAMA_API int32_t llama_persona_storage_commit(struct llama_context * ctx, uint32_t rows);
+    // A parked mind's reserved storage gives device memory back from row `keep` on: those rows wait in her host rows
+    // (pinned where the device has it) and her next bind commits and uploads exactly them. Synchronizes the context
+    // first. stream_not_empty while she is bound; unsupported for storage not reserved on touch.
+    LLAMA_API int32_t llama_persona_storage_demote(struct llama_context * ctx, struct llama_persona * persona, uint32_t keep);
+    // The device bytes her storage holds now (committed rows of reserved storage; all of it otherwise), and how many of
+    // her rows wait in host memory, given back.
+    LLAMA_API size_t   llama_persona_storage_held(const struct llama_persona * persona);
+    LLAMA_API uint32_t llama_persona_storage_rows_away(const struct llama_persona * persona);
 
     // Continuum fork (CONTINUUM-ENGINE 4.16; UNIFIED-PAGING slice 2): her record on disk and back, so a restart demotes
     // her instead of dropping her. write_file writes what a completed save holds (file_mismatch when none) to `path`

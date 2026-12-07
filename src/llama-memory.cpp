@@ -1,4 +1,5 @@
 #include "llama-memory.h"
+#include "llama-reserve.h" // Continuum
 
 #include "llama-ext.h"
 #include "llama-io.h"
@@ -114,7 +115,10 @@ ggml_backend_buffer_ptr llama_memory_bufs::alloc_buf(ggml_context * ctx, ggml_ba
 }
 
 ggml_backend_buffer_t llama_memory_bufs::emplace(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft, const char * name) {
-    ggml_backend_buffer_ptr buf = alloc_buf(ctx.get(), buft, no_alloc, name);
+    ggml_backend_buffer_ptr buf(reserve && !no_alloc ? llama_reserve::alloc(ctx.get(), buft) : nullptr); // Continuum
+    if (!buf) {
+        buf = alloc_buf(ctx.get(), buft, no_alloc, name);
+    }
 
     // initialize the buffer to avoid NaNs in the padding
     ggml_backend_buffer_clear(buf.get(), 0);
@@ -133,7 +137,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_bufs::memory_breakdown
             GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) == nullptr);
             ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
         } else {
-            ret[buft] += ggml_backend_buffer_get_size(buf.get());
+            ret[buft] += llama_reserve::held(buf.get()); // Continuum: what a reserved range has committed
         }
     }
     return ret;

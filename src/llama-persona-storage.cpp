@@ -6,6 +6,9 @@
 // Kept beside llama-kv-cache.cpp so upstream's cache merges without touching it.
 #include "llama-kv-cache.h"
 #include "llama-persona-view.h"
+#include "llama-reserve.h"
+
+#include <algorithm>
 
 #include <utility>
 
@@ -86,11 +89,111 @@ bool llama_kv_cache::persona_clear_view() {
         return false;
     }
     for (ggml_tensor * t : persona_tensors()) {
-        if (t != nullptr) {
-            ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        if (t == nullptr) {
+            continue;
+        }
+        // storage committed on touch: only its committed rows exist, and only they are cleared
+        const size_t n = persona_viewed->reserved ? std::min(ggml_nbytes(t), size_t(persona_viewed->committed_rows) * t->nb[1]) : ggml_nbytes(t);
+        if (n > 0) {
+            ggml_backend_tensor_memset(t, 0, 0, n);
         }
     }
     return true;
+}
+
+namespace {
+// attention reads rows up to the cell count padded as get_n_kv pads it, and a kernel may read past those by the
+// backend's row padding (CUDA's MATRIX_ROW_PADDING): both are committed with the rows a step writes
+constexpr uint32_t N_KV_PAD  = 256;
+constexpr uint32_t READ_PAST = 512;
+} // namespace
+
+bool llama_kv_cache::persona_commit_rows(const std::vector<ggml_tensor *> & tensors, uint32_t rows, uint32_t & committed) const {
+    rows = std::min<uint32_t>(get_size(), GGML_PAD(rows, N_KV_PAD) + READ_PAST);
+    if (rows <= committed) {
+        return true;
+    }
+    for (const ggml_tensor * t : tensors) {
+        if (!llama_reserve::commit_rows(t, rows)) {
+            return false;
+        }
+    }
+    committed = rows;
+    return true;
+}
+
+bool llama_kv_cache::persona_commit_view(uint32_t rows) const {
+    if (!persona_by_pointer()) {
+        return true; // several streams: never reserved (llama_memory_bufs::reserve is set only on the Core's shape)
+    }
+    // the stream's tensors point at what it views (her storage or its own memory), so they commit exactly that
+    return persona_commit_rows(persona_tensors(), rows, persona_viewed ? persona_viewed->committed_rows : persona_own_committed);
+}
+
+bool llama_kv_cache::persona_commit_storage(const llama_kv_storage & storage, uint32_t rows) const {
+    return !storage.reserved || persona_commit_rows(listed(storage), rows, storage.committed_rows);
+}
+
+bool llama_kv_cache::persona_commit_for(const slot_info & sinfo) const {
+    if (!persona_by_pointer() || sinfo.n_stream() == 0) {
+        return true;
+    }
+    uint32_t rows = v_cells[0].used_max_p1();
+    for (const uint32_t idx : sinfo.idxs[0]) {
+        rows = std::max(rows, idx + 1);
+    }
+    return persona_commit_view(rows);
+}
+
+// A parked mind's storage gives device memory back from row `keep` on (her newest rows; whole granules are released, so
+// up to one granule past `keep` may stay committed): those of her rows (as of her last save) are read into her host rows,
+// in the device's pinned memory where it has one, and her next bind commits and uploads exactly them
+// (persona_check_load, persona_commit_load). Only what a running mind needs is given back, never her whole storage by
+// default (the 5090's pair overflowed the card by 0.3-0.47 GB, Codex 2026-12-07). The caller has synchronized the
+// context: no queued work still writes or reads her storage.
+llama_persona_move llama_kv_cache::persona_demote_storage(llama_persona_blocks & blocks, uint32_t keep) const {
+    llama_kv_storage & st = blocks.kv.storage;
+    if (!st.held() || !st.reserved) {
+        return llama_persona_move::unsupported;
+    }
+    if (st.viewer != nullptr) {
+        return llama_persona_move::stream_not_empty; // bound: she is on the Core
+    }
+    const uint32_t n    = blocks.kv.n_rows;
+    const uint32_t from = std::min(keep, st.away ? st.away_from : n); // rows already away stay in her host rows
+    if (from >= (st.away ? st.away_from : n)) {
+        return llama_persona_move::done; // nothing past `keep` is on the device
+    }
+    // her host rows hold rows [from, n): the rows newly away first, then those already away
+    ggml_backend_buffer_type_t rows_type = persona_copier ? persona_copier->rows_type() : nullptr;
+    const uint32_t on_device_to = st.away ? st.away_from : n;
+    blocks.kv.k.resize(st.k.size());
+    blocks.kv.v.resize(st.v.size());
+    for (size_t i = 0; i < st.k.size(); ++i) {
+        for (auto [t, rows] : { std::pair { st.k[i], &blocks.kv.k[i] }, std::pair { st.v[i], &blocks.kv.v[i] } }) {
+            if (t == nullptr) {
+                continue;
+            }
+            const size_t row  = ggml_row_size(t->type, t->ne[0]);
+            const size_t had  = rows->size();                 // rows [on_device_to, n) already away
+            const size_t more = row * (on_device_to - from);  // rows [from, on_device_to) going away now
+            llama_persona_rows out;
+            out.resize(more + had, rows_type);
+            ggml_backend_tensor_get(t, out.data(), row * from, more);
+            if (had > 0) {
+                std::copy(rows->data(), rows->data() + had, out.data() + more);
+            }
+            *rows = std::move(out);
+        }
+    }
+    for (size_t i = 0; i < st.k.size(); ++i) {
+        llama_reserve::release_rows(st.k[i], from);
+        llama_reserve::release_rows(st.v[i], from);
+    }
+    st.committed_rows = std::min(st.committed_rows, from);
+    st.away = true;
+    st.away_from = from;
+    return llama_persona_move::done;
 }
 
 // The bytes one mind's storage takes on the Core (0: not the Core's shape, or KV on more than one device).
@@ -113,10 +216,12 @@ llama_persona_move llama_kv_cache::persona_reserve_storage(llama_persona_blocks 
     if (blocks.kv.storage.held()) {
         return llama_persona_move::stream_not_empty;
     }
+    // her window is her address space: reserved whole, committed only where she writes (llama-reserve.h)
     llama_persona_tensors built;
-    const llama_persona_move reserved = llama_persona_view::reserve(persona_tensors(), built);
+    const llama_persona_move reserved = llama_persona_view::reserve_on_touch(persona_tensors(), built);
     if (reserved == llama_persona_move::done) {
         blocks.kv.storage = split(std::move(built));
+        blocks.kv.storage.reserved = true;
     }
     return reserved;
 }
@@ -145,7 +250,8 @@ llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks &
 // while no stream views it (her blocks are built once, before any bind).
 llama_kv_storage::llama_kv_storage(llama_kv_storage && other) noexcept
     : ctxs(std::move(other.ctxs)), bufs(std::move(other.bufs)), k(std::move(other.k)), v(std::move(other.v)),
-      attached_bytes(other.attached_bytes) {
+      attached_bytes(other.attached_bytes), reserved(other.reserved), committed_rows(other.committed_rows), away(other.away),
+      away_from(other.away_from) {
     GGML_ASSERT(other.viewer == nullptr && "a viewed storage never moves");
 }
 
@@ -156,6 +262,10 @@ llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexce
     k    = std::move(other.k);
     v    = std::move(other.v);
     attached_bytes = other.attached_bytes;
+    reserved       = other.reserved;
+    committed_rows = other.committed_rows;
+    away           = other.away;
+    away_from      = other.away_from;
     return *this;
 }
 

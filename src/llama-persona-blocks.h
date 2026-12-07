@@ -31,6 +31,13 @@ struct llama_kv_storage {
     // nonzero only when her storage is memory the caller owns (her mapped file): her rows are already in it, so
     // her record never carries them, and a record that says so binds only to storage of exactly these bytes
     size_t attached_bytes = 0;
+    // reserved on touch (llama-reserve.h): only her first `committed_rows` rows hold device memory. `away`: her rows
+    // from `away_from` on were given back and wait in her blocks' host rows (kv.k, kv.v hold exactly those rows), until
+    // her next bind commits and uploads them; the rows before stay on the device
+    bool             reserved       = false;
+    mutable uint32_t committed_rows = 0;
+    mutable bool     away           = false;
+    mutable uint32_t away_from      = 0;
     bool held() const { return !k.empty(); }
 
     llama_kv_storage() = default;

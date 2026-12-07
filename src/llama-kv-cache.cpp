@@ -284,6 +284,8 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    ctxs_bufs.reserve = persona_by_pointer() && !v_trans; // Continuum: the Core's window as address space (llama-reserve.h)
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
@@ -919,6 +921,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
         }
     }
 
+    if (do_shift && !persona_commit_view(get_size())) { // Continuum: a shift reads every row (llama-reserve.h)
+        LLAMA_LOG_ERROR("%s: no device memory for the K-shift's rows\n", __func__);
+        return updated;
+    }
+
     if (do_shift) {
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
@@ -1174,6 +1181,10 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     }
 
     assert(res.s1 >= res.s0);
+
+    if (!persona_commit_for(res)) { // Continuum: the rows it writes and reads hold device memory, or no slot
+        return { };
+    }
 
     return res;
 }

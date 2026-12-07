@@ -99,6 +99,8 @@ public:
     bool persona_storage_viewable() const override;
     llama_persona_move persona_reserve_storage(llama_persona_blocks & blocks) const override;
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
+    bool persona_commit_view(uint32_t rows) const override { return mem_attn->persona_commit_view(rows); }
+    llama_persona_move persona_demote_storage(llama_persona_blocks & blocks, uint32_t keep) const override { return mem_attn->persona_demote_storage(blocks, keep); }
     llama_persona_move persona_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,
                                           llama_persona_slot & slot) const override;
     void persona_copy_with(const llama_persona_copier * copier) override;

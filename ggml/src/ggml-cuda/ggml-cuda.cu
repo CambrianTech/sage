@@ -4,6 +4,8 @@
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/timed-events.cuh"
+#include "ggml-cuda/reserve.cuh"
+#include "ggml-backend-reserve.h"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -1029,6 +1031,7 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    std::unique_ptr<ggml_cuda_reserve> reserve; // Continuum: address space committed on touch (reserve.cuh), or none
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1036,7 +1039,9 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        CUDA_CHECK(cudaFree(dev_ptr));
+        if (reserve == nullptr) { // Continuum: a reserved range frees its own granules (reserve.cu)
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
     }
 };
 
@@ -1062,7 +1067,8 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         return GGML_STATUS_SUCCESS;
     }
 
-    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+    // Continuum: a reserved range commits zeroed memory where it is used (reserve.cu), so its padding needs no memset
+    if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && ctx->reserve == nullptr) {
         // initialize padding to 0 to avoid possible NaN values
         const size_t original_size = ggml_nbytes(tensor);
         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
@@ -1245,6 +1251,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    if (ctx->reserve != nullptr) { ctx->reserve->clear(value); return; } // Continuum: only what it holds (reserve.cu)
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
@@ -1282,6 +1289,61 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
 
 static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
+}
+
+// Continuum (reserve.cuh): a buffer of the device's own type over a reserved range, nothing committed. It is an ordinary
+// CUDA buffer to every op and copy; only its free and clear know the range is committed on touch.
+ggml_cuda_reserve * ggml_cuda_buffer_reserve_of(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return nullptr;
+    }
+    return ((ggml_backend_cuda_buffer_context *) buffer->context)->reserve.get();
+}
+
+#if defined(GGML_CUDA_RESERVE)
+static ggml_backend_buffer_t ggml_cuda_reserve_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    if (!ggml_backend_buft_is_cuda(buft)) {
+        return nullptr;
+    }
+    const auto * bctx = (const ggml_backend_cuda_buffer_type_context *) buft->context;
+    std::unique_ptr<ggml_cuda_reserve> reserve = ggml_cuda_reserve::make(bctx->device, size);
+    if (reserve == nullptr) {
+        return nullptr;
+    }
+    auto * ctx = new ggml_backend_cuda_buffer_context(bctx->device, reserve->ptr());
+    ctx->reserve = std::move(reserve);
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+static bool ggml_cuda_reserve_commit(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+    ggml_cuda_reserve * r = ggml_cuda_buffer_reserve_of(buffer);
+    return r == nullptr || r->commit(offset, size); // a buffer allocated whole holds every byte already
+}
+
+static size_t ggml_cuda_reserve_decommit(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+    ggml_cuda_reserve * r = ggml_cuda_buffer_reserve_of(buffer);
+    return r == nullptr ? 0 : r->decommit(offset, size);
+}
+
+static size_t ggml_cuda_reserve_committed(ggml_backend_buffer_t buffer) {
+    ggml_cuda_reserve * r = ggml_cuda_buffer_reserve_of(buffer);
+    return r == nullptr ? ggml_backend_buffer_get_size(buffer) : r->committed();
+}
+
+#endif // GGML_CUDA_RESERVE
+
+const struct ggml_backend_reserve_i * ggml_cuda_reserve_interface() {
+#if defined(GGML_CUDA_RESERVE)
+    static const ggml_backend_reserve_i iface = {
+        /* .reserve   = */ ggml_cuda_reserve_buffer,
+        /* .commit    = */ ggml_cuda_reserve_commit,
+        /* .decommit  = */ ggml_cuda_reserve_decommit,
+        /* .committed = */ ggml_cuda_reserve_committed,
+    };
+    return &iface;
+#else
+    return nullptr;
+#endif
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -4963,6 +5025,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_moe_gather_entry") == 0) {
         return (void *)ggml_backend_cuda_moe_gather_entry;
+    }
+    if (strcmp(name, GGML_BACKEND_RESERVE_PROC) == 0) { // Continuum: address space committed on touch (reserve.cuh)
+        return (void *) ggml_cuda_reserve_interface();
     }
     return ggml_cuda_continuum_proc(name); // Continuum: timed events (timed-events.cu)
 }
