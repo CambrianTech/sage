@@ -8,8 +8,10 @@
 //
 // usage: llama-in-place-quote -m model.gguf -c <context> [-b n -ub n -ngl n -fa on] --gene <adapter.gguf>
 //            [--placement shadow|host|device] [--rows n] --at <extent> [--at <extent> ...]
-// Without --gene a fresh adapter (rank 8, attn_q and attn_v, as the fork's tests write) is quoted: a smoke run only;
-// a validator run passes her live gene, so its shape and placement are hers.
+// Without --gene her fresh shadow is quoted, written as serving grows it (continuum in_work.rs grow, learn_policy's
+// defaults: rank 8, alpha 16, attn_q and attn_v, every block; --seed is the low 32 bits of her persona id, which
+// changes no size). The step is serving's (continuum llama safe/learn.rs shadow_params): AdamW at lr 1e-4, recompute
+// on (the backward keeps each layer's residual), the exact walk over the whole window (horizon 0).
 // The whole context (-c) is always quoted first: it must reproduce serving's capacity quote.
 #include "arg.h"
 #include "common.h"
@@ -67,6 +69,7 @@ int main(int argc, char ** argv) {
     std::string gene;
     llama_adapter_placement placement = LLAMA_ADAPTER_PLACEMENT_SHADOW;
     uint32_t rows = 1;
+    uint32_t seed = 42;
     std::vector<uint32_t> extents;
     // this tool's own flags, stripped before the common parse
     std::vector<char *> args { argv[0] };
@@ -74,6 +77,7 @@ int main(int argc, char ** argv) {
         const std::string a = argv[i];
         const bool has_value = i + 1 < argc;
         if (a == "--gene" && has_value) { gene = argv[++i]; }
+        else if (a == "--seed" && has_value) { seed = (uint32_t) std::strtoul(argv[++i], nullptr, 10); }
         else if (a == "--rows" && has_value) { rows = (uint32_t) std::strtoul(argv[++i], nullptr, 10); }
         else if (a == "--at" && has_value) { extents.push_back((uint32_t) std::strtoul(argv[++i], nullptr, 10)); }
         else if (a == "--placement" && has_value) {
@@ -95,7 +99,7 @@ int main(int argc, char ** argv) {
     const bool fresh = gene.empty();
     if (fresh) {
         gene = "in-place-quote.fresh.gguf";
-        if (!common_lora_write_fresh(model, gene, 8, 16, { "attn_q", "attn_v" }, 42)) { fail("a fresh adapter was not written"); }
+        if (!common_lora_write_fresh(model, gene, 8, 16.0f, { "attn_q", "attn_v" }, seed, 0)) { fail("a fresh adapter was not written"); }
     }
     llama_adapter_lora * adapter = llama_adapter_lora_init_placed(model, gene.c_str(), placement);
     float scale = 1.0f;
@@ -104,14 +108,21 @@ int main(int argc, char ** argv) {
     block moments;
     llama_opt_params op{};
     op.param_filter = llama_opt_param_filter_all;
-    op.get_opt_pars = [](void *) { return ggml_opt_get_default_optimizer_params(nullptr); };
+    op.get_opt_pars = [](void *) {
+        auto p = ggml_opt_get_default_optimizer_params(nullptr);
+        p.adamw.alpha = 1e-4f;
+        return p;
+    };
     op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
     op.adapter = adapter;
+    op.recompute = true;
+    op.walk_exact = true;
+    op.walk_horizon = 0;
     op.static_storage = block::give;
     op.static_storage_data = &moments;
     if (!llama_opt_init(ctx, model, op)) { fail(llama_opt_failure(ctx)); }
 
-    printf("in-place step of %u labelled row(s), context %u, %s adapter, placement %s\n", rows, whole, fresh ? "a fresh" : "her",
+    printf("in-place step of %u labelled row(s), context %u, recompute on, exact walk, %s adapter, placement %s\n", rows, whole, fresh ? "a fresh" : "her",
            placement == LLAMA_ADAPTER_PLACEMENT_HOST ? "host" : placement == LLAMA_ADAPTER_PLACEMENT_DEVICE ? "device" : "shadow");
     printf("%10s %16s %16s %16s %5s %16s %16s\n", "extent", "device req B", "device held B", "device short B", "fits", "host req B", "host held B");
     std::vector<uint32_t> all { whole };
