@@ -3,6 +3,9 @@
 #include "llama-context.h"
 #include "llama-model.h"
 #include "llama-batch.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
+#include "llama-walk.h"
 #include <algorithm>
 #include <limits>
 
@@ -18,7 +21,7 @@ static void one_sequence_with_outputs(llama_ubatch & ubatch, uint32_t rows) {
     }
 }
 
-bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void * user_data, opt_measure_phase phases, ggml_backend_sched_t held, uint32_t reply_rows, uint32_t lesson_rows) {
+bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void * user_data, opt_measure_phase phases, ggml_backend_sched_t held, uint32_t reply_rows, uint32_t lesson_rows, uint32_t tile_rows) {
     if (!callback || !opt_shadow || opt_reply || !memory) {
         opt_failure = "learning preflight requires a selected shadow and an idle learning boundary";
         return false;
@@ -53,9 +56,48 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     for (auto & res : gf_res_prev) { res->reset(); } // both result slots
     gf_res_prev_active = nullptr;
     cparams.training = true;
-    cparams.walk_active = false;
+    // A TILE of the exact walk (IN-PROCESS-LEARNING.md, "Memory"): the graph llama_opt_learn_step trains a tile of
+    // `tile_rows` with, the last tile of a reply of `reply_rows` ending a lesson of `lesson_rows`, so it attends to the
+    // whole lesson and taps every reply row before it into the walk's host accumulator: the most any tile of that
+    // lesson reads. A tile ends inside its unit and keeps nothing, so no second arena is priced beside it: it grows
+    // into the scheduler serving already holds. Its host memory is the walk's own plan's (llama_walk_plan).
+    const bool tile = phases == opt_measure_phase::tile;
+    cparams.walk_active = tile;
+    llama_walk_acc acc; // declared after the guard: unbound before the guard restores cparams
+    const llama_memory_recurrent * recr = nullptr;
+    size_t walk_host = 0;
+    if (tile) {
+        if (tile_rows == 0 || reply_rows < tile_rows) {
+            opt_failure = "a tile's cost needs a tile no longer than its reply";
+            return false;
+        }
+        if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            recr = hybrid->get_mem_recr();
+        } else {
+            recr = dynamic_cast<llama_memory_recurrent *>(memory.get());
+        }
+        std::vector<llama_token> labels(lesson_rows, -1);
+        std::fill(labels.end() - reply_rows, labels.end(), 0);
+        auto plan = llama_walk_plan::of(labels, lesson_rows, tile_rows);
+        plan.mark_exact(opt_walk_horizon_req);
+        const uint32_t n_pos = plan.longest_run();
+        const size_t kv = llama_walk_acc::kv_bytes(model.hparams, n_pos);
+        const size_t state = llama_walk_acc::state_bytes(recr);
+        walk_host = plan.host_bytes(plan.stride_for(opt_walk_host_budget, kv, state), kv, state);
+        if (!acc.init(model.hparams, recr, n_pos, cparams)) {
+            opt_failure = "the walk's gradient accumulator (host memory) could not be allocated to price a tile";
+            return false;
+        }
+        const uint32_t run = lesson_rows - reply_rows; // the reply's first row: the accumulator's row 0
+        acc.start_run(run);
+        cparams.walk_exact           = true;
+        cparams.walk_grad_from       = std::max(run, llama_walk_plan::grad_from(lesson_rows - tile_rows, opt_walk_horizon_req));
+        cparams.walk_surrogate       = true;
+        cparams.walk_state_surrogate = recr != nullptr;
+        cparams.n_batch = cparams.n_ubatch = tile_rows;
+    }
     // Shape only: attention still sees the full served memory, without token cuts.
-    const uint32_t chunk = reply_rows ? reply_rows : cparams.n_ctx_seq;
+    const uint32_t chunk = tile ? tile_rows : reply_rows ? reply_rows : cparams.n_ctx_seq;
     size_t max_nodes = graph_max_nodes();
     if (cparams.flash_attn && !cparams.fa_back_native) {
         max_nodes += (size_t) model.hparams.n_layer() * ggml_flash_attn_ext_back_n_nodes(opt_n_ctx_train, 0);
@@ -81,6 +123,14 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         ubatch.label_weight = label_weights.data();
         // opt_learn_step requests public logits at every labelled row; reserving a batch leaves output flags zero
         one_sequence_with_outputs(ubatch, chunk);
+        if (tile) {
+            // at the horizon's end: the most cached positions a tile of it reads and taps
+            for (uint32_t d = 0; d < ubatch.n_pos; ++d) {
+                for (uint32_t i = 0; i < chunk; ++i) {
+                    ubatch.pos[d*chunk + i] = (llama_pos) (lesson_rows - chunk + i);
+                }
+            }
+        }
         const auto params = graph_params(&res, ubatch, mctx.get(), graph_type());
         auto * graph = model.build_graph(params);
         bool ok = false;
@@ -92,9 +142,23 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
                 2*ggml_graph_overhead_custom(count, true), nullptr, true}));
             auto probe = ggml_opt_init(opt_params_base);
             ggml_opt_set_next_label_weights(probe, ubatch.label_weight != nullptr);
-            ggml_opt_set_next_step(probe, commit, 1.0f, nullptr);
+            ggml_opt_set_next_step(probe, commit, 1.0f, tile ? res.t_walk_surrogate : nullptr);
             ggml_opt_prepare_alloc_slices(probe, opt_meta.get(), graph, res.get_inp_tokens(),
                     res.t_loss_slices.data(), res.t_loss_slices.size());
+            if (tile) {
+                // the walk's taps, registered as a trained tile registers them: their gradients are the graph's too
+                for (const auto & io : res.t_walk) {
+                    if (io.tk) {
+                        ggml_opt_accumulate_grad(probe, io.tk, io.ak);
+                        ggml_opt_accumulate_grad(probe, io.tv, io.av);
+                    }
+                }
+                for (const auto & ws : res.t_walk_state) {
+                    if (ws.tap) {
+                        ggml_opt_accumulate_grad(probe, ws.tap, acc.state.at(ws.cache));
+                    }
+                }
+            }
             ok = ggml_opt_measure_alloc(probe, true, &step_static, &step_host, step_sizes.data());
             if (!ok) { opt_failure = ggml_opt_refusal(probe); }
             ggml_opt_free(probe);
@@ -109,8 +173,9 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     }
     // A suspended backward graph retains its arena while a neighbour serves.
     // Price the second arena with the same scheduler planner, never a ratio.
+    // A tile retains nothing: no second arena.
     cparams.training = false;
-    {
+    if (!tile) {
         llm_graph_result res(max_nodes);
         llama_batch_allocr serving_batch(model.hparams.n_pos_per_embd());
         const auto serving_tokens = std::min(saved_cparams.n_ubatch, saved_cparams.n_ctx_seq);
@@ -143,6 +208,9 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     report(ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(sched.get(), 0)),
             "optimizer_static_required", static_bytes);
     report(ggml_backend_cpu_buffer_type(), "optimizer_host_required", host_bytes);
+    if (tile) {
+        report(ggml_backend_cpu_buffer_type(), "walk_host_required", walk_host);
+    }
     for (int i = 0; i < n_backends; ++i) {
         // Backends sharing a buffer type share one gallocr allocation.
         if (std::find(backend_buft.begin(), backend_buft.begin() + i, backend_buft[i]) != backend_buft.begin() + i) { continue; }

@@ -119,7 +119,7 @@ ggml_opt_params llama_context::opt_params_for(llama_opt_params lopt_params) {
     return opt_params;
 }
 
-bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows, uint32_t lesson_rows) {
+bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows, uint32_t lesson_rows, uint32_t tile_rows) {
     if (!callback || !params.adapter || opt_reply) {
         opt_failure = "shadow preflight requires an idle learning boundary";
         return false;
@@ -179,12 +179,18 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory
                 max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     opt_reset_graph_results(max_nodes);
     opt_params_base = opt_params_for(params);
-    return opt_measure_memory(callback, user_data, phase, held_scheduler, reply_rows, lesson_rows);
+    return opt_measure_memory(callback, user_data, phase, held_scheduler, reply_rows, lesson_rows, tile_rows);
 }
 
 bool llama_opt_measure_shadow(llama_context * ctx, llama_opt_params params,
         llama_opt_memory_callback callback, void * user_data) {
     return ctx && ctx->opt_measure_shadow(params, callback, user_data, llama_context::opt_measure_phase::accumulation_and_commit);
+}
+
+bool llama_opt_learn_cost(llama_context * ctx, llama_opt_params params, uint32_t tile, uint32_t reply, uint32_t lesson,
+        llama_opt_memory_callback callback, void * user_data) {
+    return ctx && tile > 0 && ctx->opt_measure_shadow(params, callback, user_data,
+            llama_context::opt_measure_phase::tile, reply, lesson, tile);
 }
 
 bool llama_opt_measure_shadow_graph(llama_context * ctx, llama_opt_params params, uint32_t reply_rows, uint32_t lesson_rows,

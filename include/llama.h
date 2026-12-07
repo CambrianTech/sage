@@ -2266,6 +2266,13 @@ extern "C" {
     // Execution remeasures its geometry and re-admits growth before mutation.
     LLAMA_API bool llama_opt_measure_shadow_graph(struct llama_context * ctx, struct llama_opt_params params,
             uint32_t reply_rows, uint32_t lesson_rows, llama_opt_memory_callback callback, void * user_data);
+    // Continuum (IN-PROCESS-LEARNING.md, "Memory"): what learning a reply of `reply` rows ending a lesson of `lesson`
+    // rows in tiles of `tile` needs, allocating nothing on the device: the graph of its last tile (the most any tile
+    // reads and taps), with no second arena (a tile keeps nothing between units), and walk_host_required, the walk's
+    // host accumulator and checkpoints by its own plan. Briefly holds the reply's accumulator to build the graph.
+    // Rows: optimizer_*_required, walk_host_required, shared_compute_required/held per buffer type.
+    LLAMA_API bool llama_opt_learn_cost(struct llama_context * ctx, struct llama_opt_params params,
+            uint32_t tile, uint32_t reply, uint32_t lesson, llama_opt_memory_callback callback, void * user_data);
     LLAMA_API bool llama_opt_measure_memory(struct llama_context * ctx,
             llama_opt_memory_callback callback, void * user_data);
 

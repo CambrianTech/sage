@@ -1265,6 +1265,64 @@ static void lesson_row_cost(const common_params & params, llama_model * model, c
     std::remove(init.c_str());
 }
 
+// WALK_TILE_COST="16,64,256" (IN-PROCESS-LEARNING.md slice 2's gate): llama_opt_learn_cost's device price of one tile at
+// each size, against the device graph the exact walk actually prepared training a fully labelled window in tiles of
+// that size (its last tiles read the whole window, as the cost assumes), and its host accumulator against the walk's
+// own. Fails when a cost is below what a tile used.
+struct cost_rows {
+    size_t device = 0, held = 0, walk_host = 0;
+};
+
+static void sum_cost_row(const llama_adapter_lora *, const char *, const char *, const char * kind, size_t bytes, bool host, void * ud) {
+    auto * rows = static_cast<cost_rows *>(ud);
+    if (!host && strcmp(kind, "shared_compute_required") == 0) { rows->device += bytes; }
+    if (!host && strcmp(kind, "shared_compute_held") == 0) { rows->held += bytes; }
+    if (strcmp(kind, "walk_host_required") == 0) { rows->walk_host += bytes; }
+}
+
+static int tile_cost_gate(const common_params & params, llama_model * model, const std::string & init,
+                          const std::vector<llama_token> & tokens, const char * tiles) {
+    std::vector<uint8_t> all(g_window + 1, 1);
+    all[0] = 0;
+    int failed = 0;
+    printf("  window  tile  cost MiB  actual MiB  cost/actual  walk host cost MiB  walk host actual MiB\n");
+    for (const char * p = tiles; *p; ) {
+        char * end = nullptr;
+        const uint32_t tile = (uint32_t) strtoul(p, &end, 10);
+        p = *end == ',' ? end + 1 : end;
+        if (tile == 0 || tile > g_window) { break; }
+        cost_rows rows;
+        {
+            llama_adapter_lora * adapter = llama_adapter_lora_init(model, init.c_str());
+            llama_context * ctx = make_ctx(params, model, tile);
+            float scale = 1.0f;
+            GGML_ASSERT(adapter && ctx && llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+            llama_opt_params lopt{};
+            lopt.param_filter   = llama_opt_param_filter_all;
+            lopt.get_opt_pars   = sgd_pars;
+            lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+            lopt.adapter        = adapter;
+            lopt.walk_exact     = true;
+            GGML_ASSERT(llama_opt_init(ctx, model, lopt));
+            if (!llama_opt_learn_cost(ctx, lopt, tile, g_window, g_window, sum_cost_row, &rows)) {
+                fprintf(stderr, "FAILED: no cost for a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(ctx));
+                return 1;
+            }
+            llama_free(ctx);
+            llama_adapter_lora_free(adapter);
+        }
+        size_t walk_host = 0;
+        step_delta(params, model, init, tokens, all, tile, true, 0, &walk_host);
+        const size_t actual = g_last_graph_bytes;
+        const bool under = rows.device < actual;
+        failed |= under;
+        printf("  %6u  %4u  %8.1f  %10.1f  %11.3f  %18.1f  %20.1f%s\n", g_window, tile, rows.device / 1048576.0, actual / 1048576.0,
+                actual ? (double) rows.device / (double) actual : 0.0, rows.walk_host / 1048576.0, walk_host / 1048576.0, under ? "  BELOW" : "");
+        fflush(stdout);
+    }
+    return failed;
+}
+
 static void sparse_head_decode(const common_params & params, llama_model * model, const std::string & init,
                                const std::vector<llama_token> & tokens) {
     struct result {
@@ -1393,6 +1451,15 @@ int main(int argc, char ** argv) {
         llama_model_free(model);
         llama_backend_free();
         return 0;
+    }
+
+    if (const char * env = getenv("WALK_TILE_COST")) {
+        if (const char * w = getenv("WALK_TILE_COST_WINDOW")) { g_window = (uint32_t) atoi(w); }
+        const int failed = tile_cost_gate(params, model, init, tokens, env);
+        std::remove(init.c_str());
+        llama_model_free(model);
+        llama_backend_free();
+        return failed;
     }
 
     if (const char * env = getenv("WALK_LESSON_COST")) {
