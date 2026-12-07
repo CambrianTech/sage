@@ -9,14 +9,14 @@
 
 #if defined(GGML_CUDA_RESERVE)
 
-std::unique_ptr<ggml_cuda_reserve> ggml_cuda_reserve::make(int device, size_t size) {
+std::unique_ptr<ggml_cuda_reserve> ggml_cuda_reserve::make(int device, int physical_device, size_t size) {
     const size_t g = ggml_cuda_info().devices[device].vmm_granularity;
     if (g == 0 || size == 0) {
         return nullptr;
     }
     auto r = std::make_unique<ggml_cuda_reserve>();
     r->device          = device;
-    r->physical_device = ggml_cuda_get_physical_device(device);
+    r->physical_device = physical_device;
     r->granularity     = g;
     r->size            = GGML_PAD(size, g);
     ggml_cuda_set_device(device);
@@ -155,7 +155,7 @@ ggml_cuda_reserve::~ggml_cuda_reserve() {
 
 #else // no driver virtual memory: nothing is ever reserved, so none of these is reached
 
-std::unique_ptr<ggml_cuda_reserve> ggml_cuda_reserve::make(int, size_t) { return nullptr; }
+std::unique_ptr<ggml_cuda_reserve> ggml_cuda_reserve::make(int, int, size_t) { return nullptr; }
 void * ggml_cuda_reserve::ptr() const { return nullptr; }
 bool   ggml_cuda_reserve::commit(size_t, size_t) { return false; }
 size_t ggml_cuda_reserve::decommit(size_t, size_t) { return 0; }

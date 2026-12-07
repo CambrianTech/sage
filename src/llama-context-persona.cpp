@@ -358,3 +358,11 @@ uint32_t llama_persona_storage_rows_away(const llama_persona * persona) {
     const llama_kv_storage & st = persona->blocks.kv.storage;
     return st.away ? persona->blocks.kv.n_rows - st.away_from : 0;
 }
+
+uint32_t llama_persona_storage_rows_device(const llama_persona * persona) {
+    const llama_kv_storage & st = persona->blocks.kv.storage;
+    if (!st.held() || !st.reserved) {
+        return 0;
+    }
+    return st.away ? st.away_from : persona->blocks.kv.n_rows;
+}

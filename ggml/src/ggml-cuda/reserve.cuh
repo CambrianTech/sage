@@ -25,8 +25,9 @@ struct ggml_cuda_reserve {
     std::vector<CUmemGenericAllocationHandle> granules; // per granule: its physical memory, 0 while uncommitted
 #endif
 
-    // The address space for `size` bytes on `device`, nothing committed (nullptr: refused).
-    static std::unique_ptr<ggml_cuda_reserve> make(int device, size_t size);
+    // The address space for `size` bytes on `device` (its physical device as ggml-cuda.cu maps it), nothing committed
+    // (nullptr: refused).
+    static std::unique_ptr<ggml_cuda_reserve> make(int device, int physical_device, size_t size);
 
     void * ptr() const;
     bool   commit(size_t offset, size_t size);

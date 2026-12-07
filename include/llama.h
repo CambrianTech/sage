@@ -1080,6 +1080,9 @@ extern "C" {
     // her rows wait in host memory, given back.
     LLAMA_API size_t   llama_persona_storage_held(const struct llama_persona * persona);
     LLAMA_API uint32_t llama_persona_storage_rows_away(const struct llama_persona * persona);
+    // Her rows whose device memory a demote can give back: those on the device of storage reserved on touch (0 for
+    // storage allocated whole or attached, which has nothing to give back).
+    LLAMA_API uint32_t llama_persona_storage_rows_device(const struct llama_persona * persona);
 
     // Continuum fork (CONTINUUM-ENGINE 4.16; UNIFIED-PAGING slice 2): her record on disk and back, so a restart demotes
     // her instead of dropping her. write_file writes what a completed save holds (file_mismatch when none) to `path`

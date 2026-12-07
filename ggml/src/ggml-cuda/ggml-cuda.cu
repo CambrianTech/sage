@@ -1306,7 +1306,7 @@ static ggml_backend_buffer_t ggml_cuda_reserve_buffer(ggml_backend_buffer_type_t
         return nullptr;
     }
     const auto * bctx = (const ggml_backend_cuda_buffer_type_context *) buft->context;
-    std::unique_ptr<ggml_cuda_reserve> reserve = ggml_cuda_reserve::make(bctx->device, size);
+    std::unique_ptr<ggml_cuda_reserve> reserve = ggml_cuda_reserve::make(bctx->device, ggml_cuda_get_physical_device(bctx->device), size);
     if (reserve == nullptr) {
         return nullptr;
     }
