@@ -35,7 +35,9 @@ static ggml_metal_pipeline_with_params pipeline_mul_mm_tiled(ggml_metal_library_
     char name[256];
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
-    const bool bc_out = op->ne[0] % 64 != 0 || op->ne[1] % 32 != 0;
+    // the tile's width: one 32-column tile costs about what a 64-column one does at its fill, so 64 only past 32 columns
+    const int  nr1    = op->src[1]->ne[1] > 32 ? 64 : 32;
+    const bool bc_out = op->ne[0] % 64 != 0 || op->ne[1] % nr1 != 0;
 
     GGML_ASSERT(op->src[1]->ne[2] <= INT16_MAX && op->src[1]->ne[3] <= INT16_MAX);
     const int16_t ne12 = (int16_t) op->src[1]->ne[2];
@@ -43,7 +45,7 @@ static ggml_metal_pipeline_with_params pipeline_mul_mm_tiled(ggml_metal_library_
     const int16_t r2   = (int16_t) (ne12 / op->src[0]->ne[2]);
     const int16_t r3   = (int16_t) (ne13 / op->src[0]->ne[3]);
 
-    snprintf(base, 256, "kernel_mul_mm_tiled_%s_%s", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type));
+    snprintf(base, 256, "kernel_mul_mm_tiled_%s_%s_c%d", ggml_type_name(op->src[0]->type), ggml_type_name(op->src[1]->type), nr1);
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d", base, bc_inp, bc_out, ne12, ne13, r2, r3);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -63,9 +65,9 @@ static ggml_metal_pipeline_with_params pipeline_mul_mm_tiled(ggml_metal_library_
     }
 
     res.nr0  = 64;
-    res.nr1  = 32;
-    res.nsg  = 4;                        // 128 threads, each a 4 x 4 block of the 64 x 32 tile
-    res.smem = (32*64 + 32*32)*sizeof(float); // the K step of the weight and of src1
+    res.nr1  = nr1;
+    res.nsg  = 4;                              // 128 threads, each a 4 x (nr1/8) block of the 64 x nr1 tile
+    res.smem = (32*64 + 32*nr1)*sizeof(float); // the K step of the weight and of src1
 
     return res;
 }
