@@ -60,6 +60,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/mul_mv.metal
     kernels/mul_mv_mma.metal
     kernels/mul_mm.metal
+    kernels/mul_mm_tiled.metal
     kernels/out_prod.metal
     kernels/mul_mm_tensor.metal
     kernels/quantize.metal

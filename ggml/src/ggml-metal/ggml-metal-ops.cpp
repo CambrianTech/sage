@@ -2902,7 +2902,10 @@ static void ggml_metal_encode_mul_mm(ggml_metal_op_t ctx, const ggml_tensor * op
     const int16_t r2 = ne12/ne02;
     const int16_t r3 = ne13/ne03;
 
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op);
+        // Continuum fork: a device without simdgroup matrices takes the tiled kernel, same tile and dispatch
+        auto pipeline = ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm
+            ? ggml_metal_library_get_pipeline_mul_mm(lib, op)
+            : ggml_metal_library_get_pipeline_mul_mm_tiled(lib, op);
 
         ggml_metal_kargs_mul_mm args = {
             /*.ne00 =*/ ne00,
@@ -3124,7 +3127,8 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + r0ptg - 1)/r0ptg), ((ne11 + r1ptg - 1)/r1ptg), ne12*ne13, 32, nsg, 1);
-    } else if (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm)) {
+    } else if (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm) ||
+               ggml_metal_op_mul_mat_use_mm_tiled(op, props_dev->has_simdgroup_mm)) {
         //GGML_LOG_INFO("matrix: ne00 = %6d, ne01 = %6d, ne02 = %6d, ne11 = %6d, ne12 = %6d\n", ne00, ne01, ne02, ne11, ne12);
 
         // some Metal matrix data types require aligned pointers
