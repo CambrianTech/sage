@@ -50,6 +50,13 @@ struct llama_kv_storage {
 // her attention state: per KV layer, the rows she uses of one stream, and her cell metadata OWNED here (exchanged with
 // the stream's by swap; the stream receives an already-empty object, so a move never resets or walks cells)
 struct llama_kv_stream_blocks {
+    // the cache these blocks were prepared for: its layout fingerprint, the same without the stream size (what a file
+    // restores against: a restart's window may differ), and the bytes of one K and one V row per layer, recorded for a
+    // file read to check before it allocates
+    uint64_t                          layout      = 0;
+    uint64_t                          rows_layout = 0;
+    std::vector<size_t>               k_row; // per KV layer: bytes of one K row
+    std::vector<size_t>               v_row; // per KV layer: bytes of one V row (0 for a layer without V)
     uint32_t                          n_rows = 0;
     // the Core (one stream): her KV in her own storage (k and v below stay empty), viewed or copied through
     llama_kv_storage                  storage;
@@ -120,8 +127,6 @@ struct llama_rs_seq_blocks {
 // file checks every length against it BEFORE allocating, so a truncated or foreign file is refused without sizing any
 // buffer from what the file claims (Codex on CambrianTech/llama.cpp#155)
 struct llama_persona_geometry {
-    std::vector<size_t> k_row;   // per KV layer: bytes of one K row
-    std::vector<size_t> v_row;   // per KV layer: bytes of one V row (0 for a layer without V)
     std::vector<size_t> rs_bytes; // per entry of the recurrent memory's persona_tensors(): bytes of her rows in every
                                   // snapshot group (0 where the memory has no such tensor)
 };
@@ -159,13 +164,12 @@ struct llama_persona_blocks {
     bool belongs_to(const llama_persona_identity & who) const {
         return !owned || (owner == who.persona && owner_epoch == who.epoch);
     }
-    uint64_t               kv_layout = 0;
-    // the attention layout without the stream size (layers, row types and widths): a file restores her into any stream of
-    // this memory that holds her rows, whatever window a restart's planner chose (CONTINUUM-ENGINE 4.16)
-    uint64_t               kv_rows   = 0;
     uint64_t               rs_layout = 0;
     llama_persona_geometry geometry;
     llama_kv_stream_blocks kv;
+    // the indexer's pooled keys (llama_memory_hybrid_idx: a third cache, attention-shaped): moved by the same verbs as
+    // her attention, so her next ubatch finds every key she pooled. Unprepared (layout 0) in a memory without one.
+    llama_kv_stream_blocks idx;
     llama_rs_seq_blocks    rs;
     llama_persona_traffic  moved; // her last move's copies (reset as each save or load begins)
     uint64_t               moves = 0; // her moves so far
@@ -175,6 +179,17 @@ struct llama_persona_blocks {
     llama_persona_blocks & operator=(llama_persona_blocks &&) noexcept = default;
     ~llama_persona_blocks() { pending.settle(); }
 };
+
+// which of her attention-shaped blocks a KV cache moves: her attention, or the indexer's pooled keys
+enum class llama_kv_part { attention, indexer };
+
+inline llama_kv_stream_blocks & llama_kv_part_of(llama_persona_blocks & b, llama_kv_part part) {
+    return part == llama_kv_part::indexer ? b.idx : b.kv;
+}
+
+inline const llama_kv_stream_blocks & llama_kv_part_of(const llama_persona_blocks & b, llama_kv_part part) {
+    return part == llama_kv_part::indexer ? b.idx : b.kv;
+}
 
 // where a load puts her, reserved by the check phase: the attention stream, the recurrent cell, and the cell's
 // sequence-set node (built in the check phase so the commit inserts it without allocating)

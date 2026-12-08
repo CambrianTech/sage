@@ -45,6 +45,7 @@ set(LLAMA_CORE_SOURCES
     llama-persona-view.cpp
     llama-weights-view.cpp
     llama-persona-recurrent-storage.cpp
+    llama-persona-hybrid-idx.cpp
     llama-memory-train.cpp
     llama-kv-cache-iswa.cpp
     llama-kv-cache-dsa.cpp

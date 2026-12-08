@@ -1,0 +1,73 @@
+// Continuum fork (CONTINUUM-ENGINE 4.14): a persona move on a memory with an indexer (llama_memory_hybrid_idx, qwen4exp,
+// glm5-next) carries her attention and recurrent state as the hybrid does, and her indexer keys through the same KV
+// mover (that cache fills her blocks' `idx`, llama_kv_cache::persona_moves). Her pooled layout is keyed by sequence and
+// built from the indexer's cells, so after a move it is staled from her first position and her next ubatch regroups her
+// pools from the cells she brought. Without this her keys stayed behind and that ubatch found none of her positions
+// (GGML_ASSERT(r >= 0) in kpool_build_state). Kept in its own file so upstream's memory merges without touching it.
+#include "llama-memory-hybrid-idx.h"
+#include "llama-kv-cache.h"
+
+llama_persona_move llama_memory_hybrid_idx::persona_prepare(llama_persona_blocks & blocks) const {
+    const llama_persona_move both = llama_memory_hybrid::persona_prepare(blocks);
+    return both != llama_persona_move::done || mem_idx == nullptr ? both : mem_idx->persona_prepare(blocks);
+}
+
+llama_persona_move llama_memory_hybrid_idx::persona_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const {
+    const llama_persona_move both = llama_memory_hybrid::persona_check_save(seq_id, out);
+    return both != llama_persona_move::done || mem_idx == nullptr ? both : mem_idx->persona_check_save(seq_id, out);
+}
+
+llama_persona_move llama_memory_hybrid_idx::persona_check_load(llama_seq_id seq_id, uint32_t stream,
+                                                              const llama_persona_blocks & in, llama_persona_slot & slot) const {
+    const llama_persona_move both = llama_memory_hybrid::persona_check_load(seq_id, stream, in, slot);
+    return both != llama_persona_move::done || mem_idx == nullptr ? both : mem_idx->persona_check_load(seq_id, stream, in, slot);
+}
+
+llama_device_access llama_memory_hybrid_idx::persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const {
+    const llama_device_access both = llama_memory_hybrid::persona_save_access(seq_id, out);
+    return mem_idx == nullptr ? both : llama_device_access_max(both, mem_idx->persona_save_access(seq_id, out));
+}
+
+llama_device_access llama_memory_hybrid_idx::persona_load_access(const llama_persona_blocks & in) const {
+    const llama_device_access both = llama_memory_hybrid::persona_load_access(in);
+    return mem_idx == nullptr ? both : llama_device_access_max(both, mem_idx->persona_load_access(in));
+}
+
+void llama_memory_hybrid_idx::persona_copy_with(const llama_persona_copier * copier) {
+    llama_memory_hybrid::persona_copy_with(copier);
+    if (mem_idx != nullptr) {
+        mem_idx->persona_copy_with(copier);
+    }
+}
+
+void llama_memory_hybrid_idx::persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) {
+    llama_memory_hybrid::persona_commit_save(seq_id, out);
+    if (mem_idx != nullptr) {
+        mem_idx->persona_commit_save(seq_id, out);
+        mem_idx_stale_set(seq_id, -1); // the sequence id she leaves holds no cells: its layout is regrouped from none
+    }
+}
+
+void llama_memory_hybrid_idx::persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) {
+    llama_memory_hybrid::persona_commit_load(seq_id, slot, in);
+    if (mem_idx != nullptr) {
+        mem_idx->persona_commit_load(seq_id, slot, in);
+        mem_idx_stale_set(seq_id, -1); // her pools regroup from the cells she brought, never another mind's layout
+    }
+}
+
+// her indexer keys past the checkpoint are cut as her attention is, and her pools regrouped from that position on
+void llama_memory_hybrid_idx::persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) {
+    llama_memory_hybrid::persona_commit_rewind(seq_id, in);
+    if (mem_idx != nullptr) {
+        mem_idx_stale_set(seq_id, mem_idx_stale_pos(seq_id, in.pos + 1));
+        mem_idx->seq_rm(seq_id, in.pos + 1, -1);
+    }
+}
+
+llama_persona_move llama_memory_hybrid_idx::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
+    (void) blocks;
+    (void) base;
+    (void) bytes;
+    return llama_persona_move::unsupported;
+}

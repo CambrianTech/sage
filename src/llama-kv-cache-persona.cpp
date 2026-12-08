@@ -102,18 +102,19 @@ llama_persona_move llama_kv_cache::persona_prepare(llama_persona_blocks & blocks
     if (!persona_streams_are_own()) {
         return llama_persona_move::no_such_stream;
     }
-    blocks.kv_layout = persona_layout();
-    blocks.kv_rows   = persona_rows_id;
-    blocks.kv.cells.resize(get_size()); // once per persona, at her creation
-    blocks.kv.k.resize(layers.size());
-    blocks.kv.v.resize(layers.size());
+    auto & kv = llama_kv_part_of(blocks, persona_part);
+    kv.layout      = persona_layout();
+    kv.rows_layout = persona_rows_id;
+    kv.cells.resize(get_size()); // once per persona, at her creation
+    kv.k.resize(layers.size());
+    kv.v.resize(layers.size());
     // the row sizes a save copies (persona_check_save), recorded for a file read to check before it allocates
-    blocks.geometry.k_row.resize(layers.size());
-    blocks.geometry.v_row.resize(layers.size());
+    kv.k_row.resize(layers.size());
+    kv.v_row.resize(layers.size());
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & layer = layers[i];
-        blocks.geometry.k_row[i] = ggml_row_size(layer.k->type, layer.k->ne[0]);
-        blocks.geometry.v_row[i] = layer.v ? ggml_row_size(layer.v->type, layer.v->ne[0]) : 0;
+        kv.k_row[i] = ggml_row_size(layer.k->type, layer.k->ne[0]);
+        kv.v_row[i] = layer.v ? ggml_row_size(layer.v->type, layer.v->ne[0]) : 0;
     }
     return llama_persona_move::done;
 }
@@ -128,18 +129,19 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
     if (v_trans) {
         return llama_persona_move::transposed_v;
     }
-    if (out.kv_layout != persona_layout()) {
+    auto & kv = llama_kv_part_of(out, persona_part);
+    if (kv.layout != persona_layout()) {
         return llama_persona_move::layout_mismatch;
     }
-    if (!cells_prepared(out.kv.cells, get_size()) || out.kv.k.size() != layers.size() || out.kv.v.size() != layers.size()) {
+    if (!cells_prepared(kv.cells, get_size()) || kv.k.size() != layers.size() || kv.v.size() != layers.size()) {
         return llama_persona_move::cells_not_prepared;
     }
     const uint32_t n_rows = v_cells[seq_to_stream[seq_id]].used_max_p1();
-    if (persona_by_pointer() && out.kv.storage.held()) {
+    if (persona_by_pointer() && kv.storage.held()) {
         // she holds her own storage, stream-sized, so nothing is reserved: viewed, her rows are already there and the
         // commit points the stream away (or, decoded before she was attached, carries them in on the device once);
         // copied, the commit copies her rows into it
-        out.kv.n_rows = n_rows;
+        kv.n_rows = n_rows;
         return llama_persona_move::done;
     }
     // reserve: every byte the commit copies, so the commit never allocates; her rows already saved stay where they are,
@@ -147,46 +149,47 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
     ggml_backend_buffer_type_t rows_type = persona_copier ? persona_copier->rows_type() : nullptr;
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & layer = layers[i];
-        out.kv.k[i].resize(ggml_row_size(layer.k->type, layer.k->ne[0]) * n_rows, rows_type);
-        out.kv.v[i].resize(layer.v ? ggml_row_size(layer.v->type, layer.v->ne[0]) * n_rows : 0, rows_type);
+        kv.k[i].resize(ggml_row_size(layer.k->type, layer.k->ne[0]) * n_rows, rows_type);
+        kv.v[i].resize(layer.v ? ggml_row_size(layer.v->type, layer.v->ne[0]) * n_rows : 0, rows_type);
     }
-    out.kv.n_rows = n_rows;
+    kv.n_rows = n_rows;
     return llama_persona_move::done;
 }
 
 void llama_kv_cache::persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) {
+    auto & kv = llama_kv_part_of(out, persona_part);
     const uint32_t s = seq_to_stream[seq_id];
     auto & cells = v_cells[s];
-    if (persona_by_pointer() && out.kv.storage.viewed()) {
-        if (persona_viewed == &out.kv.storage) {
+    if (persona_by_pointer() && kv.storage.viewed()) {
+        if (persona_viewed == &kv.storage) {
             persona_view(nullptr); // her rows stay in her storage; the stream views its own memory again
         } else {
             for (size_t i = 0; i < layers.size(); ++i) { // decoded before she was attached: carried to her storage once
-                if (layers[i].k) { ggml_backend_tensor_copy(layers[i].k, out.kv.storage.k[i]); }
-                if (layers[i].v) { ggml_backend_tensor_copy(layers[i].v, out.kv.storage.v[i]); }
+                if (layers[i].k) { ggml_backend_tensor_copy(layers[i].k, kv.storage.k[i]); }
+                if (layers[i].v) { ggml_backend_tensor_copy(layers[i].v, kv.storage.v[i]); }
             }
         }
         out.seq = seq_id;
-        out.kv.cells.swap(cells);
+        kv.cells.swap(cells);
         v_heads[s] = 0;
         return;
     }
     // the rows the stream still holds unchanged since it was loaded from these same rows are already in them: only
     // the rows past those are copied (a context only appends, so a switch moves what she wrote while bound). Her rows'
     // home is her storage where she holds it (her mapped file, on the host), else her own row buffers
-    const uint32_t n_rows = out.kv.n_rows;
-    const bool home = persona_by_pointer() && out.kv.storage.copied();
+    const uint32_t n_rows = kv.n_rows;
+    const bool home = persona_by_pointer() && kv.storage.copied();
     if (persona_kept.size() != n_stream) {
         persona_kept.assign(n_stream, {});
     }
-    const llama_persona_kept::range kept = persona_kept[s].of(out.kv.rows_id);
+    const llama_persona_kept::range kept = persona_kept[s].of(kv.rows_id);
     static const llama_persona_copier synchronous; // no copier yet: every copy synchronous, as before one was set
     const llama_persona_copier & copier = persona_copier ? *persona_copier : synchronous;
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & layer = layers[i];
-        uint8_t * k_to = home ? static_cast<uint8_t *>(out.kv.storage.k[i]->data) : (out.kv.k[i].empty() ? nullptr : out.kv.k[i].data());
-        uint8_t * v_to = home ? (out.kv.storage.v[i] ? static_cast<uint8_t *>(out.kv.storage.v[i]->data) : nullptr)
-                              : (out.kv.v[i].empty() ? nullptr : out.kv.v[i].data());
+        uint8_t * k_to = home ? static_cast<uint8_t *>(kv.storage.k[i]->data) : (kv.k[i].empty() ? nullptr : kv.k[i].data());
+        uint8_t * v_to = home ? (kv.storage.v[i] ? static_cast<uint8_t *>(kv.storage.v[i]->data) : nullptr)
+                              : (kv.v[i].empty() ? nullptr : kv.v[i].data());
         if (k_to != nullptr) {
             outside_kept(kept, n_rows, ggml_row_size(layer.k->type, layer.k->ne[0]), [&](size_t at, size_t size) {
                 copier.get(layer.k_stream[s], k_to + at, at, size, out.pending);
@@ -200,18 +203,20 @@ void llama_kv_cache::persona_commit_save(llama_seq_id seq_id, llama_persona_bloc
             });
         }
     }
-    out.moved.kept_rows = std::max(std::min(kept.hi, n_rows), std::min(kept.lo, n_rows)) - std::min(kept.lo, n_rows);
-    if (out.kv.rows_id == 0) {
-        out.kv.rows_id = next_rows_id();
+    // rows, not bytes: her attention and indexer streams keep the same rows, so the receipt is the most either kept
+    out.moved.kept_rows = std::max<uint64_t>(out.moved.kept_rows,
+        std::max(std::min(kept.hi, n_rows), std::min(kept.lo, n_rows)) - std::min(kept.lo, n_rows));
+    if (kv.rows_id == 0) {
+        kv.rows_id = next_rows_id();
     }
     // her stored rows changed: no other stream may still claim to equal them (a mind is loaded once, but say so, not
     // assume it); this stream holds all of them, and keeps them until another mind's rows overwrite them
     for (size_t t = 0; t < persona_kept.size(); ++t) {
-        persona_kept[t].forget(out.kv.rows_id);
+        persona_kept[t].forget(kv.rows_id);
     }
-    persona_kept[s].hold(out.kv.rows_id, n_rows);
+    persona_kept[s].hold(kv.rows_id, n_rows);
     out.seq = seq_id;
-    out.kv.cells.swap(cells); // hers out; the stream takes the prepared empty object
+    kv.cells.swap(cells); // hers out; the stream takes the prepared empty object
     v_heads[s] = 0;
 }
 
@@ -291,10 +296,10 @@ llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint3
     if (v_cells[seq_to_stream[seq_id]].seq_pos_max(seq_id) >= 0) {
         return llama_persona_move::seq_holds_state;
     }
-    if (in.kv_layout != persona_layout()) {
+    const auto & kv = llama_kv_part_of(in, persona_part);
+    if (kv.layout != persona_layout()) {
         return llama_persona_move::layout_mismatch;
     }
-    const auto & kv = in.kv;
     if (kv.cells.size() != get_size() || kv.n_rows > get_size() || kv.cells.used_max_p1() > kv.n_rows ||
         kv.k.size() != layers.size() || kv.v.size() != layers.size()) {
         return llama_persona_move::layout_mismatch;
@@ -318,11 +323,12 @@ llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint3
 }
 
 void llama_kv_cache::persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) {
+    auto & kv = llama_kv_part_of(in, persona_part);
     const uint32_t s = slot.stream;
-    const bool viewed = persona_by_pointer() && in.kv.storage.viewed();
-    const bool home   = persona_by_pointer() && in.kv.storage.copied();
+    const bool viewed = persona_by_pointer() && kv.storage.viewed();
+    const bool home   = persona_by_pointer() && kv.storage.copied();
     if (viewed) {
-        persona_view(&in.kv.storage); // the stream views her storage; nothing is copied
+        persona_view(&kv.storage); // the stream views her storage; nothing is copied
     }
     // rows she brought as bytes (her file, or a device that cannot wrap host memory), written into the stream's own
     // memory, queued behind the device's compute where it copies from pinned memory
@@ -332,13 +338,13 @@ void llama_kv_cache::persona_commit_load(llama_seq_id seq_id, llama_persona_slot
         persona_kept.assign(n_stream, {});
     }
     // the rows of hers this stream still holds, unchanged since she left it, are not copied again
-    const llama_persona_kept::range kept = viewed ? llama_persona_kept::range{} : persona_kept[s].of(in.kv.rows_id);
+    const llama_persona_kept::range kept = viewed ? llama_persona_kept::range{} : persona_kept[s].of(kv.rows_id);
     for (size_t i = 0; i < layers.size() && !viewed; ++i) {
         const auto & layer = layers[i];
-        const size_t k_bytes = home ? ggml_row_size(layer.k->type, layer.k->ne[0]) * in.kv.n_rows : in.kv.k[i].size();
-        const size_t v_bytes = home ? (layer.v ? ggml_row_size(layer.v->type, layer.v->ne[0]) * in.kv.n_rows : 0) : in.kv.v[i].size();
-        const uint8_t * k_from = home ? static_cast<const uint8_t *>(in.kv.storage.k[i]->data) : in.kv.k[i].data();
-        const uint8_t * v_from = home ? (in.kv.storage.v[i] ? static_cast<const uint8_t *>(in.kv.storage.v[i]->data) : nullptr) : in.kv.v[i].data();
+        const size_t k_bytes = home ? ggml_row_size(layer.k->type, layer.k->ne[0]) * kv.n_rows : kv.k[i].size();
+        const size_t v_bytes = home ? (layer.v ? ggml_row_size(layer.v->type, layer.v->ne[0]) * kv.n_rows : 0) : kv.v[i].size();
+        const uint8_t * k_from = home ? static_cast<const uint8_t *>(kv.storage.k[i]->data) : kv.k[i].data();
+        const uint8_t * v_from = home ? (kv.storage.v[i] ? static_cast<const uint8_t *>(kv.storage.v[i]->data) : nullptr) : kv.v[i].data();
         const size_t k_row = ggml_row_size(layer.k->type, layer.k->ne[0]);
         if (k_bytes > 0) {
             outside_kept(kept, uint32_t(k_bytes / k_row), k_row, [&](size_t at, size_t size) {
@@ -356,16 +362,17 @@ void llama_kv_cache::persona_commit_load(llama_seq_id seq_id, llama_persona_slot
     }
     // the stream now holds her rows exactly: until a write cuts them, her next save copies only outside them, and
     // they stay hers in it after she leaves until another mind's rows overwrite them
-    if (!viewed && in.kv.rows_id == 0) {
-        in.kv.rows_id = next_rows_id();
+    if (!viewed && kv.rows_id == 0) {
+        kv.rows_id = next_rows_id();
     }
     if (viewed) {
         persona_kept[s].clear();
     } else {
-        in.moved.kept_rows = std::max(std::min(kept.hi, in.kv.n_rows), std::min(kept.lo, in.kv.n_rows)) - std::min(kept.lo, in.kv.n_rows);
-        persona_kept[s].hold(in.kv.rows_id, in.kv.n_rows);
+        in.moved.kept_rows = std::max<uint64_t>(in.moved.kept_rows, // rows: the most either stream kept
+            std::max(std::min(kept.hi, kv.n_rows), std::min(kept.lo, kv.n_rows)) - std::min(kept.lo, kv.n_rows));
+        persona_kept[s].hold(kv.rows_id, kv.n_rows);
     }
-    in.kv.cells.swap(v_cells[s]); // hers in; her blocks keep the stream's empty object for her next save
+    kv.cells.swap(v_cells[s]); // hers in; her blocks keep the stream's empty object for her next save
     if (in.seq >= 0) {
         v_cells[s].seq_rename(in.seq, seq_id); // her cells answer to the sequence she is bound as now
     } // blocks never saved (a fresh bind) hold no cells of hers: nothing to rename, and -1 indexes no sequence
@@ -401,8 +408,9 @@ std::vector<llama_memory_cells> llama_kv_cache::cell_usage() const {
 // A move by pointer only flips what the stream views (no byte touched); carrying rows decoded before she was attached
 // reads them, and a move by bytes reads (save) or writes (load) the stream's memory.
 llama_device_access llama_kv_cache::persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const {
+    const auto & kv = llama_kv_part_of(out, persona_part);
     (void) seq_id;
-    if (persona_by_pointer() && out.kv.storage.viewed() && persona_viewed == &out.kv.storage) {
+    if (persona_by_pointer() && kv.storage.viewed() && persona_viewed == &kv.storage) {
         return llama_device_access::none;
     }
     // copies queued on the device run behind her queued work: the CPU never waits for it
@@ -410,7 +418,8 @@ llama_device_access llama_kv_cache::persona_save_access(llama_seq_id seq_id, con
 }
 
 llama_device_access llama_kv_cache::persona_load_access(const llama_persona_blocks & in) const {
-    if (persona_by_pointer() && in.kv.storage.viewed()) {
+    const auto & kv = llama_kv_part_of(in, persona_part);
+    if (persona_by_pointer() && kv.storage.viewed()) {
         return llama_device_access::none;
     }
     return all_queued(persona_copier, persona_tensors()) ? llama_device_access::none : llama_device_access::writes;
