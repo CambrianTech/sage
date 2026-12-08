@@ -67,17 +67,14 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
         opt_fail("llama_opt_learn: sequence " + std::to_string(seq) + " has a pending recurrent rollback: finish or drop the draft first");
         return false;
     }
-    // the reply's rows, and the served tail it restores, replay the routing she served them with
-    // (llama-lived-routing.h); with capture on, a span she never served is refused by name, never routed afresh
-    if (model.hparams.n_expert > 0 && !lived_routing.capture) {
-        opt_fail("llama_opt_learn: a lesson on a mixture-of-experts base replays the routing she served, and this context "
-            "records none: turn on llama_set_routing_capture before she serves");
-        return false;
-    }
+    // the reply's rows, and the served tail it restores, replay the routing she served them with where she lived them
+    // (llama-lived-routing.h). A reply she never served (a reviewed correction is exactly that) routes afresh, as every
+    // forward of a mixture-of-experts base does: refusing it refused every correction on the M5's base (2026-12-08:
+    // "positions in [705, 712) its serving never routed", each reviewed lesson, never one learned).
     if (lived_routing.capture && !pin_lived(seq, n_cached, std::max(n, n_restore))) {
-        opt_fail("llama_opt_learn: sequence " + std::to_string(seq) + " has positions in [" + std::to_string(n_cached) + ", "
-            + std::to_string(n_cached + std::max(n, n_restore)) + ") its serving never routed; a lesson replays only what she lived");
-        return false;
+        LLAMA_LOG_INFO("%s: sequence %d positions [%d, %d) were not served here: the reply routes afresh\n", __func__, seq,
+            (int) n_cached, (int) (n_cached + std::max(n, n_restore)));
+        clear_pin();
     }
     // her stable recurrent state at the served prefix, for the restore
     std::vector<uint8_t> snap;
