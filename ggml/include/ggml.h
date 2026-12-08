@@ -2437,6 +2437,13 @@ extern "C" {
             struct ggml_tensor * v_tap,
             struct ggml_tensor * v_cur);
 
+    // Rows of K/V after the gradient sinks' rows that the attention still reads: empty cells, masked to every query,
+    // that pad its view to the length the backend's kernels are chosen by (a cache view padded as serving's is). The
+    // backward computes their dK/dV (zero) with the sinks' rows and gives them to no one. 0 unless set.
+    GGML_API void ggml_flash_attn_ext_set_grad_tail(
+            struct ggml_tensor * a,
+            int32_t              rows);
+
     // the backward of FLASH_ATTN_EXT as the one op above (ggml_flash_attn_ext_set_back_tile)
     #define GGML_FA_BACK_NATIVE (-1)
 

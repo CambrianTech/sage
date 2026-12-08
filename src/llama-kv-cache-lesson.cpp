@@ -40,7 +40,14 @@ bool llama_kv_cache::lesson_on_top(const llama_ubatch & ubatch, uint32_t s, uint
 // is applied (one stream: a lesson's view is one mind's). Unpadded, so the lesson's K/V are the view's last rows.
 uint32_t llama_kv_cache::lesson_view_end(const slot_info & sinfo) const {
     GGML_ASSERT(sinfo.n_stream() == 1 && "a lesson's view is one stream");
-    return v_cells[sinfo.strm[0]].used_max_p1();
+    const uint32_t end = v_cells[sinfo.strm[0]].used_max_p1();
+    // the gradient sinks take the view's last rows as the lesson's (llama-graph-lesson.cpp): rows placed anywhere else
+    // would train on another mind's cells, so a placement that is not contiguous on top is refused here, loudly
+    const auto & idxs = sinfo.idxs[0];
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        GGML_ASSERT(idxs[i] == end - idxs.size() + i && "a lesson's rows are the top cells of her stream");
+    }
+    return end;
 }
 
 uint32_t llama_kv_cache_context::get_lesson_view_end() const {

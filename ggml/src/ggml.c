@@ -5693,6 +5693,15 @@ void ggml_flash_attn_ext_set_grad_sinks(
     a->src[GGML_FA_SRC_V_CUR] = v_cur;
 }
 
+void ggml_flash_attn_ext_set_grad_tail(
+        struct ggml_tensor * a,
+        int32_t              rows) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[GGML_FA_SRC_K_CUR] != NULL && "a tail follows the grad sinks' rows");
+    const int64_t sunk = a->src[GGML_FA_SRC_K_CUR]->ne[2] + (a->src[GGML_FA_SRC_K_TAP] ? a->src[GGML_FA_SRC_K_TAP]->ne[2] : 0);
+    GGML_ASSERT(rows >= 0 && sunk + rows <= a->src[1]->ne[1]);
+    ggml_set_op_params_i32(a, 6, rows); // after the back tile (5)
+}
+
 void ggml_flash_attn_ext_set_n_kv_max(
         struct ggml_tensor * a,
         int32_t              n_kv_max) {
@@ -7293,9 +7302,11 @@ static void ggml_flash_attn_ext_backward(
     GGML_ASSERT(tensor->src[4] == NULL && "flash_attn_ext backward: sinks are not implemented");
     GGML_ASSERT(q->ne[3] == 1 && "flash_attn_ext backward: one sequence stream");
 
-    // with grad sinks only K/V's last rows carry a gradient: from kv0 on, and nothing to K/V itself
+    // with grad sinks only K/V's last rows carry a gradient: from kv0 on, and nothing to K/V itself; the masked tail after
+    // the sinks' rows (ggml_flash_attn_ext_set_grad_tail) is computed with them and routed to no one
     const bool sunk = tensor->src[GGML_FA_SRC_K_CUR] != NULL;
-    int64_t kv0 = sunk ? k->ne[1] - tensor->src[GGML_FA_SRC_K_CUR]->ne[2] - (tensor->src[GGML_FA_SRC_K_TAP] ? tensor->src[GGML_FA_SRC_K_TAP]->ne[2] : 0) : 0;
+    const int64_t tail = sunk ? ggml_get_op_params_i32(tensor, 6) : 0;
+    int64_t kv0 = sunk ? k->ne[1] - tail - tensor->src[GGML_FA_SRC_K_CUR]->ne[2] - (tensor->src[GGML_FA_SRC_K_TAP] ? tensor->src[GGML_FA_SRC_K_TAP]->ne[2] : 0) : 0;
     if (sunk) {
         size_t is = 0;
         dk_needed = ggml_backward_needs_grad(cgraph, grads_needed, tensor->src[GGML_FA_SRC_K_TAP], &is) || ggml_backward_needs_grad(cgraph, grads_needed, tensor->src[GGML_FA_SRC_K_CUR], &is);

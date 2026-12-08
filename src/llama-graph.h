@@ -1254,6 +1254,7 @@ struct llm_graph_context {
     // the in-place training attention's K/V grad sinks (tap k, chunk k, tap v, chunk v), set by
     // build_attn_train before build_attn_mha and taken by the FLASH_ATTN_EXT it builds
     mutable std::array<ggml_tensor *, 4> walk_grad_sinks = {};
+    mutable int32_t walk_grad_tail = 0; // Continuum: masked rows after the sinks' rows (llama-graph-lesson.cpp)
 
     const llama_hadamard * hdmd;
 
@@ -1692,10 +1693,10 @@ struct llm_graph_context {
     void train_fa_kv(ggml_tensor *& k, ggml_tensor *& v) const;
     // a training graph's flash attention node: its backward tile and the walk's grad sinks
     void train_fa_node(ggml_tensor * cur) const;
-    // a lesson read through its own write: its view trimmed to end at its rows, and its K/V gradient sunk into them
+    // a lesson read through its own write (its view `k`, serving's): its K/V gradient sunk into its own rows
     // (llama-graph-lesson.cpp)
     void train_lesson_sinks(const llama_kv_cache_context * mctx_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, bool flash,
-            ggml_tensor *& kq_mask, ggml_tensor *& k, ggml_tensor *& v) const;
+            const ggml_tensor * k) const;
 
     // THE ONE RULE for how many recurrent states a graph keeps per sequence, read by every family's
     // state write (delta-net, mamba, lfm2, bailing) and by the ops that produce snapshots. Serving with
