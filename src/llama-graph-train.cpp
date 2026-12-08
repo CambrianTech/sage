@@ -374,6 +374,7 @@ bool llm_graph_context::build_attn_train(
 
         k = mctx_cur->get_k(ctx0, il, written_k);
         v = mctx_cur->get_v(ctx0, il, written_v);
+        train_lesson_sinks(mctx_cur, k_cur, v_cur, uses_flash_attn(kq_b, nullptr, sinks, v_mla), kq_mask, k, v); // llama-graph-lesson.cpp
     }
     return true;
 }

@@ -35,6 +35,7 @@ set(LLAMA_CORE_SOURCES
     llama-grammar.cpp
     llama-graph.cpp
     llama-graph-train.cpp
+    llama-graph-lesson.cpp
     llama-graph-embeddings.cpp
     llama-hparams.cpp
     llama-impl.cpp

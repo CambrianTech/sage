@@ -1692,6 +1692,10 @@ struct llm_graph_context {
     void train_fa_kv(ggml_tensor *& k, ggml_tensor *& v) const;
     // a training graph's flash attention node: its backward tile and the walk's grad sinks
     void train_fa_node(ggml_tensor * cur) const;
+    // a lesson read through its own write: its view trimmed to end at its rows, and its K/V gradient sunk into them
+    // (llama-graph-lesson.cpp)
+    void train_lesson_sinks(const llama_kv_cache_context * mctx_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, bool flash,
+            ggml_tensor *& kq_mask, ggml_tensor *& k, ggml_tensor *& v) const;
 
     // THE ONE RULE for how many recurrent states a graph keeps per sequence, read by every family's
     // state write (delta-net, mamba, lfm2, bailing) and by the ops that produce snapshots. Serving with

@@ -44,5 +44,9 @@ uint32_t llama_kv_cache::lesson_view_end(const slot_info & sinfo) const {
 }
 
 uint32_t llama_kv_cache_context::get_lesson_view_end() const {
+    // a measure prices a lesson ending at its own rows: its slot info is a dummy, and the cache's top is serving's
+    if (reserve_rows > 0) {
+        return std::min<uint32_t>(reserve_rows, n_kv);
+    }
     return kv->lesson_view_end(sinfos[i_cur]);
 }

@@ -993,6 +993,120 @@ static void lesson_rows_decode(const common_params & params, llama_model * model
     GGML_ASSERT(same_step(compare("three shares, the last refused then retried, vs three shares", run(retried), shares)));
 }
 
+// what this catches (Cormac, sinks on the in-place step, llama-graph-lesson.cpp): a lesson's K/V gradient is sunk into its
+// own rows, which is right only while they are the last rows its view reads (llama-kv-cache-lesson.cpp places them
+// there). Against explicit attention, whose backward reads K/V whole and has no sinks, her step agrees when her cells
+// sit alone, interleave with a neighbour's, fill the holes a rewind left below a neighbour, and come from a restored
+// resident. Placing and trimming leave the forward unchanged: the lesson decode's logits equal the same decode's
+// unlabelled, which places its rows as serving always has.
+static void lesson_sunk_matches_explicit(const common_params & params, llama_model * model, const std::string & init,
+                                         const std::vector<llama_token> & tokens) {
+    const int32_t context = 64, reply = 32, neighbour = 48;
+    enum class cells { alone, scattered, holes, restored };
+    static const char * names[] = { "alone", "beside a neighbour", "in a rewind's holes", "restored" };
+    struct outcome { std::vector<float> delta, logits; };
+    std::vector<uint8_t> resident[2]; // her served context, saved by each attention's `alone` run for its restored one
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    auto run = [&](bool flash, cells layout, bool labelled) {
+        auto cp = common_context_params_to_llama(params);
+        cp.n_ctx = 512;
+        cp.n_batch = cp.n_ubatch = 128;
+        cp.n_seq_max = 2;
+        cp.kv_unified = true;
+        cp.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp.type_k = cp.type_v = GGML_TYPE_F32;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        llama_adapter_lora * adapter = llama_adapter_lora_init(model, init.c_str());
+        float scale = 1.0f;
+        GGML_ASSERT(ctx && adapter && llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+        llama_opt_params op{};
+        op.param_filter = llama_opt_param_filter_all;
+        op.get_opt_pars = sgd_pars;
+        op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+        op.adapter = adapter;
+        GGML_ASSERT(llama_opt_init(ctx, model, op));
+        const auto before = adapter_params(adapter);
+        llama_batch batch = llama_opt_batch_init(128);
+        auto serve = [&](llama_seq_id seq, int32_t from, int32_t n, int32_t tok0) {
+            walk_batch_clear(batch);
+            for (int32_t i = 0; i < n; ++i) {
+                walk_batch_add(batch, tokens[tok0 + from + i], from + i, {seq}, false);
+            }
+            GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        };
+        switch (layout) {
+            case cells::alone:
+                serve(0, 0, context, 0);
+                resident[flash] = sequence_state(ctx, 0);
+                break;
+            case cells::scattered:
+                for (int32_t c = 0; c < context; c += 16) {
+                    serve(0, c, 16, 0);
+                    serve(1, c, 16, 1000);
+                }
+                break;
+            case cells::holes:
+                // her context and more, a neighbour's above it, her sequence rewound whole (a recurrent part cannot be cut
+                // back) and her context served again: it fills the lowest holes, and a reply's worth stays open below the
+                // neighbour's cells, where a search from her head would put the lesson; it lands above both
+                serve(0, 0, context + reply, 0);
+                serve(1, 0, neighbour, 1000);
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+                serve(0, 0, context, 0);
+                break;
+            case cells::restored:
+                serve(1, 0, neighbour, 1000);
+                GGML_ASSERT(!resident[flash].empty());
+                GGML_ASSERT(llama_state_seq_set_data(ctx, resident[flash].data(), resident[flash].size(), 0) == resident[flash].size());
+                break;
+        }
+        if (labelled) {
+            GGML_ASSERT(llama_opt_lesson(ctx, reply));
+        }
+        walk_batch_clear(batch);
+        for (int32_t i = 0; i < reply; ++i) {
+            const int32_t at = context + i;
+            walk_batch_add(batch, tokens[at], at, {0}, i == reply - 1);
+            if (labelled) {
+                batch.label[batch.n_tokens - 1] = tokens[at + 1];
+            }
+        }
+        GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        std::fill(batch.label, batch.label + batch.n_tokens, -1);
+        const float * l = llama_get_logits_ith(ctx, -1);
+        outcome out;
+        out.logits.assign(l, l + n_vocab);
+        out.delta = adapter_params(adapter);
+        for (size_t i = 0; i < out.delta.size(); ++i) {
+            out.delta[i] -= before[i];
+        }
+        llama_opt_batch_free(batch);
+        llama_free(ctx);
+        llama_adapter_lora_free(adapter);
+        return out;
+    };
+    printf("a lesson sunk into its own rows vs explicit attention (no sinks), f32 cache:\n");
+    for (cells layout : { cells::alone, cells::scattered, cells::holes, cells::restored }) {
+        const auto served   = run(true, layout, false);
+        const auto sunk     = run(true, layout, true);
+        const auto explicit_ = run(false, layout, true);
+        char what[160];
+        snprintf(what, sizeof(what), "her cells %s: flash attention sunk vs explicit attention", names[(int) layout]);
+        GGML_ASSERT(same_step(compare(what, sunk.delta, explicit_.delta)));
+        double worst = 0.0;
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            worst = std::max(worst, (double) std::fabs(sunk.logits[i] - served.logits[i]));
+        }
+        double vs_explicit = 0.0;
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            vs_explicit = std::max(vs_explicit, (double) std::fabs(sunk.logits[i] - explicit_.logits[i]));
+        }
+        printf("    the lesson decode's logits vs the same decode unlabelled: max |diff| %.3g (vs explicit attention %.3g)\n", worst, vs_explicit);
+        GGML_ASSERT(worst < 1e-3);
+    }
+    printf("  a lesson's K/V gradient sunk into its own rows steps as explicit attention, wherever her cells are: OK\n");
+}
+
 #if defined(__unix__) || defined(__APPLE__)
 // Her optimizer state in her gene's block (MIND-PARTS §8c point 3): a file-backed mapping, its first page the header
 // holding the committed step count, the optimizer's tensors after it. Mapped for the whole test, never unmapped.
@@ -1690,6 +1804,7 @@ int main(int argc, char ** argv) {
     if (getenv("WALK_LESSON_ONLY")) {
         lesson_rows_decode(params, model, init, tokens, false, GGML_TYPE_F32);
         lesson_rows_decode(params, model, init, tokens, true, GGML_TYPE_Q8_0);
+        lesson_sunk_matches_explicit(params, model, init, tokens);
 #if defined(__unix__) || defined(__APPLE__)
         lesson_block_decode(params, model, init, tokens);
         two_shadows_two_blocks(params, model, init, tokens);
