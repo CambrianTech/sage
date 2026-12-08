@@ -513,10 +513,9 @@ llama_persona_move llama_memory_recurrent::persona_check_save(llama_seq_id seq_i
     }
     // reserve: every byte the commit copies, so the commit never allocates
     const uint32_t n_groups = persona_groups();
-    ggml_backend_buffer_type_t rows_type = persona_copier ? persona_copier->rows_type() : nullptr; // pinned where the device has it
     for (size_t il = 0; il < r_l.size(); ++il) {
-        out.rs.r[il].resize((tail >= 0 && r_l[il]) ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0]) * n_groups : 0, rows_type);
-        out.rs.s[il].resize((tail >= 0 && s_l[il]) ? ggml_row_size(s_l[il]->type, s_l[il]->ne[0]) * n_groups : 0, rows_type);
+        out.rs.r[il].resize((tail >= 0 && r_l[il]) ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0]) * n_groups : 0);
+        out.rs.s[il].resize((tail >= 0 && s_l[il]) ? ggml_row_size(s_l[il]->type, s_l[il]->ne[0]) * n_groups : 0);
     }
     return llama_persona_move::done;
 }

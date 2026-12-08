@@ -136,6 +136,7 @@ struct llama_persona_traffic {
     uint64_t kept_rows = 0; // attention rows a save did not copy: the stream still held them as she was loaded
     uint64_t waited    = 0; // backends this move waited on for her previous move's copies (0: they had landed)
     uint64_t move      = 0; // which of her moves this is (her blocks count them from 1): what its device time names
+    uint64_t blocked_us = 0; // the lane's wait on the staging ring during this move (a free slot, her own host copies)
 };
 
 struct llama_persona_blocks {

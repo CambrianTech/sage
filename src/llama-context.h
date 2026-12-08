@@ -75,6 +75,8 @@ struct llama_context {
     // a move may exchange the KV storage a built graph points into: no graph is reused across it
     void persona_moved();
     void persona_copies_ready(); // Continuum: the copier her rows move by, built once the backends exist
+    bool   persona_staging(size_t bytes, size_t slot_bytes); // Continuum: the pinned staging ring (llama_persona_staging_set)
+    size_t persona_staged_bytes() const;
     // load her into an empty stream the memory chooses (no_empty_stream when none is)
     llama_persona_move persona_bind(llama_seq_id seq_id, llama_persona_blocks & in, const llama_persona_identity & who);
     llama_persona_move persona_checkpoint(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out, const llama_persona_identity & who);

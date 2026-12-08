@@ -66,7 +66,9 @@ llama_persona_move llama_context::persona_save(llama_seq_id seq_id, llama_person
     if (checked != llama_persona_move::done) {
         return checked;
     }
+    const uint64_t blocked_before = out.pending.blocked_us();
     memory->persona_commit_save(seq_id, out);
+    out.moved.blocked_us = out.pending.blocked_us() - blocked_before;
     out.pending.seal(); // her copies are queued behind her work; the CPU waits for them only to read, grow or free her rows
     persona_moved();
     out.owned       = true; // a completed save stamps her blocks with her owner
@@ -94,10 +96,21 @@ llama_persona_move llama_context::persona_load(llama_seq_id seq_id, uint32_t str
     if (checked != llama_persona_move::done) {
         return checked;
     }
+    const uint64_t blocked_before = in.pending.blocked_us();
     memory->persona_commit_load(seq_id, slot, in);
+    in.moved.blocked_us = in.pending.blocked_us() - blocked_before;
     in.pending.seal();
     persona_moved();
     return llama_persona_move::done;
+}
+
+bool llama_context::persona_staging(size_t bytes, size_t slot_bytes) {
+    persona_copies_ready();
+    return persona_copier.stage(bytes, slot_bytes);
+}
+
+size_t llama_context::persona_staged_bytes() const {
+    return persona_copier.staged_bytes();
 }
 
 // The copier is built from the context's backends, which exist only after its memory: once, before the first move.
@@ -188,6 +201,14 @@ static llama_persona_identity identity_of(const llama_persona * persona) {
 
 // Her lived routing moves with her blocks (llama-routing-rows.h): out of the table at her save, into it at her load
 // or bind, only when the move itself succeeded.
+bool llama_persona_staging_set(llama_context * ctx, size_t bytes, size_t slot_bytes) {
+    return ctx->persona_staging(bytes, slot_bytes);
+}
+
+size_t llama_persona_staging_bytes(const llama_context * ctx) {
+    return ctx->persona_staged_bytes();
+}
+
 int32_t llama_persona_save(llama_context * ctx, llama_seq_id seq_id, llama_persona * persona) {
     const llama_persona_move moved = ctx->persona_save(seq_id, persona->blocks, identity_of(persona));
     if (moved == llama_persona_move::done) {
@@ -248,7 +269,7 @@ size_t llama_persona_routing_bytes(const llama_persona * persona) {
 
 llama_persona_traffic_receipt llama_persona_last_move(const llama_persona * persona) {
     const auto & m = persona->blocks.moved;
-    return { m.kv, m.rs, m.kept_rows, m.waited, m.move };
+    return { m.kv, m.rs, m.kept_rows, m.waited, m.move, m.blocked_us };
 }
 
 size_t llama_persona_take_move_times(const llama_persona * persona, llama_persona_move_time_receipt * out, size_t cap) {
@@ -260,7 +281,7 @@ size_t llama_persona_take_move_times(const llama_persona * persona, llama_person
             break;
         }
         for (size_t i = 0; i < k; ++i) {
-            out[n + i] = { got[i].move, got[i].out, got[i].device_us, got[i].legs, got[i].timed };
+            out[n + i] = { got[i].move, got[i].out, got[i].device_us, got[i].legs, got[i].timed, got[i].host_us };
         }
         n += k;
     }

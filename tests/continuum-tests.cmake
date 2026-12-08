@@ -63,6 +63,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # one decode serves minds wearing different adapters, each on her own rows (src/llama-adapter-seq.h): -m a model
     llama_build(test-seq-adapters.cpp)
     llama_build(test-output-ring.cpp)
+    # the pinned staging ring a discrete device's mind moves go through, chunked through slots smaller than a move (no model)
+    llama_build_and_test(test-persona-staging.cpp)
     # one mind's decode step on the Core's own context (whole window, her storage mapped): -m a model
     llama_build(test-core-step.cpp)
     llama_build_and_test(test-server-tokens-range.cpp)

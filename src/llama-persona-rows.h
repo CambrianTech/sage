@@ -14,6 +14,8 @@
 #include "ggml-cpp.h"
 #include "ggml-backend-timing.h"
 
+#include "llama-persona-staging.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -32,10 +34,10 @@ public:
     size_t capacity() const { return buf ? ggml_backend_buffer_get_size(buf.get()) : 0; } // the host bytes she holds
     bool   empty() const { return n == 0; }
 
-    // Hold `bytes`, the first min(size(), bytes) kept. Its memory is `type` when given (nullptr: whatever it holds,
-    // or the CPU's for a first buffer); a buffer too small or of another type is replaced by one twice as large or
-    // `bytes`, the kept bytes copied once. The CPU writes here: the owner settles her pending copies first.
-    void resize(size_t bytes, ggml_backend_buffer_type_t type = nullptr);
+    // Hold `bytes`, the first min(size(), bytes) kept, in ordinary host memory; a buffer too small is replaced by one
+    // twice as large or `bytes`, the kept bytes copied once. The CPU writes here: the owner settles her pending copies
+    // (the staging ring's host copies included) first.
+    void resize(size_t bytes);
     void swap(llama_persona_rows & other) noexcept;
 
 private:
@@ -54,6 +56,7 @@ struct llama_persona_move_time {
     uint64_t device_us;
     uint32_t legs;
     bool     timed;
+    uint64_t host_us; // the staging ring's host copies of a save (0 where none ran): the worker's time, never the lane's
 };
 
 class llama_persona_pending {
@@ -80,9 +83,17 @@ public:
     // Up to `cap` landed moves' device times, oldest first, removed from here; returns how many.
     size_t take(llama_persona_move_time * out, size_t cap) const;
 
-    // Receipts: copies queued, and settles that had to wait.
-    uint64_t copies() const { return n_copies; }
-    uint64_t waits()  const { return n_waits; }
+    // Receipts: copies queued, settles that had to wait, and the time the lane waited on the staging ring (a free slot,
+    // or her own host copies before a load reads her rows): what a move cost serving, apart from its device time.
+    uint64_t copies()     const { return n_copies; }
+    uint64_t waits()      const { return n_waits; }
+    uint64_t blocked_us() const { return n_blocked_us; }
+
+    // The staging ring's side (llama-persona-staging.h): the move her copies are now part of, her host copies still
+    // running, and the lane's wait charged to her.
+    uint64_t current_move() const { return in_flight.empty() || in_flight.back().sealed ? 0 : in_flight.back().id; }
+    const std::shared_ptr<llama_persona_drains> & drains_of() const { return drains; }
+    void blocked(uint64_t us) { n_blocked_us += us; }
 
 private:
     struct leg {
@@ -105,6 +116,9 @@ private:
     mutable std::vector<llama_persona_move_time> times;
     uint64_t                                     n_copies = 0;
     mutable uint64_t                             n_waits  = 0;
+    uint64_t                                     n_blocked_us = 0;
+    // her host copies in the staging ring, shared with its worker (a moved-from pending gets a fresh one)
+    std::shared_ptr<llama_persona_drains>        drains = std::make_shared<llama_persona_drains>();
 };
 
 class llama_persona_copier {
@@ -113,17 +127,19 @@ public:
     void build(const std::vector<ggml_backend_ptr> & backends);
     bool built() const { return ready; }
 
-    // The memory her rows are held in: the device's pinned host memory, or nullptr (plain host memory, synchronous copies).
-    ggml_backend_buffer_type_t rows_type() const { return pinned; }
-    // Whether a copy of `t` runs on its device's queue (true) or makes the CPU wait for it (false).
-    bool queues(const ggml_tensor * t) const { return pinned != nullptr && backend_for(t) != nullptr; }
+    // The staging ring: `bytes` of the device's pinned host memory, already claimed by the caller on the memory authority,
+    // cut into slots of `slot` bytes. Every move of a previous ring lands before it is freed; 0 bytes frees it (copies
+    // synchronous again). Refused (false, the previous ring kept) without a device with pinned memory or an allocation.
+    bool stage(size_t bytes, size_t slot);
+    size_t staged_bytes() const { return ring ? ring->bytes() : 0; }
+    // Whether a copy of `t` runs on its device's queue through the ring (true) or makes the CPU wait for it (false).
+    bool queues(const ggml_tensor * t) const;
 
     // `size` bytes at `offset` of `t` to or from her rows; queued where `queues(t)`, recorded in `pending`.
     void get(const ggml_tensor * t, void * dst, size_t offset, size_t size, llama_persona_pending & pending) const;
     void set(ggml_tensor * t, const void * src, size_t offset, size_t size, llama_persona_pending & pending) const;
 
 private:
-    ggml_backend_t backend_for(const ggml_tensor * t) const;
 
     struct on_device {
         ggml_backend_dev_t                         device;
@@ -131,7 +147,8 @@ private:
         const struct ggml_backend_timed_events_i * timing; // its timed events, or nullptr
     };
     const on_device * device_for(const ggml_tensor * t) const;
-    std::vector<on_device>     queues_by_device;
-    ggml_backend_buffer_type_t pinned = nullptr;
-    bool                       ready  = false;
+    const on_device * staged_for(const ggml_tensor * t) const; // its device's queue where the ring is that device's
+    std::vector<on_device>                 queues_by_device;
+    std::unique_ptr<llama_persona_staging> ring;
+    bool                                   ready  = false;
 };
