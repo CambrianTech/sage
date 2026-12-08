@@ -993,6 +993,19 @@ static void lesson_rows_decode(const common_params & params, llama_model * model
     GGML_ASSERT(same_step(compare("three shares, the last refused then retried, vs three shares", run(retried), shares)));
 }
 
+// portable: the training-cost checks read them on every host, the block tests only where a file maps
+// a cost's rows summed: device compute required and held, the walk's host memory
+struct cost_rows {
+    size_t device = 0, held = 0, walk_host = 0;
+};
+
+static void sum_cost_row(const llama_adapter_lora *, const char *, const char *, const char * kind, size_t bytes, bool host, void * ud) {
+    auto * rows = static_cast<cost_rows *>(ud);
+    if (!host && strcmp(kind, "shared_compute_required") == 0) { rows->device += bytes; }
+    if (!host && strcmp(kind, "shared_compute_held") == 0) { rows->held += bytes; }
+    if (strcmp(kind, "walk_host_required") == 0) { rows->walk_host += bytes; }
+}
+
 // what this catches (Cormac, sinks on the in-place step, llama-graph-lesson.cpp): a lesson's K/V gradient is sunk into its
 // own rows, which is right only while they are the last rows its view reads (llama-kv-cache-lesson.cpp places them
 // there). Against explicit attention, whose backward reads K/V whole and has no sinks, her step agrees when her cells
@@ -1274,18 +1287,6 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
     printf("  her optimizer block: demoted between steps equals the owned buffer, restored it keeps its moments and its count: OK\n");
     munmap(block.base, block.cap);
     std::remove(block.path.c_str());
-}
-
-// a cost's rows summed: device compute required and held, the walk's host memory
-struct cost_rows {
-    size_t device = 0, held = 0, walk_host = 0;
-};
-
-static void sum_cost_row(const llama_adapter_lora *, const char *, const char *, const char * kind, size_t bytes, bool host, void * ud) {
-    auto * rows = static_cast<cost_rows *>(ud);
-    if (!host && strcmp(kind, "shared_compute_required") == 0) { rows->device += bytes; }
-    if (!host && strcmp(kind, "shared_compute_held") == 0) { rows->held += bytes; }
-    if (strcmp(kind, "walk_host_required") == 0) { rows->walk_host += bytes; }
 }
 
 // what this catches: a shadow on a device that cannot map her block (CUDA) is placed in host memory with her block
