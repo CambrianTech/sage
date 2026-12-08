@@ -17,6 +17,7 @@
 #include "../src/llama-context.h"
 #include "../src/llama-persona.h"
 #include "../src/llama-persona-kept.h"
+#include "../src/llama-memory-recurrent.h"
 
 #include <algorithm>
 #include <atomic>
@@ -381,8 +382,7 @@ int main(int argc, char ** argv) {
         size_t bytes = 0;
         for (const auto & v : a.kv.k) { bytes += v.size(); }
         for (const auto & v : a.kv.v) { bytes += v.size(); }
-        for (const auto & v : a.rs.r) { bytes += v.size(); }
-        for (const auto & v : a.rs.s) { bytes += v.size(); }
+        for (const auto & v : a.rs.rows) { bytes += v.size(); }
         const uint32_t other = 1 - llama_get_memory(f.ctx)->seq_stream(0);
         const int64_t t2 = ggml_time_us();
         require_move(ctx.persona_load(0, other, a, A), llama_persona_move::done, "her state into the other stream");
@@ -873,6 +873,69 @@ int main(int argc, char ** argv) {
         require_move(st(llama_persona_read_file(stale, path.c_str(), 7)), llama_persona_move::file_mismatch, "another epoch of her is refused");
         require_move(st(llama_persona_read_file(back, path.c_str(), 8)), llama_persona_move::file_mismatch, "another stop's generation is refused");
         require_move(st(llama_persona_read_file(back, path.c_str(), 7)), llama_persona_move::done, "a read back from her file");
+        // what this catches: a mind stopped before her pending replay rows travelled (format 3: no rs_pend/rs_max, her
+        // recurrent rows as an r list then an s list) is lost or misread after the upgrade. Her file is rewritten in
+        // format 3 and read once as its migration into blocks identical to the current format's.
+        {
+            std::ifstream in(path, std::ios::binary);
+            const std::vector<char> v4((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            size_t at = 0;
+            const auto u32 = [&](size_t o) { uint32_t x; std::memcpy(&x, v4.data() + o, 4); return x; };
+            const auto u64 = [&](size_t o) { uint64_t x; std::memcpy(&x, v4.data() + o, 8); return x; };
+            const auto skip_rows = [&]() { const uint32_t n = u32(at); at += 4; for (uint32_t i = 0; i < n; ++i) { at += 8 + u64(at); } };
+            at = 65; // magic, version, owner, epoch, seq, row id, recurrent layout, generation, where, attached bytes, n_rows
+            skip_rows();
+            skip_rows();
+            at += 8 + size_t(u32(at + 4)) * 17; // cell count, occupied, the packed table
+            const size_t rs_record = at + 1 + 4 + 4; // has_state, pos, rs_idx
+            const size_t rows_at = rs_record + 8;    // rs_pend, rs_max
+            at = rows_at;
+            const uint32_t n_entries = u32(at);
+            std::vector<std::vector<char>> part(2);
+            bool extras = false; // a PLE history or pending replay rows: format 3 never held them
+            at += 4;
+            for (uint32_t i = 0; i < n_entries; ++i) {
+                const uint64_t n = u64(at);
+                extras = extras || (i % llama_memory_recurrent::persona_parts >= 2 && n > 0);
+                if (i % llama_memory_recurrent::persona_parts < 2) {
+                    auto & to = part[i % llama_memory_recurrent::persona_parts];
+                    to.insert(to.end(), v4.begin() + at, v4.begin() + at + 8 + n);
+                }
+                at += 8 + n;
+            }
+            std::vector<char> v3(v4.begin(), v4.begin() + rs_record);
+            const uint32_t three = 3, n_layers = n_entries / llama_memory_recurrent::persona_parts;
+            std::memcpy(v3.data() + 4, &three, 4);
+            for (const auto & p : part) {
+                v3.insert(v3.end(), reinterpret_cast<const char *>(&n_layers), reinterpret_cast<const char *>(&n_layers) + 4);
+                v3.insert(v3.end(), p.begin(), p.end());
+            }
+            v3.insert(v3.end(), v4.begin() + at, v4.end());
+            const std::string old = path + ".v3";
+            std::ofstream(old, std::ios::binary).write(v3.data(), (std::streamsize) v3.size());
+            llama_persona * migrated = llama_persona_init(f.ctx, 0xA, 1);
+            require(migrated != nullptr, "a fresh persona to migrate into");
+            if (extras) {
+                // her memory has parts format 3 never carried: such a file cannot be hers, and is refused
+                require_move(st(llama_persona_read_file(migrated, old.c_str(), 7)), llama_persona_move::file_mismatch,
+                    "a format-3 file for a memory with parts it never held is refused");
+                fprintf(stderr, "format 3 refused: this memory holds parts it never carried\n");
+            } else {
+                require_move(st(llama_persona_read_file(migrated, old.c_str(), 7)), llama_persona_move::done, "her format-3 file read once");
+                const auto & a3 = migrated->blocks.rs;
+                const auto & a4 = back->blocks.rs;
+                bool same = a3.rows.size() == a4.rows.size() && a3.has_state == a4.has_state && a3.pos == a4.pos &&
+                            a3.rs_pend == 0 && a3.rs_max == 0;
+                for (size_t i = 0; same && i < a3.rows.size(); ++i) {
+                    same = a3.rows[i].size() == a4.rows[i].size() &&
+                           std::memcmp(a3.rows[i].data(), a4.rows[i].data(), a3.rows[i].size()) == 0;
+                }
+                require(same, "her migrated recurrent rows are the ones she was stopped with");
+                fprintf(stderr, "format 3 migrated: %u recurrent entries, has_state=%d\n", n_entries, (int) a3.has_state);
+            }
+            llama_persona_free(migrated);
+            std::remove(old.c_str());
+        }
         // a truncated file is refused before anything is sized from it, and leaves the blocks she holds as they were
         const std::string cut = path + ".cut";
         std::filesystem::copy_file(path, cut, std::filesystem::copy_options::overwrite_existing);
@@ -989,6 +1052,6 @@ int main(int argc, char ** argv) {
         std::remove(kept.c_str());
     }
 
-    fprintf(stderr, "test-persona-blocks: ok (%zu attention layers, %zu recurrent layers)\n", a.kv.k.size(), a.rs.r.size());
+    fprintf(stderr, "test-persona-blocks: ok (%zu attention layers, %zu recurrent layers)\n", a.kv.k.size(), a.rs.rows.size() / llama_memory_recurrent::persona_parts);
     return 0;
 }

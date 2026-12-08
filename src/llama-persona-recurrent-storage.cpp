@@ -18,15 +18,41 @@ uint32_t llama_memory_recurrent::persona_groups() const {
     return rs_replay ? 1 : 1 + n_rs_seq;
 }
 
-std::vector<ggml_tensor *> llama_memory_recurrent::persona_tensors() const {
+std::vector<ggml_tensor *> llama_memory_recurrent::persona_collect() const {
     std::vector<ggml_tensor *> own;
-    own.reserve(3 * r_l.size());
+    own.reserve(persona_parts * r_l.size());
+    const auto at = [](const std::vector<ggml_tensor *> & v, size_t il) { return il < v.size() ? v[il] : nullptr; };
     for (size_t il = 0; il < r_l.size(); ++il) {
-        own.push_back(r_l[il]);
-        own.push_back(s_l[il]);
-        own.push_back(il < p_l.size() ? p_l[il] : nullptr);
+        for (ggml_tensor * t : { r_l[il], s_l[il], at(p_l, il), at(spk_l, il), at(spv_l, il), at(spgb_l, il) }) {
+            own.push_back(t);
+        }
     }
     return own;
+}
+
+size_t llama_memory_recurrent::persona_rows_bytes(const ggml_tensor * t) const {
+    return t ? ggml_row_size(t->type, t->ne[0]) * persona_groups() : 0;
+}
+
+void llama_memory_recurrent::persona_reserve(std::vector<llama_persona_rows> & rows, bool has_state) const {
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    rows.resize(own.size());
+    for (size_t i = 0; i < own.size(); ++i) {
+        rows[i].resize(has_state ? persona_rows_bytes(own[i]) : 0);
+    }
+}
+
+bool llama_memory_recurrent::persona_rows_whole(const std::vector<llama_persona_rows> & rows) const {
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    if (rows.size() != own.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < own.size(); ++i) {
+        if (rows[i].size() != persona_rows_bytes(own[i])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void llama_memory_recurrent::persona_view(llama_rs_storage * storage) {
