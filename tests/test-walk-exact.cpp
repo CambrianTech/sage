@@ -1017,7 +1017,7 @@ static void lesson_sunk_matches_explicit(const common_params & params, llama_mod
     const int32_t context = 64, reply = 32, neighbour = 48;
     enum class cells { alone, scattered, holes, restored };
     static const char * names[] = { "alone", "beside a neighbour", "in a rewind's holes", "restored" };
-    struct outcome { std::vector<float> delta, logits; };
+    struct outcome { std::vector<float> delta, logits, beside; };
     std::vector<uint8_t> resident[2]; // her served context, saved by each attention's `alone` run for its restored one
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     auto run = [&](bool flash, cells layout, bool labelled) {
@@ -1076,6 +1076,9 @@ static void lesson_sunk_matches_explicit(const common_params & params, llama_mod
         if (labelled) {
             GGML_ASSERT(llama_opt_lesson(ctx, reply));
         }
+        // where a neighbour holds cells, his own reply rides the lesson's decode: a run of his beside a run of hers, two
+        // query slices where serving gathers each mind's cells (kv_rows)
+        const int32_t his_at = layout == cells::scattered ? context : layout == cells::alone ? -1 : neighbour;
         walk_batch_clear(batch);
         for (int32_t i = 0; i < reply; ++i) {
             const int32_t at = context + i;
@@ -1086,11 +1089,18 @@ static void lesson_sunk_matches_explicit(const common_params & params, llama_mod
                 batch.label[batch.n_tokens - 1] = tokens[at + 1];
             }
         }
+        for (int32_t i = 0; his_at >= 0 && i < reply; ++i) {
+            walk_batch_add(batch, tokens[1000 + his_at + i], his_at + i, {1}, true);
+        }
         GGML_ASSERT(walk_decode(ctx, batch) == 0);
         std::fill(batch.label, batch.label + batch.n_tokens, -1);
-        const float * l = llama_get_logits_ith(ctx, -1);
+        const float * l = llama_get_logits_ith(ctx, reply - 1);
         outcome out;
         out.logits.assign(l, l + n_vocab);
+        if (his_at >= 0) {
+            const float * b = llama_get_logits_ith(ctx, 2*reply - 1);
+            out.beside.assign(b, b + n_vocab);
+        }
         out.delta = adapter_params(adapter);
         for (size_t i = 0; i < out.delta.size(); ++i) {
             out.delta[i] -= before[i];
@@ -1116,8 +1126,16 @@ static void lesson_sunk_matches_explicit(const common_params & params, llama_mod
         for (int32_t i = 0; i < n_vocab; ++i) {
             vs_explicit = std::max(vs_explicit, (double) std::fabs(sunk.logits[i] - explicit_.logits[i]));
         }
-        printf("    the lesson decode's logits vs the same decode unlabelled: max |diff| %.3g (vs explicit attention %.3g)\n", worst, vs_explicit);
-        GGML_ASSERT(worst < 1e-3);
+        double his = 0.0;
+        for (size_t i = 0; i < sunk.beside.size(); ++i) {
+            his = std::max(his, (double) std::fabs(sunk.beside[i] - served.beside[i]));
+        }
+        printf("    the lesson decode's logits vs the same decode unlabelled: max |diff| %.3g (vs explicit attention %.3g)%s\n",
+               worst, vs_explicit, sunk.beside.empty() ? "" : "; her neighbour's reply in the same decode:");
+        if (!sunk.beside.empty()) {
+            printf("      max |diff| %.3g\n", his);
+        }
+        GGML_ASSERT(worst < 1e-3 && his < 1e-3);
     }
     printf("  a lesson's K/V gradient sunk into its own rows steps as explicit attention, wherever her cells are: OK\n");
 }
