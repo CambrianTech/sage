@@ -1079,7 +1079,9 @@ static void lesson_sunk_matches_explicit(const common_params & params, llama_mod
         walk_batch_clear(batch);
         for (int32_t i = 0; i < reply; ++i) {
             const int32_t at = context + i;
-            walk_batch_add(batch, tokens[at], at, {0}, i == reply - 1);
+            // every row outputs, labelled or not: the logits' matmul then has one shape on both sides (a backend picks a
+            // quantized head's kernel by its row count: CUDA's 1-row and 32-row paths differ by ~0.06 on the 0.5B)
+            walk_batch_add(batch, tokens[at], at, {0}, true);
             if (labelled) {
                 batch.label[batch.n_tokens - 1] = tokens[at + 1];
             }
