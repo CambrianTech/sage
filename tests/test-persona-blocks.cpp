@@ -587,6 +587,43 @@ int main(int argc, char ** argv) {
             require(one.kv_bytes > 0 && one.kv_bytes < full.kv_bytes && one.kept_rows > 0, "a save after one token copies only past what she was loaded with");
         }
 
+        // what this catches (the 5090, 2026-12-08 00:10Z: 1,463 switch-ins copied 7.9 TB, every load whole): minds bound
+        // in turn to one stream overwrite only the rows the other used, so a returning mind's load copies only those,
+        // keeps the rest in place, and she continues byte-identical to never having moved (UNIFIED-PAGING "Extents")
+        {
+            const int her = f.n_prompt;
+            llama_memory_clear(llama_get_memory(f.ctx), true);
+            f.prompt(0, 1);
+            f.decode_one(0, 5 % f.n_vocab, her);
+            f.decode_one(0, 6 % f.n_vocab, her + 1);
+            const std::vector<float> in_place = f.decode_one(0, 7 % f.n_vocab, her + 2);
+
+            llama_memory_clear(llama_get_memory(f.ctx), true);
+            llama_persona * a = llama_persona_init(f.ctx, 0xA, 1);
+            llama_persona * b = llama_persona_init(f.ctx, 0xB, 1);
+            require(a != nullptr && b != nullptr, "two personas");
+            f.prompt(0, 1);
+            f.decode_one(0, 5 % f.n_vocab, her);
+            f.decode_one(0, 6 % f.n_vocab, her + 1);
+            require_move(st(llama_persona_save(f.ctx, 0, a)), llama_persona_move::done, "she parks");
+            const llama_persona_traffic_receipt out = llama_persona_last_move(a);
+            f.n_prompt = her / 3; // a shorter mind in the stream she left: overwrites only her first rows
+            f.prompt(0, 2);
+            require_move(st(llama_persona_save(f.ctx, 0, b)), llama_persona_move::done, "the shorter mind parks");
+            f.n_prompt = her;
+            require_move(st(llama_persona_bind(f.ctx, 0, a)), llama_persona_move::done, "she returns to the stream");
+            const llama_persona_traffic_receipt back = llama_persona_last_move(a);
+            llama_persona_settle(a);
+            require_identical("continues after a return that kept her rows", in_place, f.decode_one(0, 7 % f.n_vocab, her + 2));
+            fprintf(stderr, "kept rows: out %llu kv bytes, back %llu kv bytes (kept %llu of %d rows)\n",
+                    (unsigned long long) out.kv_bytes, (unsigned long long) back.kv_bytes, (unsigned long long) back.kept_rows, her + 2);
+            require(back.kept_rows == (uint64_t) (her + 2 - her / 3), "the rows the shorter mind did not reach stay hers in place");
+            require(back.kv_bytes * (uint64_t) (her + 2) == out.kv_bytes * (uint64_t) (her / 3), "only the overwritten rows are copied back");
+            llama_memory_clear(llama_get_memory(f.ctx), true);
+            llama_persona_free(b);
+            llama_persona_free(a);
+        }
+
         // every stream occupied: a bind places nobody and changes nothing
         llama_persona * q = llama_persona_init(f.ctx, 0xB0B, 1);
         require(q != nullptr, "a second persona");

@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-persona-kept.h"
 #include "llama-memory.h"
 
 #include <unordered_map>
@@ -378,8 +379,7 @@ private:
     std::vector<llama_persona_memory> persona_own;        // per layer K then V: the stream's own memory, before its first view
     llama_kv_storage *          persona_viewed = nullptr; // the mind's storage the stream views now, or nullptr
     const llama_persona_copier * persona_copier = nullptr; // how her rows move without storage of her own (the context's)
-    std::vector<uint32_t>       persona_clean;            // per stream: its first rows still equal to the rows it was loaded from
-    std::vector<uint64_t>       persona_clean_of;         // per stream: whose rows those are (llama_kv_stream_blocks::rows_id; 0: none)
+    std::vector<llama_persona_kept> persona_kept;        // per stream: the rows it still holds of each mind's stored rows
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
