@@ -694,6 +694,41 @@ static void run_refuses_misshaped_gradient() {
     ggml_free(ctx);
 }
 
+// what this catches: a score that only ranks (qwen4exp's lightning indexer: an op with no backward, read by an I32 top-k)
+// refusing every lesson because it depends on her weights, though no gradient reaches it (the 5090, 2026-12-08,
+// indexer_score-7); and the refusal lost where such an op does feed the loss. NORM stands in: it has no backward.
+static void run_a_ranking_score_needs_no_backward() {
+    for (const bool score_in_loss : { false, true }) {
+        ggml_init_params cp = { 64 * ggml_tensor_overhead() + 2 * ggml_graph_overhead_custom(GGML_DEFAULT_GRAPH_SIZE, true), nullptr, true };
+        ggml_context * ctx = ggml_init(cp);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+        ggml_set_param(w);
+        ggml_tensor * y     = ggml_mul(ctx, w, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4));
+        ggml_tensor * score = ggml_norm(ctx, ggml_reshape_2d(ctx, y, 4, 1), 1e-6f);
+        ggml_set_name(score, "score");
+        ggml_tensor * pick   = ggml_argmax(ctx, score); // I32: the ranking's only reader
+        ggml_tensor * picked = ggml_get_rows(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 4), pick);
+        ggml_tensor * loss   = ggml_add(ctx, ggml_sum(ctx, y), ggml_sum(ctx, picked));
+        if (score_in_loss) {
+            loss = ggml_add(ctx, loss, ggml_sum(ctx, score));
+        }
+        ggml_set_loss(loss);
+        ggml_cgraph * gb = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE, true);
+        ggml_build_forward_expand(gb, loss);
+        const char * why = nullptr;
+        const ggml_tensor * refused = ggml_build_backward_expand_or_refuse(ctx, gb, nullptr, &why);
+        if (score_in_loss) {
+            CHECK(refused == score);
+            CHECK(why != nullptr && std::strstr(why, "no backward") != nullptr);
+        } else {
+            CHECK(refused == nullptr);
+            CHECK(ggml_graph_get_grad(gb, w) != nullptr);
+            CHECK(ggml_graph_get_grad(gb, score) == nullptr);
+        }
+        ggml_free(ctx);
+    }
+}
+
 // One mind's trainable weight and optimizer on a SHARED scheduler, the way a serving context keeps
 // one optimizer per shadow (llama_context::opt_minds).
 struct mind {
@@ -849,6 +884,7 @@ int main() {
     run_refuses_graph_without_backward(true);
     run_trains_through_broadcast_divisor();
     run_refuses_misshaped_gradient();
+    run_a_ranking_score_needs_no_backward();
     run_label_projection(false);
     run_label_projection(true);
     for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
