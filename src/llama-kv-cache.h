@@ -568,4 +568,8 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // Continuum: a reserve (graph measure) context's rows, unpadded: the end of a lesson's view it prices
+    // (get_lesson_view_end); 0 for a live context, whose end is her stream's top cell
+    uint32_t reserve_rows = 0;
 };
