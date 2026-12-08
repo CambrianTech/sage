@@ -16,6 +16,7 @@
 
 #include "../src/llama-context.h"
 #include "../src/llama-persona.h"
+#include "../src/llama-persona-kept.h"
 
 #include <algorithm>
 #include <atomic>
@@ -136,6 +137,32 @@ struct fixture {
     llama_pos pos_max(llama_seq_id seq) const { return llama_memory_seq_pos_max(llama_get_memory(ctx), seq); }
 };
 
+// what this catches (Cormac's review of c779bf631): the cut a write makes to the rows a stream keeps for each mind.
+// A write in the middle of her range keeps the larger untouched side, so only the smaller side and the written rows
+// are copied again; a write beside it leaves it whole; a load holds hers whole and cuts every other mind's.
+static void kept_ranges_cut_by_writes() {
+    llama_persona_kept kept;
+    kept.hold(7, 26);
+    kept.written(6, 7); // her rows 6..7 rewritten: [0,6) is smaller than [8,26)
+    llama_persona_kept::range r = kept.of(7);
+    require(r.lo == 8 && r.hi == 26, "a middle write keeps the larger side past it");
+    kept.hold(7, 26);
+    kept.written(20, 21); // [0,20) is larger than [22,26)
+    r = kept.of(7);
+    require(r.lo == 0 && r.hi == 20, "a middle write keeps the larger side before it");
+    kept.hold(7, 26);
+    kept.written(26, 40); // past her rows
+    r = kept.of(7);
+    require(r.lo == 0 && r.hi == 26, "a write beside her rows leaves them whole");
+    kept.hold(9, 8); // another mind's 8 rows overwrite her first 8
+    r = kept.of(7);
+    require(r.lo == 8 && r.hi == 26 && kept.of(9).hi == 8, "a load holds hers and cuts the others");
+    kept.written(0, 30);
+    require(kept.of(7).hi == 0 && kept.of(9).hi == 0 && kept.ranges.empty(), "a write over everything ends every claim");
+    require(kept.of(0).hi == 0, "rows never stored are never kept");
+    fprintf(stderr, "kept ranges: middle, beside, load and whole writes cut as specified\n");
+}
+
 int main(int argc, char ** argv) {
     common_params params;
     params.kv_unified      = false; // one attention stream per sequence
@@ -165,6 +192,7 @@ int main(int argc, char ** argv) {
             break;
         }
     }
+    kept_ranges_cut_by_writes();
     common_init();
     if (!common_params_parse((int) args.size(), args.data(), params, LLAMA_EXAMPLE_COMMON)) {
         return 1;
@@ -622,6 +650,52 @@ int main(int argc, char ** argv) {
             llama_memory_clear(llama_get_memory(f.ctx), true);
             llama_persona_free(b);
             llama_persona_free(a);
+        }
+
+        // what this catches (Cormac's review of c779bf631): a state restore rewrites the stream's rows outside any
+        // write the cut sees, so it ends every claim there: a returning mind copies all of her rows back, and a shift
+        // (a rope rewrite of the whole stream) does the same where the memory shifts
+        {
+            const int her = f.n_prompt;
+            llama_memory_clear(llama_get_memory(f.ctx), true);
+            f.prompt(0, 1);
+            f.decode_one(0, 5 % f.n_vocab, her);
+            const std::vector<float> in_place = f.decode_one(0, 6 % f.n_vocab, her + 1);
+
+            for (const bool shift : { false, true }) {
+                if (shift && !llama_memory_can_shift(llama_get_memory(f.ctx))) {
+                    fprintf(stderr, "rewrite clears claims: this model's memory does not shift (restore only)\n");
+                    continue;
+                }
+                llama_memory_clear(llama_get_memory(f.ctx), true);
+                llama_persona * a = llama_persona_init(f.ctx, 0xA, 1);
+                require(a != nullptr, "a persona");
+                f.prompt(0, 1);
+                require_move(st(llama_persona_save(f.ctx, 0, a)), llama_persona_move::done, "she parks: the stream keeps her rows");
+                f.n_prompt = her / 3;
+                f.prompt(0, 2);
+                if (shift) {
+                    llama_memory_seq_add(llama_get_memory(f.ctx), 0, 0, -1, 1);
+                    f.decode_one(0, 3 % f.n_vocab, her / 3 + 1); // the shift is applied as the next step updates the memory
+                } else {
+                    std::vector<uint8_t> state(llama_state_seq_get_size(f.ctx, 0));
+                    require(llama_state_seq_get_data(f.ctx, state.data(), state.size(), 0) == state.size(), "the other mind's state");
+                    llama_memory_seq_rm(llama_get_memory(f.ctx), 0, -1, -1);
+                    require(llama_state_seq_set_data(f.ctx, state.data(), state.size(), 0) == state.size(), "restored into the stream");
+                }
+                f.n_prompt = her;
+                llama_memory_seq_rm(llama_get_memory(f.ctx), 0, -1, -1); // the stream empty again, its bytes rewritten
+                require_move(st(llama_persona_bind(f.ctx, 0, a)), llama_persona_move::done, "she returns");
+                const llama_persona_traffic_receipt back = llama_persona_last_move(a);
+                llama_persona_settle(a);
+                f.decode_one(0, 5 % f.n_vocab, her);
+                require_identical(shift ? "continues after a shift" : "continues after a restore", in_place, f.decode_one(0, 6 % f.n_vocab, her + 1));
+                fprintf(stderr, "%s: her return kept %llu rows, copied %llu kv bytes\n", shift ? "shift" : "restore",
+                        (unsigned long long) back.kept_rows, (unsigned long long) back.kv_bytes);
+                require(back.kept_rows == 0, "a rewrite ends the stream's claim on her rows");
+                llama_memory_clear(llama_get_memory(f.ctx), true);
+                llama_persona_free(a);
+            }
         }
 
         // every stream occupied: a bind places nobody and changes nothing
