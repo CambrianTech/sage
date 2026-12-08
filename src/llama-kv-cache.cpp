@@ -1074,6 +1074,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             head_cur = 0;
         }
 
+        if (lesson_on_top(ubatch, s, n_tokens, cells, res.idxs[s])) { if (res.idxs[s].size() < n_tokens) { return { }; } continue; } // Continuum: llama-kv-cache-lesson.cpp
+
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };

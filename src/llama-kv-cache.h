@@ -277,6 +277,11 @@ public:
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
+    // Continuum: a lesson's rows above every used cell of her stream, and the end of the view that reads them
+    // (llama-kv-cache-lesson.cpp)
+    bool lesson_on_top(const llama_ubatch & ubatch, uint32_t s, uint32_t n_tokens, const llama_kv_cells & cells, std::vector<uint32_t> & idxs) const;
+    uint32_t lesson_view_end(const slot_info & sinfo) const;
+
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
@@ -485,6 +490,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_lesson_view_end() const; // Continuum: llama-kv-cache-lesson.cpp
 
     ggml_type type_k() const;
     ggml_type type_v() const;
