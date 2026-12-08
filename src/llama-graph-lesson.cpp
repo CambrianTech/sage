@@ -28,7 +28,7 @@ static bool carries_a_lesson(const llama_ubatch & ubatch) {
 }
 
 void llm_graph_context::train_lesson_sinks(const llama_kv_cache_context * mctx_cur, ggml_tensor * k_cur, ggml_tensor * v_cur,
-        bool flash, const ggml_tensor * k) const {
+        bool flash, const ggml_tensor * k, const llm_attn_mask & back) const {
     // the sinks are flash attention's (the explicit path's backward reads K/V whole), and a lesson's view is one stream:
     // a ubatch of two streams (a neighbour beside her, a cache per mind) trains no lesson (the backward is one stream)
     if (!flash || !carries_a_lesson(ubatch) || k->ne[3] != 1) {
@@ -37,10 +37,13 @@ void llm_graph_context::train_lesson_sinks(const llama_kv_cache_context * mctx_c
     const int64_t end      = mctx_cur->get_lesson_view_end();
     const int64_t n_tokens = k_cur->ne[2];
     GGML_ASSERT(end >= n_tokens && end <= k->ne[2] && "a lesson's rows end her stream's cells");
-    // the view and mask stay serving's, padded: a backend picks its attention kernels by the view's length (CUDA's for
-    // n_kv % 256, fattn.cu), and a view trimmed to the lesson's end read its forward through other kernels than
-    // serving's (Codex, the 5090 at e0054d5cd: logits 0.244 apart on the 0.5B, and the cost 0.4-1.2 GB where the end
-    // fell off the pad). The cells after her rows are empty and masked: the backward computes them and drops them.
+    // the forward is serving's: a backend picks its attention kernels by the keys it reads (CUDA by n_kv % 256, fattn.cu),
+    // so the lesson reads the view padded as serving pads it, and her gathered cells (kv_rows) where serving gathers
+    // them. The 5090 read a lesson's forward 0.244 apart from serving's through a view trimmed to her end (e0054d5cd),
+    // and 0.224 through the whole view where serving read her gathered cells (e248d6f57; 0 in every layout with
+    // LLAMA_KV_ROWS_DISABLE=1, Codex). The backward reads the padded view whole by its dense mask, the cells after her
+    // rows empty and masked: it computes them with hers and drops them.
     walk_grad_tail = (int32_t) (k->ne[2] - end);
+    walk_back_mask = back.raw;
     walk_grad_sinks = { nullptr, k_cur, nullptr, v_cur };
 }

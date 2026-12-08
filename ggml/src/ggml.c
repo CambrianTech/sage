@@ -1864,7 +1864,6 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
         /*.name         =*/ { 0 },
         /*.extra        =*/ NULL,
-        /*.padding      =*/ { 0 },
     };
 
     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
@@ -5702,6 +5701,16 @@ void ggml_flash_attn_ext_set_grad_tail(
     ggml_set_op_params_i32(a, 6, rows); // after the back tile (5)
 }
 
+void ggml_flash_attn_ext_set_back_mask(
+        struct ggml_tensor * a,
+        struct ggml_tensor * mask) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[GGML_FA_SRC_KV_ROWS] != NULL && "a back mask stands in for kv_rows");
+    const struct ggml_tensor * q = a->src[0];
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 && mask->ne[0] >= a->src[1]->ne[1] && mask->ne[1] >= q->ne[1]*q->ne[3] &&
+                mask->ne[2] == 1 && mask->ne[3] == 1);
+    a->src[GGML_FA_SRC_BACK_MASK] = mask;
+}
+
 void ggml_flash_attn_ext_set_n_kv_max(
         struct ggml_tensor * a,
         int32_t              n_kv_max) {
@@ -7274,6 +7283,16 @@ static void ggml_fa_back_route_kv(struct ggml_context * ctx, struct ggml_cgraph 
     }
 }
 
+// dQ of the backward's one stream [D, N, H] as the attention's q: [D, N/S, H, S] for S query slices, slice-major
+static struct ggml_tensor * ggml_fa_back_dq(struct ggml_context * ctx, struct ggml_tensor * dq, const struct ggml_tensor * q) {
+    dq = ggml_cont(ctx, dq);
+    if (q->ne[3] == 1) {
+        return ggml_reshape_4d(ctx, dq, q->ne[0], q->ne[1], q->ne[2], q->ne[3]);
+    }
+    const size_t row = q->ne[0]*sizeof(float);
+    return ggml_cont(ctx, ggml_view_4d(ctx, dq, q->ne[0], q->ne[1], q->ne[2], q->ne[3], row, row*q->ne[1]*q->ne[3], row*q->ne[1], 0));
+}
+
 static void ggml_flash_attn_ext_backward(
         struct ggml_context * ctx, struct ggml_cgraph * cgraph, struct ggml_tensor * tensor, struct ggml_tensor * grad,
         size_t isrc0, size_t isrc1, size_t isrc2, bool dq_needed, bool dk_needed, bool dv_needed, const bool * grads_needed) {
@@ -7281,6 +7300,19 @@ static void ggml_flash_attn_ext_backward(
     struct ggml_tensor * k    = tensor->src[1]; // [D,  M, Hkv, 1]
     struct ggml_tensor * v    = tensor->src[2]; // [Dv, M, Hkv, 1]
     struct ggml_tensor * mask = tensor->src[3]; // [M', N', 1|H, 1] F16, or NULL
+    const struct ggml_tensor * q_src = q;
+
+    // through kv_rows the backward reads K/V whole, every query slice as one stream, by the dense back mask
+    // (ggml_flash_attn_ext_set_back_mask): the forward stays serving's kernel, the gradient is the same attention's
+    if (tensor->src[GGML_FA_SRC_KV_ROWS] != NULL) {
+        GGML_ASSERT(tensor->src[GGML_FA_SRC_BACK_MASK] != NULL && "flash_attn_ext backward through kv_rows: set its back mask");
+        mask = tensor->src[GGML_FA_SRC_BACK_MASK];
+        if (q->ne[3] > 1) {
+            const int64_t n = q->ne[1]*q->ne[3];
+            q    = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3)), q->ne[0], q->ne[2], n), 0, 2, 1, 3);
+            grad = ggml_reshape_4d(ctx, ggml_cont(ctx, grad), grad->ne[0], grad->ne[1], n, 1);
+        }
+    }
 
     // the native backward reads a quantized K/V itself: one the forward read through an F16 cast of
     // a quantized cache is read at the cast's source, so the window-sized cast is not kept alive
@@ -7331,7 +7363,7 @@ static void ggml_flash_attn_ext_backward(
         struct ggml_tensor * dv = ggml_view_3d(ctx, b, v->ne[0], L, v->ne[2], v->ne[0]*sizeof(float), v->ne[0]*L*sizeof(float),
                 ggml_flash_attn_back_offset(b, 2));
         if (dq_needed) {
-            ggml_add_or_set(ctx, cgraph, isrc0, ggml_reshape_4d(ctx, ggml_cont(ctx, dq), q->ne[0], q->ne[1], q->ne[2], q->ne[3]));
+            ggml_add_or_set(ctx, cgraph, isrc0, ggml_fa_back_dq(ctx, dq, q_src));
         }
         ggml_fa_back_route_kv(ctx, cgraph, grads_needed, tensor, 0, dk, isrc1, dk_needed);
         ggml_fa_back_route_kv(ctx, cgraph, grads_needed, tensor, 1, dv, isrc2, dv_needed);
@@ -7412,7 +7444,7 @@ static void ggml_flash_attn_ext_backward(
     }
 
     if (dq_needed) {
-        ggml_add_or_set(ctx, cgraph, isrc0, ggml_reshape_4d(ctx, ggml_cont(ctx, dq), q->ne[0], q->ne[1], q->ne[2], q->ne[3]));
+        ggml_add_or_set(ctx, cgraph, isrc0, ggml_fa_back_dq(ctx, dq, q_src));
     }
     // the tiles from t0 joined, then their rows from kv0 ([D, M - kv0, Hkv])
     for (int part = 0; part < 2; ++part) {
