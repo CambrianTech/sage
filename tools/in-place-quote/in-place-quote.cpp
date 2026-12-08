@@ -70,6 +70,7 @@ int main(int argc, char ** argv) {
     llama_adapter_placement placement = LLAMA_ADAPTER_PLACEMENT_SHADOW;
     uint32_t rows = 1;
     uint32_t seed = 42;
+    uint32_t horizon = 0; // serving's: the whole window
     std::vector<uint32_t> extents;
     // this tool's own flags, stripped before the common parse
     std::vector<char *> args { argv[0] };
@@ -77,6 +78,7 @@ int main(int argc, char ** argv) {
         const std::string a = argv[i];
         const bool has_value = i + 1 < argc;
         if (a == "--gene" && has_value) { gene = argv[++i]; }
+        else if (a == "--horizon" && has_value) { horizon = (uint32_t) std::strtoul(argv[++i], nullptr, 10); }
         else if (a == "--seed" && has_value) { seed = (uint32_t) std::strtoul(argv[++i], nullptr, 10); }
         else if (a == "--rows" && has_value) { rows = (uint32_t) std::strtoul(argv[++i], nullptr, 10); }
         else if (a == "--at" && has_value) { extents.push_back((uint32_t) std::strtoul(argv[++i], nullptr, 10)); }
@@ -117,12 +119,12 @@ int main(int argc, char ** argv) {
     op.adapter = adapter;
     op.recompute = true;
     op.walk_exact = true;
-    op.walk_horizon = 0;
+    op.walk_horizon = horizon;
     op.static_storage = block::give;
     op.static_storage_data = &moments;
     if (!llama_opt_init(ctx, model, op)) { fail(llama_opt_failure(ctx)); }
 
-    printf("in-place step of %u labelled row(s), context %u, recompute on, exact walk, %s adapter, placement %s\n", rows, whole, fresh ? "a fresh" : "her",
+    printf("in-place step of %u labelled row(s), context %u, recompute on, exact walk, horizon %u%s, %s adapter, placement %s\n", rows, whole, horizon, horizon == 0 ? " (the whole window)" : "", fresh ? "a fresh" : "her",
            placement == LLAMA_ADAPTER_PLACEMENT_HOST ? "host" : placement == LLAMA_ADAPTER_PLACEMENT_DEVICE ? "device" : "shadow");
     printf("%10s %16s %16s %16s %5s %16s %16s\n", "extent", "device req B", "device held B", "device short B", "fits", "host req B", "host held B");
     std::vector<uint32_t> all { whole };

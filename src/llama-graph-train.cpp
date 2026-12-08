@@ -374,6 +374,11 @@ bool llm_graph_context::build_attn_train(
 
         k = mctx_cur->get_k(ctx0, il, written_k);
         v = mctx_cur->get_v(ctx0, il, written_v);
+        // MEASUREMENT ONLY, never merged: price the in-place step as if her chunk's cells were the last the attention reads
+        // (Fable's option (b): placed above every used cell), so its K/V gradient goes to k_cur/v_cur alone. Without that
+        // placement the sinks would route to the wrong rows; this branch exists to quote the floor on the 5090.
+        const char * proto = getenv("SINK_PROTO");
+        if (proto && proto[0] == '1' && uses_flash_attn(kq_b, nullptr, sinks, v_mla)) { walk_grad_sinks = { nullptr, k_cur, nullptr, v_cur }; }
     }
     return true;
 }
