@@ -552,11 +552,34 @@ int main(int argc, char ** argv) {
         llama_persona_blocks r;
         require_move(ctx.persona_prepare(r), llama_persona_move::done, "prepare persona r");
         require_move(ctx.persona_save(0, r, A), llama_persona_move::done, "r out with a rollback pending");
-        require(!r.rs.has_state || r.rs.rs_idx > 0, "her pending rollback travels with her");
+        // her pending rollback is no snapshot index any more: under GDN replay (upstream 11-24) rs_idx stays 0 and her
+        // pending inputs are rows of their own (spk, spv, spgb, rs_pend); the continuations below are the check
+        require(!r.rs.has_state || r.rs.rs_idx == 0, "under replay no snapshot index is pending");
         require_move(ctx.persona_load(0, 1 - llama_get_memory(f.ctx)->seq_stream(0), r, A), llama_persona_move::done, "r in");
         require_identical("continues after a move with a rollback pending", in_place,
                           f.decode_one(0, 7 % f.n_vocab, f.n_prompt + 1));
         fprintf(stderr, "rollback groups exercised: n_rs_seq=%u, her rs_idx=%u\n", llama_n_rs_seq(f.ctx), r.rs.rs_idx);
+
+        // what this catches: under replay (upstream GDN replay, 11-24) a cell keeps its last ubatch's pending inputs
+        // (spk, spv, spgb, rs_pend) for the next one to replay. The move above lands where her own leftovers survive, so it
+        // cannot tell whether they travel. Here another mind prompts and drafts in the cell her save freed, and she loads
+        // into the stream he left: she must replay her own pending inputs (Fable 2026-12-08: once draft-MTP is on, a swap
+        // that drops them corrupts her silently). Red at f9ec/bef39: byte-identical=0, max|diff| 0.00105 (0.0035 when he
+        // only prompts), so persona moves do not carry them.
+        drafted_then_rolled_back();
+        llama_persona_blocks her;
+        require_move(ctx.persona_prepare(her), llama_persona_move::done, "prepare her");
+        require_move(ctx.persona_save(0, her, A), llama_persona_move::done, "her out with a rollback pending");
+        f.prompt(1, 2);
+        f.decode_drafts(1, { 11 % f.n_vocab, 13 % f.n_vocab }, f.n_prompt);
+        require(llama_memory_seq_rm(llama_get_memory(f.ctx), 1, f.n_prompt + 1, -1), "his second draft taken back");
+        const uint32_t his_stream = llama_get_memory(f.ctx)->seq_stream(1);
+        llama_persona_blocks his;
+        require_move(ctx.persona_prepare(his), llama_persona_move::done, "prepare his");
+        require_move(ctx.persona_save(1, his, B), llama_persona_move::done, "him out with his rollback pending");
+        require_move(ctx.persona_load(0, his_stream, her, A), llama_persona_move::done, "her into the stream he left");
+        require_identical("continues in the stream another mind drafted in", in_place,
+                          f.decode_one(0, 7 % f.n_vocab, f.n_prompt + 1));
     }
 
     // the public seam's owner (Codex on #147 at e046): her blocks move only under the owner of her token history.
