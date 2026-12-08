@@ -34,6 +34,11 @@
 namespace {
 
 constexpr uint32_t MAGIC   = 0x31425043; // "CPB1"
+// 5: each cell of hers carries its token (ext.tok: n-gram input embeddings, the PLE of qwen4exp, recover the tokens before
+// a ubatch from it; a cell restored without it hashed the wrong predecessors, max|diff| 0.0104 on the generated qwen4exp),
+// and her indexer stream follows her recurrent record (llama_memory_hybrid_idx): its rows-layout, row count, K and V rows and
+// cell table, shaped as her attention's; a memory without an indexer writes an empty one. Formats before 5 are read only
+// for a memory without an indexer.
 // 4: her recurrent record carries her cell's pending replay count and rollback bound (rs_pend, rs_max), and her rows are
 // one list, every entry of the recurrent memory's persona_tensors() (r, s, p, spk, spv, spgb per layer), so nothing of
 // hers stays in a cell. Formats 1-3 are read once as the migration of the minds they hold (read_recurrent).
@@ -41,13 +46,16 @@ constexpr uint32_t MAGIC   = 0x31425043; // "CPB1"
 // 2: the stop's generation, and where her attention rows are (in her attached storage, or in this record); read as a
 // record with no routing, which it holds none of: the one migration of minds a format-2 stop preserved.
 // 1 is read as a record holding her rows with no generation and no routing.
-constexpr uint32_t VERSION = 4;
+constexpr uint32_t VERSION = 5;
 // her routing's ids per position and layer at most: one per expert a row uses, and no model past 256 experts routes
 constexpr uint32_t MAX_USED = 256;
 constexpr uint8_t ROWS_IN_RECORD  = 0;
 constexpr uint8_t ROWS_IN_STORAGE = 1;
-// one occupied cell on disk: index (u32), position, 2D extension x and y (i32 each), whether her sequence holds it (u8)
-constexpr size_t CELL_BYTES = 4 + 4 + 4 + 4 + 1;
+// one occupied cell on disk: index (u32), position, 2D extension x and y (i32 each), its token (format 5 on), whether her
+// sequence holds it (u8)
+constexpr size_t cell_bytes(uint32_t format) {
+    return format >= 5 ? 4 + 4 + 4 + 4 + 4 + 1 : 4 + 4 + 4 + 4 + 1;
+}
 
 struct writer {
     std::FILE * f;
@@ -189,6 +197,88 @@ int32_t finish_write(const llama_persona_blocks & b, writer & w, const std::stri
 
 constexpr size_t PARTS = llama_memory_recurrent::persona_parts;
 
+// her cells of one stream: the count, how many she occupies, then one packed table (index, position, 2D extension,
+// whether her sequence holds it), written in one transfer: at 30k cells a write per field cost milliseconds of a stop
+void write_cells(writer & w, const llama_kv_cells & cells, llama_seq_id seq) {
+    const uint32_t n_cells = cells.size();
+    w.put<uint32_t>(n_cells);
+    uint32_t occupied = 0;
+    for (uint32_t i = 0; i < n_cells; ++i) {
+        occupied += cells.is_empty(i) ? 0 : 1;
+    }
+    w.put<uint32_t>(occupied);
+    std::vector<uint8_t> table(size_t(occupied) * cell_bytes(VERSION));
+    uint8_t * at = table.data();
+    for (uint32_t i = 0; i < n_cells; ++i) {
+        if (cells.is_empty(i)) {
+            continue;
+        }
+        const auto & ext = cells.ext_get(i);
+        const llama_pos pos = cells.pos_get(i);
+        const uint8_t hers = seq >= 0 && cells.seq_has(i, seq) ? 1 : 0;
+        std::memcpy(at, &i, 4);
+        std::memcpy(at + 4, &pos, 4);
+        std::memcpy(at + 8, &ext.x, 4);
+        std::memcpy(at + 12, &ext.y, 4);
+        std::memcpy(at + 16, &ext.tok, 4);
+        at[20] = hers;
+        at += cell_bytes(VERSION);
+    }
+    w.raw(table);
+}
+
+enum class cells_read { done, mismatch, io };
+
+// her cells of one stream into `out`, a fresh stream-sized object, only once every index fits this stream; the table is
+// sized from `occupied` only once it is known to fit
+cells_read read_cells(reader & r, uint32_t format, uint32_t stream_cells, llama_seq_id seq, llama_kv_cells & out) {
+    const size_t row = cell_bytes(format);
+    const uint32_t n_cells = r.get<uint32_t>();
+    const uint32_t occupied = r.get<uint32_t>();
+    if (!r.ok) {
+        return cells_read::io;
+    }
+    if (occupied > n_cells || occupied > stream_cells) {
+        return cells_read::mismatch;
+    }
+    std::vector<uint8_t> table;
+    if (!r.raw(table, size_t(occupied) * row)) {
+        return cells_read::io;
+    }
+    out.resize(stream_cells);
+    const uint8_t * at = table.data();
+    for (uint32_t k = 0; k < occupied; ++k, at += row) {
+        uint32_t i;
+        llama_pos pos;
+        llama_kv_cell_ext ext;
+        std::memcpy(&i, at, 4);
+        std::memcpy(&pos, at + 4, 4);
+        std::memcpy(&ext.x, at + 8, 4);
+        std::memcpy(&ext.y, at + 12, 4);
+        if (format >= 5) {
+            std::memcpy(&ext.tok, at + 16, 4); // before 5 her cells held no token: read as none (LLAMA_TOKEN_NULL)
+        }
+        if (i >= stream_cells) {
+            return cells_read::mismatch;
+        }
+        out.pos_set(i, pos);
+        out.ext_set(i, ext);
+        if (at[row - 1] != 0) {
+            out.seq_add(i, seq);
+        }
+    }
+    return cells_read::done;
+}
+
+// the bytes of each layer's rows: `row` bytes times `n_rows`
+std::vector<size_t> times(const std::vector<size_t> & row, uint32_t n_rows) {
+    std::vector<size_t> out(row.size());
+    for (size_t i = 0; i < row.size(); ++i) {
+        out[i] = row[i] * n_rows;
+    }
+    return out;
+}
+
 // her recurrent record after has_state, pos and rs_idx: her cell's pending replay count and rollback bound, then her rows
 // (every entry of the memory's persona_tensors(), each `expect` long from this memory's geometry, or 0 without state).
 // `format` < 4 is the one migration of a mind written before the pending rows travelled (record 1-3, checkpoint 1): it
@@ -256,7 +346,7 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     w.put<uint64_t>(b.owner);
     w.put<uint64_t>(b.owner_epoch);
     w.put<int32_t>(b.seq);
-    w.put<uint64_t>(b.kv_rows); // not the stream size: a restart's window may differ
+    w.put<uint64_t>(b.kv.rows_layout); // not the stream size: a restart's window may differ
     w.put<uint64_t>(b.rs_layout);
     w.put<uint64_t>(generation);
     // attention: where her rows are, then her occupied cells (position, 2D extension, whether her sequence holds it).
@@ -268,38 +358,13 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     if (attached > 0) {
         // nothing: her rows are her storage
     } else if (b.kv.storage.held()) {
-        w.rows_of(b.kv.storage.k, b.geometry.k_row, b.kv.n_rows);
-        w.rows_of(b.kv.storage.v, b.geometry.v_row, b.kv.n_rows);
+        w.rows_of(b.kv.storage.k, b.kv.k_row, b.kv.n_rows);
+        w.rows_of(b.kv.storage.v, b.kv.v_row, b.kv.n_rows);
     } else {
         w.rows(b.kv.k);
         w.rows(b.kv.v);
     }
-    const uint32_t n_cells = b.kv.cells.size();
-    w.put<uint32_t>(n_cells);
-    uint32_t occupied = 0;
-    for (uint32_t i = 0; i < n_cells; ++i) {
-        occupied += b.kv.cells.is_empty(i) ? 0 : 1;
-    }
-    w.put<uint32_t>(occupied);
-    // her occupied cells as one packed table (index, position, 2D extension, whether her sequence holds it), written in
-    // one transfer: at 30k cells a write per field cost milliseconds of a stop
-    std::vector<uint8_t> table(size_t(occupied) * CELL_BYTES);
-    uint8_t * at = table.data();
-    for (uint32_t i = 0; i < n_cells; ++i) {
-        if (b.kv.cells.is_empty(i)) {
-            continue;
-        }
-        const auto & ext = b.kv.cells.ext_get(i);
-        const llama_pos pos = b.kv.cells.pos_get(i);
-        const uint8_t hers = b.seq >= 0 && b.kv.cells.seq_has(i, b.seq) ? 1 : 0;
-        std::memcpy(at, &i, 4);
-        std::memcpy(at + 4, &pos, 4);
-        std::memcpy(at + 8, &ext.x, 4);
-        std::memcpy(at + 12, &ext.y, 4);
-        at[16] = hers;
-        at += CELL_BYTES;
-    }
-    w.raw(table);
+    write_cells(w, b.kv.cells, b.seq);
     // recurrent: her cell's record, then her rows in every snapshot group unless they are in her attached storage
     w.put<uint8_t>(b.rs.has_state ? 1 : 0);
     w.put<llama_pos>(b.rs.pos);
@@ -314,6 +379,12 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     } else {
         w.rows(b.rs.rows);
     }
+    // her indexer stream (format 5): its rows always in this record (it has no storage of hers), empty without one
+    w.put<uint64_t>(b.idx.rows_layout);
+    w.put<uint32_t>(b.idx.n_rows);
+    w.rows(b.idx.k);
+    w.rows(b.idx.v);
+    write_cells(w, b.idx.cells, b.seq);
     // her lived routing: its flags (positions x layers), then ids per flag, each one transfer
     const auto & routing = persona->routing;
     const uint32_t n_used = routing.lived.empty() ? 0 : (uint32_t) (routing.ids.size() / routing.lived.size());
@@ -351,7 +422,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     }
     // this memory's rows only: the row format (layers, types, widths) and the recurrent layout her prepared blocks carry;
     // the stream size may differ, and she fits when her rows and every cell she occupies are inside this stream
-    if (r.get<uint64_t>() != b.kv_rows || r.get<uint64_t>() != b.rs_layout || !r.ok) {
+    if (r.get<uint64_t>() != b.kv.rows_layout || r.get<uint64_t>() != b.rs_layout || !r.ok) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // format 2: this stop's record only, and where her rows are. A record whose rows are in storage binds only to attached
@@ -378,41 +449,16 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     }
     // every length the file may hold, from this memory's geometry (persona_prepare), before anything is read into memory
     const auto & g = b.geometry;
-    std::vector<size_t> k_bytes(g.k_row.size()), v_bytes(g.v_row.size());
-    for (size_t i = 0; i < g.k_row.size(); ++i) {
-        k_bytes[i] = g.k_row[i] * n_rows;
-    }
-    for (size_t i = 0; i < g.v_row.size(); ++i) {
-        v_bytes[i] = g.v_row[i] * n_rows;
-    }
+    const std::vector<size_t> k_bytes = times(b.kv.k_row, n_rows), v_bytes = times(b.kv.v_row, n_rows);
     std::vector<llama_persona_rows> k, v, rs_rows;
     const bool rows_here = rows_in == ROWS_IN_RECORD;
     if (!r.ok || (rows_here && (!r.rows(k, k_bytes) || !r.rows(v, v_bytes)))) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
-    const uint32_t n_cells = r.get<uint32_t>();
-    const uint32_t occupied = r.get<uint32_t>();
-    if (!r.ok || occupied > n_cells || occupied > stream_cells) {
-        return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
-    }
-    struct cell { uint32_t i; llama_pos pos; llama_kv_cell_ext ext; bool hers; };
-    // her cell table in one transfer, sized from `occupied` only once it is known to fit this stream (checked above)
-    std::vector<uint8_t> table;
-    if (!r.raw(table, size_t(occupied) * CELL_BYTES)) {
-        return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
-    }
-    std::vector<cell> cells(occupied);
-    const uint8_t * at = table.data();
-    for (auto & c : cells) {
-        std::memcpy(&c.i, at, 4);
-        std::memcpy(&c.pos, at + 4, 4);
-        std::memcpy(&c.ext.x, at + 8, 4);
-        std::memcpy(&c.ext.y, at + 12, 4);
-        c.hers = at[16] != 0;
-        at += CELL_BYTES;
-        if (c.i >= stream_cells) {
-            return mismatch;
-        }
+    // her cells, a fresh stream-sized object committed below only when every check passed
+    llama_kv_cells restored;
+    if (const cells_read got = read_cells(r, version, stream_cells, seq, restored); got != cells_read::done) {
+        return got == cells_read::mismatch ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     const bool has_state = r.get<uint8_t>() != 0;
     const llama_pos rs_pos = r.get<llama_pos>();
@@ -428,6 +474,32 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     if (!r.ok || (rs_here && !read_recurrent(r, version, has_state, g.rs_bytes, rs_rows, rs_pend, rs_max))) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
+    // her indexer stream (format 5), checked against this memory's indexer exactly as her attention is; a record before
+    // format 5 is read only for a memory without one
+    const uint32_t idx_cells = b.idx.cells.size();
+    llama_kv_cells idx_restored;
+    std::vector<llama_persona_rows> idx_k, idx_v;
+    uint32_t idx_rows = 0;
+    if (version >= 5) {
+        const uint64_t idx_layout = r.get<uint64_t>();
+        idx_rows = r.get<uint32_t>();
+        if (!r.ok) {
+            return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        }
+        if (idx_layout != b.idx.rows_layout || idx_rows > idx_cells) {
+            return mismatch;
+        }
+        if (!r.rows(idx_k, times(b.idx.k_row, idx_rows)) || !r.rows(idx_v, times(b.idx.v_row, idx_rows))) {
+            return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        }
+        if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored); got != cells_read::done) {
+            return got == cells_read::mismatch ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        }
+    } else if (b.idx.rows_layout != 0) {
+        return mismatch; // written before her indexer keys travelled: they are not in it
+    } else {
+        idx_restored.resize(idx_cells);
+    }
     // her lived routing (format 3), bounded by this stream before anything is allocated: at most a flag per cell and layer,
     // and ids per flag at most MAX_USED, exactly the flags times what each row used
     llama_routing_rows routing;
@@ -435,7 +507,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         const uint32_t n_used = r.get<uint32_t>();
         const uint64_t n_flags = r.get<uint64_t>();
         // every layer is an attention or a recurrent one (a hybrid has both), so their counts bound the layers routed
-        const uint64_t most = (uint64_t) stream_cells * (uint64_t) (g.k_row.size() + g.rs_bytes.size() / PARTS);
+        const uint64_t most = (uint64_t) stream_cells * (uint64_t) (b.kv.k_row.size() + g.rs_bytes.size() / PARTS);
         if (!r.ok || n_used > MAX_USED || n_flags > most || (n_flags > 0 && n_used == 0)) {
             return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
@@ -443,16 +515,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
             return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
     }
-    // every check passed: commit. Her cells start from the empty, stream-sized object her preparation made.
-    llama_kv_cells restored;
-    restored.resize(stream_cells);
-    for (const auto & c : cells) {
-        restored.pos_set(c.i, c.pos);
-        restored.ext_set(c.i, c.ext);
-        if (c.hers) {
-            restored.seq_add(c.i, seq);
-        }
-    }
+    // every check passed: commit
     b.pending.settle(); // her rows are replaced below: none of her old ones may still be in flight
     b.kv.n_rows = n_rows;
     b.kv.rows_id = 0;   // written by the CPU: no stream holds these rows
@@ -467,6 +530,11 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         b.kv.v.swap(v);
     }
     b.kv.cells.swap(restored);
+    b.idx.n_rows = idx_rows;
+    b.idx.rows_id = 0;
+    b.idx.k.swap(idx_k);
+    b.idx.v.swap(idx_v);
+    b.idx.cells.swap(idx_restored);
     b.rs.has_state = has_state;
     b.rs.pos = rs_pos;
     b.rs.rs_idx = rs_idx;

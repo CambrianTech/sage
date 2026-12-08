@@ -190,6 +190,8 @@ public:
     void persona_written(const slot_info & sinfo);
     void persona_rewritten(uint32_t strm); // every row of `strm`; n_stream or more: of every stream
     uint64_t persona_layout() const { return persona_layout_id; }
+    // which of her blocks this cache's moves fill: her attention, unless a memory says it is the indexer's (hybrid_idx)
+    void persona_moves(llama_kv_part part) { persona_part = part; }
     int32_t persona_empty_stream() const override;
     // every stream belongs to one sequence: a stream per sequence, or one stream and one sequence
     bool persona_streams_are_own() const;
@@ -379,7 +381,8 @@ private:
     std::vector<llama_persona_memory> persona_own;        // per layer K then V: the stream's own memory, before its first view
     llama_kv_storage *          persona_viewed = nullptr; // the mind's storage the stream views now, or nullptr
     const llama_persona_copier * persona_copier = nullptr; // how her rows move without storage of her own (the context's)
-    std::vector<llama_persona_kept> persona_kept;        // per stream: the rows it still holds of each mind's stored rows
+    std::vector<llama_persona_kept> persona_kept;
+    llama_kv_part               persona_part = llama_kv_part::attention; // persona_moves        // per stream: the rows it still holds of each mind's stored rows
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

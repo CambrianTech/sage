@@ -729,6 +729,22 @@ int main(int argc, char ** argv) {
         f.prompt(1, 2);
         require_move(st(llama_persona_bind(f.ctx, 1, q)), llama_persona_move::no_empty_stream, "no empty stream to bind into");
         f.require_continues("both residents untouched by the refused bind", 0, ref_a0);
+        // what this catches: a memory with an indexer (qwen4exp) taking her attention and recurrent state and then
+        // refusing her indexer keys, leaving her split across the caches. Every part is checked before any commits, so
+        // a load whose only fault is her indexer blocks changes nothing, and the resident beside her continues.
+        if (q->blocks.idx.layout != 0) {
+            llama_memory_clear(llama_get_memory(f.ctx), true);
+            f.prompt(0, 1);
+            f.prompt(1, 2);
+            require_move(st(llama_persona_save(f.ctx, 1, q)), llama_persona_move::done, "b parks");
+            q->blocks.idx.layout ^= 1;
+            require_move(st(llama_persona_load(f.ctx, 1, 1, q)), llama_persona_move::layout_mismatch, "a fault in her indexer blocks alone refuses the load");
+            require(llama_memory_seq_pos_max(llama_get_memory(f.ctx), 1) < 0, "nothing of hers was taken by the refused load");
+            f.require_continues("the resident beside a load refused at the indexer", 0, ref_a0);
+            q->blocks.idx.layout ^= 1;
+            require_move(st(llama_persona_load(f.ctx, 1, 1, q)), llama_persona_move::done, "b loads once her blocks are whole");
+            f.require_continues("b after a load refused at the indexer", 1, ref_b1);
+        }
         llama_persona_free(q);
         llama_persona_free(p);
     }
@@ -873,7 +889,7 @@ int main(int argc, char ** argv) {
         require_move(st(llama_persona_read_file(stale, path.c_str(), 7)), llama_persona_move::file_mismatch, "another epoch of her is refused");
         require_move(st(llama_persona_read_file(back, path.c_str(), 8)), llama_persona_move::file_mismatch, "another stop's generation is refused");
         require_move(st(llama_persona_read_file(back, path.c_str(), 7)), llama_persona_move::done, "a read back from her file");
-        // what this catches: a mind stopped before her pending replay rows travelled (format 3: no rs_pend/rs_max, her
+        // what this catches: a mind stopped before her pending replay rows and indexer keys travelled (format 3: no rs_pend/rs_max, her
         // recurrent rows as an r list then an s list) is lost or misread after the upgrade. Her file is rewritten in
         // format 3 and read once as its migration into blocks identical to the current format's.
         {
@@ -886,7 +902,8 @@ int main(int argc, char ** argv) {
             at = 65; // magic, version, owner, epoch, seq, row id, recurrent layout, generation, where, attached bytes, n_rows
             skip_rows();
             skip_rows();
-            at += 8 + size_t(u32(at + 4)) * 17; // cell count, occupied, the packed table
+            const size_t cells_at = at; // cell count, occupied, the packed table (21 bytes a cell from format 5)
+            at += 8 + size_t(u32(at + 4)) * 21;
             const size_t rs_record = at + 1 + 4 + 4; // has_state, pos, rs_idx
             const size_t rows_at = rs_record + 8;    // rs_pend, rs_max
             at = rows_at;
@@ -903,20 +920,34 @@ int main(int argc, char ** argv) {
                 }
                 at += 8 + n;
             }
-            std::vector<char> v3(v4.begin(), v4.begin() + rs_record);
+            // format 3's cells hold no token: each 21-byte cell loses bytes 16..19
+            std::vector<char> v3(v4.begin(), v4.begin() + cells_at + 8);
+            for (size_t c = 0, n = u32(cells_at + 4); c < n; ++c) {
+                const auto cell = v4.begin() + cells_at + 8 + c * 21;
+                v3.insert(v3.end(), cell, cell + 16);
+                v3.push_back(*(cell + 20));
+            }
+            v3.insert(v3.end(), v4.begin() + cells_at + 8 + size_t(u32(cells_at + 4)) * 21, v4.begin() + rs_record);
             const uint32_t three = 3, n_layers = n_entries / llama_memory_recurrent::persona_parts;
             std::memcpy(v3.data() + 4, &three, 4);
             for (const auto & p : part) {
                 v3.insert(v3.end(), reinterpret_cast<const char *>(&n_layers), reinterpret_cast<const char *>(&n_layers) + 4);
                 v3.insert(v3.end(), p.begin(), p.end());
             }
+            // format 5's indexer stream (layout, row count, K and V rows, her cell table) was not in format 3
+            extras = extras || u64(at) != 0;
+            at += 12;
+            skip_rows();
+            skip_rows();
+            at += 8 + size_t(u32(at + 4)) * 21;
             v3.insert(v3.end(), v4.begin() + at, v4.end());
             const std::string old = path + ".v3";
             std::ofstream(old, std::ios::binary).write(v3.data(), (std::streamsize) v3.size());
             llama_persona * migrated = llama_persona_init(f.ctx, 0xA, 1);
             require(migrated != nullptr, "a fresh persona to migrate into");
             if (extras) {
-                // her memory has parts format 3 never carried: such a file cannot be hers, and is refused
+                // her memory has parts format 3 never carried (a PLE history, pending replay rows, indexer keys): such a
+                // file cannot be hers, and is refused
                 require_move(st(llama_persona_read_file(migrated, old.c_str(), 7)), llama_persona_move::file_mismatch,
                     "a format-3 file for a memory with parts it never held is refused");
                 fprintf(stderr, "format 3 refused: this memory holds parts it never carried\n");
