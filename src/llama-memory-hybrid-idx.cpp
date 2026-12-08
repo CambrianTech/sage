@@ -493,6 +493,29 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx())) {
+    kpool_reserve();
+}
+
+// Continuum fork: the one-stream full context the learning measure (llama-context-opt-measure.cpp) and the planner
+// (llama-context-opt.cpp) reserve their graphs on. Inherited from the hybrid it was a plain llama_memory_hybrid_context,
+// which every qwen4exp graph casts to this type to read the indexer's: CUDA on the 5090, 2026-12-08, an access violation
+// in llama_kv_cache_context::get_n_kv (this = 0x1f) under qwen4exp's graph. The indexer's context is one stream of the
+// same rows as the attention's, so the graph's cell-for-cell check holds. Here, beside the full context, because the
+// k-pool state is complete only in this file.
+llama_memory_context_ptr llama_memory_hybrid_idx::init_full_single_stream(uint32_t rows) {
+    return std::make_unique<llama_memory_hybrid_idx_context>(this, rows);
+}
+
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t rows) :
+    llama_memory_hybrid_context(mem, true, rows),
+    mem(mem),
+    // one stream: the reserved graph is the sparse one, as the full context's (see its constructor)
+    ns_ubatch(mem->get_mem_idx() == nullptr ? std::vector<uint32_t>() : std::vector<uint32_t>{ 1 }),
+    ctx_idx(mem->get_mem_idx() == nullptr ? nullptr : mem->get_mem_idx()->init_full_single_stream(rows)) {
+    kpool_reserve();
+}
+
+void llama_memory_hybrid_idx_context::kpool_reserve() {
     if (kpool_track()) {
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
