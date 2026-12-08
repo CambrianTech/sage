@@ -18,18 +18,36 @@ bool llama_persona_staging::build(ggml_backend_dev_t device, ggml_backend_buffer
     }
     const size_t n = bytes / slot;
     ggml_backend_buffer_ptr held(ggml_backend_buft_alloc_buffer(type, n * slot));
-    if (!held) {
+    // CUDA hands back an ordinary CPU buffer when its pinned allocation fails (ggml-cuda.cu, host buffer alloc): that is
+    // not the ring that was claimed, and an async copy from it is not what it claims, so it is refused
+    if (!held || ggml_backend_buffer_get_type(held.get()) != type) {
         return false;
+    }
+    // every slot needs an event that says when the device's copy of it landed, or the worker could read or recycle it
+    // first; only a CPU device, whose copies are synchronous (no get/set_tensor_async), has none and needs none
+    const bool synchronous = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    std::vector<slot_t> made(n);
+    uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(held.get()));
+    bool events_ok = true;
+    for (size_t i = 0; i < n; ++i) {
+        made[i].data  = base + i * slot;
+        made[i].event = synchronous ? nullptr : ggml_backend_event_new(device);
+        events_ok = events_ok && (synchronous || made[i].event != nullptr);
+    }
+    if (!events_ok) {
+        for (auto & m : made) {
+            if (m.event) {
+                ggml_backend_event_free(m.event);
+            }
+        }
+        return false; // refused before anything is held: the caller keeps its previous ring
     }
     dev       = device;
     buf       = std::move(held);
     slot_size = slot;
-    uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(buf.get()));
-    slots.resize(n);
+    slots     = std::move(made);
     free_slots.clear();
     for (size_t i = 0; i < n; ++i) {
-        slots[i].data  = base + i * slot;
-        slots[i].event = ggml_backend_event_new(device); // nullptr where the device has no events: its copies are synchronous
         free_slots.push_back(n - 1 - i);
     }
     worker = std::thread([this] { work(); });
@@ -132,7 +150,7 @@ void llama_persona_staging::work() {
             j = std::move(jobs.front());
             jobs.pop_front();
         }
-        slot & s = slots[j.slot];
+        slot_t & s = slots[j.slot];
         if (s.event) {
             ggml_backend_event_synchronize(s.event); // the slot's device copy landed
         }

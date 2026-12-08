@@ -31,7 +31,8 @@ struct llama_persona_drains;
 class llama_persona_staging {
 public:
     // One buffer of `bytes` of `type` (the device's pinned host memory) cut into slots of `slot` bytes, for copies on
-    // `device`. Refused (false, nothing held) when it cannot hold one slot or the allocation fails.
+    // `device`. Refused (false, nothing held) when it cannot hold one slot, the allocation fails or comes back as another
+    // buffer type (CUDA's silent CPU buffer when pinned memory is refused), or a non-CPU device gives no event per slot.
     bool build(ggml_backend_dev_t device, ggml_backend_buffer_type_t type, size_t bytes, size_t slot);
     // every queued copy lands and every host copy runs before the ring is freed
     ~llama_persona_staging();
@@ -46,9 +47,9 @@ public:
     void set(ggml_backend_t backend, ggml_tensor * t, const uint8_t * src, size_t offset, size_t size, llama_persona_pending & pending);
 
 private:
-    struct slot {
+    struct slot_t {
         uint8_t *            data  = nullptr;
-        ggml_backend_event_t event = nullptr; // recorded after the slot's device copy; nullptr: the backend copies synchronously
+        ggml_backend_event_t event = nullptr; // recorded after the slot's device copy; nullptr only on a CPU device (synchronous)
     };
     struct job {
         size_t                                 slot  = 0;
@@ -65,7 +66,7 @@ private:
     ggml_backend_dev_t      dev       = nullptr;
     ggml_backend_buffer_ptr buf;
     size_t                  slot_size = 0;
-    std::vector<slot>       slots;
+    std::vector<slot_t>     slots;
 
     std::mutex              mtx;
     std::condition_variable freed;   // a slot came back
