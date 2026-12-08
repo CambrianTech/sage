@@ -11,7 +11,7 @@
 #include "llama-impl.h"
 
 // true when sequence `s` of `ubatch` (its `n_tokens` rows, from s * n_tokens) carries a lesson's labelled rows: `idxs`
-// then holds the cells [top, top + n_tokens) above every used cell of her stream, or stays short when the cells above
+// then holds the last n_tokens cells of the padded view above every used cell of her stream, or stays short when the cells above
 // her top cannot hold them (no slot: the decode refuses, as a full cache does). false: not a lesson, the search
 // places the rows as it always has.
 bool llama_kv_cache::lesson_on_top(const llama_ubatch & ubatch, uint32_t s, uint32_t n_tokens, const llama_kv_cells & cells, std::vector<uint32_t> & idxs) const {
@@ -25,19 +25,24 @@ bool llama_kv_cache::lesson_on_top(const llama_ubatch & ubatch, uint32_t s, uint
     if (!lesson) {
         return false;
     }
+    // they end where the view is padded to (n_kv_pad, as get_n_kv pads a live step): a device's attention reads a
+    // padded length (CUDA's flash attention: an unpadded view broke forward parity and priced 262,143 at 1.25 GB against
+    // 169 MB at 262,144, Codex 2026-12-08), and the rows between her top and the lesson's first are empty, so masked
     const uint32_t top = cells.used_max_p1();
-    if (top + n_tokens > cells.size()) {
+    const uint32_t end = std::min<uint32_t>(GGML_PAD(top + n_tokens, n_kv_pad), cells.size());
+    if (end < top + n_tokens) {
         LLAMA_LOG_WARN("%s: a lesson of %u rows does not fit above her top cell %u of %u\n", __func__, n_tokens, top, cells.size());
         return true;
     }
-    for (uint32_t i = 0; i < n_tokens; ++i) {
-        idxs.push_back(top + i); // above used_max_p1 every cell is empty
+    for (uint32_t i = end - n_tokens; i < end; ++i) {
+        idxs.push_back(i); // above used_max_p1 every cell is empty
     }
     return true;
 }
 
 // The end of the view a lesson's attention reads: her stream's top cell, the last of the lesson's rows once its ubatch
-// is applied (one stream: a lesson's view is one mind's). Unpadded, so the lesson's K/V are the view's last rows.
+// is applied (one stream: a lesson's view is one mind's). Padded by placement (lesson_on_top), so the lesson's K/V are
+// the view's last rows at the length the device's attention reads.
 uint32_t llama_kv_cache::lesson_view_end(const slot_info & sinfo) const {
     GGML_ASSERT(sinfo.n_stream() == 1 && "a lesson's view is one stream");
     return v_cells[sinfo.strm[0]].used_max_p1();
@@ -46,7 +51,7 @@ uint32_t llama_kv_cache::lesson_view_end(const slot_info & sinfo) const {
 uint32_t llama_kv_cache_context::get_lesson_view_end() const {
     // a measure prices a lesson ending at its own rows: its slot info is a dummy, and the cache's top is serving's
     if (reserve_rows > 0) {
-        return std::min<uint32_t>(reserve_rows, n_kv);
+        return std::min<uint32_t>(GGML_PAD(reserve_rows, llama_kv_cache::n_kv_pad), n_kv);
     }
     return kv->lesson_view_end(sinfos[i_cur]);
 }

@@ -44,6 +44,10 @@
 
 // The test drives the labelled public llama_batch (llama_opt_batch_init, decoded by walk_decode below); upstream removed
 // common_batch_clear/common_batch_add with the move to llama_batch_ext, so the test keeps its own two.
+// A lesson context's cells: a lesson's rows land at the end of a padded view (n_kv_pad, 256), so each labelled ubatch
+// may leave up to 255 empty cells below it, which later serving rows refill; several shares need room for that.
+static constexpr uint32_t LESSON_CTX = 2048;
+
 static void walk_batch_clear(llama_batch & batch) {
     batch.n_tokens = 0;
 }
@@ -864,7 +868,7 @@ static void lesson_rows_decode(const common_params & params, llama_model * model
     };
     auto run = [&](const run_spec & spec, int32_t * failed_at = nullptr) {
         auto cp = common_context_params_to_llama(params);
-        cp.n_ctx = 512;
+        cp.n_ctx = LESSON_CTX;
         cp.n_batch = 128;
         cp.n_ubatch = spec.ubatch;
         cp.n_seq_max = 2;
@@ -1022,7 +1026,7 @@ static void lesson_sunk_matches_explicit(const common_params & params, llama_mod
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     auto run = [&](bool flash, cells layout, bool labelled) {
         auto cp = common_context_params_to_llama(params);
-        cp.n_ctx = 512;
+        cp.n_ctx = LESSON_CTX;
         cp.n_batch = cp.n_ubatch = 128;
         cp.n_seq_max = 2;
         cp.kv_unified = true;
@@ -1184,7 +1188,7 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
     // given; `between` runs after each lesson but the last. The adapter's delta and the shadow's committed steps.
     auto run = [&](lesson_block * storage, int32_t lessons, const std::function<void()> & between, int64_t * steps) {
         auto cp = common_context_params_to_llama(params);
-        cp.n_ctx = 512;
+        cp.n_ctx = LESSON_CTX;
         cp.n_batch = cp.n_ubatch = 128;
         cp.kv_unified = true;
         llama_context * ctx = llama_init_from_model(model, cp);
@@ -1248,7 +1252,7 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
     block.restored = true;
     {
         auto cp = common_context_params_to_llama(params);
-        cp.n_ctx = 512;
+        cp.n_ctx = LESSON_CTX;
         cp.n_batch = cp.n_ubatch = 128;
         cp.kv_unified = true;
         llama_context * ctx = llama_init_from_model(model, cp);
@@ -1298,7 +1302,7 @@ static void host_shadow_same_step(const common_params & params, llama_model * mo
     auto run = [&](llama_adapter_placement placement, int64_t * steps) {
         lesson_block block = lesson_block::mapped(init + ".placed.block", 64u << 20);
         auto cp = common_context_params_to_llama(params);
-        cp.n_ctx = 512;
+        cp.n_ctx = LESSON_CTX;
         cp.n_batch = cp.n_ubatch = 128;
         cp.kv_unified = true;
         llama_context * ctx = llama_init_from_model(model, cp);
@@ -1376,7 +1380,7 @@ static void two_shadows_two_blocks(const common_params & params, llama_model * m
     const int32_t context = 64, reply = 32;
     lesson_block blocks[2] = { lesson_block::mapped(init + ".a.block", 64u << 20), lesson_block::mapped(init + ".b.block", 64u << 20) };
     auto cp = common_context_params_to_llama(params);
-    cp.n_ctx = 512;
+    cp.n_ctx = LESSON_CTX;
     cp.n_batch = cp.n_ubatch = 128;
     cp.kv_unified = true;
     llama_context * ctx = llama_init_from_model(model, cp);
