@@ -239,12 +239,20 @@ bool llama_context::pin_lived(llama_seq_id seq, llama_pos pos0, int32_t n_pos) {
     if (n_pos <= 0 || !lived_routing.lived(seq, pos0, n_pos)) {
         return false;
     }
+    pin_span(seq, pos0, n_pos);
+    return true;
+}
+
+// Continuum: pin [pos0, pos0 + n_pos) of `seq` whether or not serving routed every row of it: a row she lived replays
+// its routing, a row she never served routes afresh (its mask 0 in llm_graph_input_pinned_experts::set_input). A
+// lesson's reply is a correction she never served, and the tail it restores is what she did serve.
+void llama_context::pin_span(llama_seq_id seq, llama_pos pos0, int32_t n_pos) {
+    synchronize(); // every serving ubatch so far has reached the table
     lived_routing.pin_seq = seq;
     lived_routing.pin0    = pos0;
     lived_routing.pin_n   = n_pos;
     cparams.lived_routing = &lived_routing;
     drop_reusable_graphs(); // a graph built without this pin has no input to carry it
-    return true;
 }
 
 void llama_context::clear_pin() {

@@ -72,9 +72,9 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
     // forward of a mixture-of-experts base does: refusing it refused every correction on the M5's base (2026-12-08:
     // "positions in [705, 712) its serving never routed", each reviewed lesson, never one learned).
     if (lived_routing.capture && !pin_lived(seq, n_cached, std::max(n, n_restore))) {
-        LLAMA_LOG_INFO("%s: sequence %d positions [%d, %d) were not served here: the reply routes afresh\n", __func__, seq,
-            (int) n_cached, (int) (n_cached + std::max(n, n_restore)));
-        clear_pin();
+        LLAMA_LOG_INFO("%s: sequence %d positions [%d, %d) were not all served here: the rows she served replay, the rest route afresh\n",
+            __func__, seq, (int) n_cached, (int) (n_cached + std::max(n, n_restore)));
+        pin_span(seq, n_cached, std::max(n, n_restore));
     }
     // her stable recurrent state at the served prefix, for the restore
     std::vector<uint8_t> snap;
