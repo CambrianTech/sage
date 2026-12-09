@@ -267,16 +267,27 @@ void llama_kv_cache::persona_commit_rewind(llama_seq_id seq_id, const llama_pers
     seq_rm(seq_id, in.pos + 1, -1);
 }
 
-int32_t llama_kv_cache::persona_empty_stream() const {
+// The empty stream that still holds her rows unchanged since she left it (persona_kept), so her load copies only the
+// rows outside them; else the first empty one. The first empty one alone sent a returning mind wherever another had
+// been: the M5, 2026-12-09 22:28Z, 445 binds back to her own sequence, 267 kept nothing, a median of 362 MB copied each.
+int32_t llama_kv_cache::persona_empty_stream(const llama_persona_blocks & in) const {
     if (!persona_streams_are_own()) {
         return -1; // unified: one stream holds every sequence, so there is nothing empty to bind into
     }
+    const uint64_t rows_id = llama_kv_part_of(in, persona_part).rows_id;
+    int32_t first = -1;
     for (uint32_t s = 0; s < n_stream; ++s) {
-        if (v_cells[s].get_used() == 0) {
+        if (v_cells[s].get_used() != 0) {
+            continue;
+        }
+        if (s < persona_kept.size() && persona_kept[s].of(rows_id).rows_id != 0) {
             return (int32_t) s;
         }
+        if (first < 0) {
+            first = (int32_t) s;
+        }
     }
-    return -1;
+    return first;
 }
 
 llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint32_t stream,

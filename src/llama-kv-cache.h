@@ -192,7 +192,7 @@ public:
     uint64_t persona_layout() const { return persona_layout_id; }
     // which of her blocks this cache's moves fill: her attention, unless a memory says it is the indexer's (hybrid_idx)
     void persona_moves(llama_kv_part part) { persona_part = part; }
-    int32_t persona_empty_stream() const override;
+    int32_t persona_empty_stream(const llama_persona_blocks & in) const override;
     // every stream belongs to one sequence: a stream per sequence, or one stream and one sequence
     bool persona_streams_are_own() const;
     // a move by pointer (llama-persona-storage.cpp): the Core's one stream on host-addressed buffers

@@ -93,7 +93,7 @@ public:
     llama_persona_move persona_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const override;
     llama_device_access persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const override;
     llama_device_access persona_load_access(const llama_persona_blocks & in) const override;
-    int32_t persona_empty_stream() const override { return mem_attn->persona_empty_stream(); }
+    int32_t persona_empty_stream(const llama_persona_blocks & in) const override { return mem_attn->persona_empty_stream(in); }
     // her attention and recurrent storage in one run of memory (llama-persona-recurrent-storage.cpp)
     size_t persona_storage_bytes() const override;
     bool persona_storage_viewable() const override;

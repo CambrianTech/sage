@@ -113,7 +113,7 @@ llama_persona_move llama_context::persona_bind(llama_seq_id seq_id, llama_person
     if (!memory) {
         return llama_persona_move::unsupported;
     }
-    const int32_t stream = memory->persona_empty_stream();
+    const int32_t stream = memory->persona_empty_stream(in);
     if (stream < 0) {
         return llama_persona_move::no_empty_stream;
     }
