@@ -162,7 +162,13 @@ static void kept_ranges_cut_by_writes() {
     kept.written(0, 30);
     require(kept.of(7).hi == 0 && kept.of(9).hi == 0 && kept.ranges.empty(), "a write over everything ends every claim");
     require(kept.of(0).hi == 0, "rows never stored are never kept");
-    fprintf(stderr, "kept ranges: middle, beside, load and whole writes cut as specified\n");
+    // what this catches (the M5, 2026-12-09 22:28Z: same-stream binds copying a median 362 MB): one batch filling a
+    // hole below her end and appending past it cut every row between them. Each contiguous run cuts only itself.
+    kept.hold(7, 26);
+    kept.written(std::vector<uint32_t>{ 27, 26, 3, 28 }); // row 3 (a hole) and an append at 26..28, out of order
+    r = kept.of(7);
+    require(r.lo == 4 && r.hi == 26, "a hole and an append cut only the hole's side, never the rows between them");
+    fprintf(stderr, "kept ranges: middle, beside, load, whole and run-by-run writes cut as specified\n");
 }
 
 int main(int argc, char ** argv) {

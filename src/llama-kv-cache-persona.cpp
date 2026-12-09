@@ -33,8 +33,7 @@ void llama_kv_cache::persona_written(const slot_info & sinfo) {
         if (strm >= persona_kept.size() || sinfo.idxs[s].empty()) {
             continue; // no stream was loaded from stored rows: nothing to cut
         }
-        const auto [first, last] = std::minmax_element(sinfo.idxs[s].begin(), sinfo.idxs[s].end());
-        persona_kept[strm].written(*first, *last);
+        persona_kept[strm].written(sinfo.idxs[s]);
     }
 }
 
