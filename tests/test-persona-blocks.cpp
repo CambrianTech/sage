@@ -186,6 +186,17 @@ int main(int argc, char ** argv) {
             break;
         }
     }
+    // --core-streams S: the same Core test on a context of S streams, each her whole window (UNIFIED-PAGING "A mind's
+    // memory": her storage is one slot at any stream count, copied by changed rows where one stream cannot view it)
+    for (size_t i = 1; i + 1 < args.size(); ++i) {
+        if (std::strcmp(args[i], "--core-streams") == 0) {
+            const int streams = std::atoi(args[i + 1]);
+            params.n_parallel = streams;
+            params.n_ctx      = (core_depth + 64) * streams;
+            args.erase(args.begin() + i, args.begin() + i + 2);
+            break;
+        }
+    }
     for (size_t i = 1; i + 1 < args.size(); ++i) {
         if (std::strcmp(args[i], "--test-rs-seq") == 0) {
             params.speculative.types       = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
@@ -244,7 +255,7 @@ int main(int argc, char ** argv) {
         // her storage attaches on every device (UNIFIED-PAGING.md "One kind of block"): viewed where the KV device wraps
         // host memory, her rows' home that moves copy through where it cannot (CUDA). Both run every check below.
         require(storage > 0, "the Core has storage for her");
-        fprintf(stderr, "core: her storage: attached, %s\n", llama_persona_storage_viewable(f.ctx) ? "viewed by the device" : "copied through (a discrete device)");
+        fprintf(stderr, "core: her storage: attached, %s\n", llama_persona_storage_viewable(f.ctx) ? "viewed by the device" : "copied through (a slot of several streams, or a discrete device)");
         const size_t page = 1u << 16;
         std::vector<uint8_t> mem_a(storage + 2 * page), mem_b(storage + 2 * page);
         auto aligned = [&](std::vector<uint8_t> & m) { return reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(m.data()) + page - 1) & ~(uintptr_t) (page - 1)); };

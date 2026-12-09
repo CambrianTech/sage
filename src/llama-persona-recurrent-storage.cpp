@@ -8,6 +8,7 @@
 #include "llama-memory-recurrent.h"
 #include "llama-persona-view.h"
 
+#include <algorithm>
 #include <utility>
 
 bool llama_memory_recurrent::persona_by_pointer() const {
@@ -80,22 +81,44 @@ bool llama_memory_recurrent::persona_clear_view() {
     return true;
 }
 
+// At one cell her storage is the tensors whole (viewed by pointer); at more, it is her one cell's rows of every state
+// tensor (persona_tensors: r, s, p and the pending replay inputs) in every snapshot group, the rows a move copies, so at any cell count her state has a home (her mapped file).
+llama_memory_recurrent::persona_slot llama_memory_recurrent::persona_slot_tensors() const {
+    persona_slot slot;
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    if (persona_by_pointer()) {
+        slot.t = own;
+        return slot;
+    }
+    ggml_init_params params = { /*.mem_size =*/ std::max<size_t>(own.size(), 1) * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+    slot.ctx.reset(ggml_init(params));
+    const uint32_t n_groups = persona_groups();
+    for (size_t i = 0; i < own.size(); ++i) {
+        const ggml_tensor * t = own[i];
+        if (t == nullptr || slot.ctx == nullptr) {
+            slot.t.push_back(nullptr);
+            continue;
+        }
+        ggml_tensor * rows = ggml_new_tensor_2d(slot.ctx.get(), t->type, t->ne[0], n_groups);
+        rows->buffer = t->buffer; // its device, for the layout; never read through
+        slot.t.push_back(rows);
+    }
+    return slot;
+}
+
 size_t llama_memory_recurrent::persona_storage_bytes() const {
-    return persona_by_pointer() ? llama_persona_view::bytes(persona_tensors()) : 0;
+    return llama_persona_view::bytes(persona_slot_tensors().t);
 }
 
 bool llama_memory_recurrent::persona_storage_viewable() const {
-    return persona_storage_bytes() > 0 && llama_persona_view::viewable(persona_tensors());
+    return persona_by_pointer() && persona_storage_bytes() > 0 && llama_persona_view::viewable(persona_tensors());
 }
 
 llama_persona_move llama_memory_recurrent::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
-    if (!persona_by_pointer()) {
-        return llama_persona_move::unsupported;
-    }
     if (blocks.rs.storage.held()) {
         return llama_persona_move::stream_not_empty;
     }
-    return llama_persona_view::attach(persona_tensors(), base, bytes, blocks.rs.storage.own);
+    return llama_persona_view::attach(persona_slot_tensors().t, base, bytes, persona_by_pointer(), blocks.rs.storage.own);
 }
 
 llama_memory_recurrent::~llama_memory_recurrent() {

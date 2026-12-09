@@ -137,7 +137,7 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
         return llama_persona_move::cells_not_prepared;
     }
     const uint32_t n_rows = v_cells[seq_to_stream[seq_id]].used_max_p1();
-    if (persona_by_pointer() && kv.storage.held()) {
+    if (kv.storage.held()) {
         // she holds her own storage, stream-sized, so nothing is reserved: viewed, her rows are already there and the
         // commit points the stream away (or, decoded before she was attached, carries them in on the device once);
         // copied, the commit copies her rows into it
@@ -160,7 +160,7 @@ void llama_kv_cache::persona_commit_save(llama_seq_id seq_id, llama_persona_bloc
     auto & kv = llama_kv_part_of(out, persona_part);
     const uint32_t s = seq_to_stream[seq_id];
     auto & cells = v_cells[s];
-    if (persona_by_pointer() && kv.storage.viewed()) {
+    if (kv.storage.viewed()) {
         if (persona_viewed == &kv.storage) {
             persona_view(nullptr); // her rows stay in her storage; the stream views its own memory again
         } else {
@@ -178,7 +178,7 @@ void llama_kv_cache::persona_commit_save(llama_seq_id seq_id, llama_persona_bloc
     // the rows past those are copied (a context only appends, so a switch moves what she wrote while bound). Her rows'
     // home is her storage where she holds it (her mapped file, on the host), else her own row buffers
     const uint32_t n_rows = kv.n_rows;
-    const bool home = persona_by_pointer() && kv.storage.copied();
+    const bool home = kv.storage.copied();
     if (persona_kept.size() != n_stream) {
         persona_kept.assign(n_stream, {});
     }
@@ -306,7 +306,7 @@ llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint3
     }
     // her KV in her own storage, stream-sized by construction: viewed, bound by pointing the stream at it; copied, her
     // rows are written from it into the stream's own memory. Without one, her row buffers must be whole
-    if (persona_by_pointer() && kv.storage.held()) {
+    if (kv.storage.held()) {
         slot.stream = stream;
         return llama_persona_move::done;
     }
@@ -325,8 +325,8 @@ llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint3
 void llama_kv_cache::persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) {
     auto & kv = llama_kv_part_of(in, persona_part);
     const uint32_t s = slot.stream;
-    const bool viewed = persona_by_pointer() && kv.storage.viewed();
-    const bool home   = persona_by_pointer() && kv.storage.copied();
+    const bool viewed = kv.storage.viewed();
+    const bool home   = kv.storage.copied();
     if (viewed) {
         persona_view(&kv.storage); // the stream views her storage; nothing is copied
     }
@@ -410,7 +410,7 @@ std::vector<llama_memory_cells> llama_kv_cache::cell_usage() const {
 llama_device_access llama_kv_cache::persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const {
     const auto & kv = llama_kv_part_of(out, persona_part);
     (void) seq_id;
-    if (persona_by_pointer() && kv.storage.viewed() && persona_viewed == &kv.storage) {
+    if (kv.storage.viewed() && persona_viewed == &kv.storage) {
         return llama_device_access::none;
     }
     // copies queued on the device run behind her queued work: the CPU never waits for it
@@ -419,7 +419,7 @@ llama_device_access llama_kv_cache::persona_save_access(llama_seq_id seq_id, con
 
 llama_device_access llama_kv_cache::persona_load_access(const llama_persona_blocks & in) const {
     const auto & kv = llama_kv_part_of(in, persona_part);
-    if (persona_by_pointer() && kv.storage.viewed()) {
+    if (kv.storage.viewed()) {
         return llama_device_access::none;
     }
     return all_queued(persona_copier, persona_tensors()) ? llama_device_access::none : llama_device_access::writes;

@@ -63,7 +63,7 @@ bool viewable(const std::vector<ggml_tensor *> & own) {
     return props.caps.buffer_from_host_ptr;
 }
 
-llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, tensors & out) {
+llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, bool may_view, tensors & out) {
     if (base == nullptr) {
         return llama_persona_move::unsupported;
     }
@@ -71,7 +71,7 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
     if (!probe.one_device || probe.dev == nullptr) {
         return llama_persona_move::unsupported;
     }
-    const bool device_views = viewable(own);
+    const bool device_views = may_view && viewable(own);
     if (n < probe.bytes) {
         return llama_persona_move::layout_mismatch;
     }

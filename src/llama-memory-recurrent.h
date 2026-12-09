@@ -4,6 +4,8 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include "ggml-cpp.h"
+
 #include <map>
 #include <set>
 #include <vector>
@@ -128,6 +130,10 @@ public:
     size_t persona_rows_bytes(const ggml_tensor * t) const;
     void   persona_reserve(std::vector<llama_persona_rows> & rows, bool has_state) const;
     bool   persona_rows_whole(const std::vector<llama_persona_rows> & rows) const;
+    // the shape a mind's storage takes: at one cell the tensors whole; at more, her one cell's rows of each state tensor in
+    // every snapshot group, as metadata held in `ctx`
+    struct persona_slot { ggml_context_ptr ctx; std::vector<ggml_tensor *> t; };
+    persona_slot persona_slot_tensors() const;
     void persona_view(llama_rs_storage * storage);
     void persona_copy_with(const llama_persona_copier * copier) override;
     bool persona_copies_queued() const; // every state tensor's copy runs on its device's queue

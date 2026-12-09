@@ -26,6 +26,18 @@ std::vector<ggml_tensor *> llama_kv_cache::persona_tensors() const {
     return own;
 }
 
+// One stream's slot of each layer's K then V: a mind's storage is one slot whatever the stream count, so at more than
+// one stream her rows still have a home (her mapped file) and binding her copies only the rows that changed.
+std::vector<ggml_tensor *> llama_kv_cache::persona_slot_tensors() const {
+    std::vector<ggml_tensor *> slot;
+    slot.reserve(2 * layers.size());
+    for (const auto & layer : layers) {
+        slot.push_back(layer.k_stream.empty() ? nullptr : layer.k_stream[0]);
+        slot.push_back(layer.v_stream.empty() ? nullptr : layer.v_stream[0]);
+    }
+    return slot;
+}
+
 namespace {
 // her storage's K and V as the cache's one list
 std::vector<ggml_tensor *> listed(const llama_kv_storage & storage) {
@@ -94,31 +106,28 @@ bool llama_kv_cache::persona_clear_view() {
     return true;
 }
 
-// The bytes one mind's storage takes on the Core (0: not the Core's shape, or KV on more than one device).
+// The bytes one mind's storage takes: one stream slot (0: KV on more than one device).
 size_t llama_kv_cache::persona_storage_bytes() const {
-    return persona_by_pointer() ? llama_persona_view::bytes(persona_tensors()) : 0;
+    return llama_persona_view::bytes(persona_slot_tensors());
 }
 
 // Whether her storage can be memory the caller owns (a mapped file): the KV device wraps host memory. Where it cannot
 // (CUDA), the fork reserves her storage in its own device memory instead, viewed the same way.
 bool llama_kv_cache::persona_storage_viewable() const {
-    return persona_storage_bytes() > 0 && llama_persona_view::viewable(persona_tensors());
+    return persona_by_pointer() && persona_storage_bytes() > 0 && llama_persona_view::viewable(persona_tensors());
 }
 
 // Her storage built over `base..base+bytes`, memory the caller owns (her mapped file, UNIFIED-PAGING.md "One kind of
 // block"), on every device: viewed where the device wraps host memory, her rows' home that moves copy through elsewhere.
 llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
-    if (!persona_by_pointer()) {
-        return llama_persona_move::unsupported;
-    }
     if (blocks.kv.storage.held()) {
         return llama_persona_move::stream_not_empty; // she already holds storage: attach once, before her first move
     }
     llama_persona_tensors built;
-    const llama_persona_move attached = llama_persona_view::attach(persona_tensors(), base, bytes, built);
+    const llama_persona_move attached = llama_persona_view::attach(persona_slot_tensors(), base, bytes, persona_by_pointer(), built);
     if (attached == llama_persona_move::done) {
         blocks.kv.storage = split(std::move(built));
-        blocks.kv.storage.attached_bytes = llama_persona_view::bytes(persona_tensors());
+        blocks.kv.storage.attached_bytes = llama_persona_view::bytes(persona_slot_tensors());
     }
     return attached;
 }

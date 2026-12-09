@@ -31,7 +31,8 @@ bool viewable(const std::vector<ggml_tensor *> & own);
 // every device. Where the device wraps host memory (`ggml_backend_dev_buffer_from_host_ptr`; Metal:
 // newBufferWithBytesNoCopy) the stream views it (`out.device_views`); where it cannot (a discrete GPU) it is a host
 // buffer, her rows' home, and moves copy rows between it and the stream. Nothing is cleared: the bytes are hers.
-llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, tensors & out);
+// `may_view`: the memory reads her rows where they lie (its one stream or cell); otherwise moves copy her changed rows.
+llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, bool may_view, tensors & out);
 
 // Point each of `own` at the matching tensor of `to` (`nullptr`: back at its own memory). `saved` records the own
 // memory on first use. A built graph holds the old addresses: the context drops its graphs after every move.

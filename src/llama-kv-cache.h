@@ -199,6 +199,8 @@ public:
     bool persona_by_pointer() const;
     // the cache's own tensors, each layer's K then V: the order a mind's storage is laid out and viewed in
     std::vector<ggml_tensor *> persona_tensors() const;
+    // one stream's slot of each, the shape a mind's storage takes at any stream count
+    std::vector<ggml_tensor *> persona_slot_tensors() const;
     // the stream views a mind's storage (nullptr: its own memory); a mind's storage never changes hands
     void persona_view(llama_kv_storage * storage);
     // zero what the stream reads now (its own buffers or a mind's), never a parked mind's storage
