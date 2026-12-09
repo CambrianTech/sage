@@ -10,6 +10,7 @@
 #include "ggml-opt.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
+#include "llama-persona-graph.h"
 
 #include <algorithm>
 #include <cassert>
@@ -483,12 +484,10 @@ void llm_graph_context::build_conv_state_write(
     build_walk_state_exit(s, last);
 }
 
-// Continuum: Qwen3.5's recurrent state stores (dense and MoE, one build_conv_state/build_rs path) take write rows, so
-// its serving graph never depends on the cache head and minds taking turns in one pool share it (card f3f7b030);
-// other families and rollback keep upstream's view-offset contract and its head equality check
+// Continuum: a family whose recurrent states take write rows (llama_persona_rs_writes_by_row) has a serving graph that
+// never depends on the cache head; training and rollback keep upstream's view-offset contract and its head check
 void llm_graph_context::build_rs_write_rows(llm_graph_input_rs * inp_rs, const llama_memory_recurrent_context * rs) const {
-    const bool qwen35 = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE;
-    if (!qwen35 || cparams.training || cparams.n_rs_seq != 0) {
+    if (!llama_persona_rs_writes_by_row(model.arch) || cparams.training || cparams.n_rs_seq != 0) {
         return;
     }
     inp_rs->s_write = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, rs->get_n_rs());
