@@ -72,6 +72,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # nothing (CONTINUUM-ENGINE 4.14): on a plain KV model, on the generated hybrid (qwen35moe: attention + recurrent),
     # and on the hybrid with the rollback groups serving's draft-mtp configuration creates
     llama_build(test-persona-blocks.cpp)
+    # minds as sequences of one unified KV pool, read through per-sequence row lists, against a stream each
+    # (card f3f7b030): byte-identical logits, nothing moved between minds, the graph reused across their steps
+    llama_build(test-persona-pool.cpp)
+    llama_test(
+        test-persona-pool
+        NAME test-persona-pool-hybrid
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
+    )
+    set_tests_properties(test-persona-pool-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
     llama_test(
         test-persona-blocks
         NAME test-persona-blocks-hybrid

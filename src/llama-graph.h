@@ -980,7 +980,10 @@ struct llm_graph_params {
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
-        if (can_reuse_ubatch && ubatch.equal_seqs()) {
+        // Continuum: a unified cache has one stream, and a step's sequences reach its graph only through per-step
+        //   inputs (the kv_rows lists and masks, each checked by its own can_reuse), so minds taking turns in one pool
+        //   share the graph (card f3f7b030); the physical streams below are the condition at any stream count
+        if (can_reuse_ubatch && ubatch.equal_seqs() && !cparams.kv_unified) {
             if (!ubatch.data) {
                 // if the old ubatch does not own it's data, then we cannot guarantee that it is still alive, and
                 //   therefore we cannot perform the sequence id check. normally should never happen
