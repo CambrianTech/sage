@@ -466,7 +466,10 @@ static uint64_t rs_layout_mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x10000
 
 uint64_t llama_memory_recurrent::compute_persona_layout() const {
     uint64_t h = rs_layout_mix(0xcbf29ce484222325ull, r_l.size());
-    h = rs_layout_mix(h, size);
+    // her rows are one cell's in every snapshot group at any cell count, so the format names one cell, never the
+    // memory's count: a record written on the Core's one cell binds on a memory of several (the M5, 2026-12-09 19:18Z:
+    // all seven residents refused file_mismatch on four streams), and every record written before this fingerprinted 1
+    h = rs_layout_mix(h, 1);
     h = rs_layout_mix(h, n_rs_seq);
     for (size_t il = 0; il < r_l.size(); ++il) {
         for (const ggml_tensor * t : { r_l[il], s_l[il] }) {
