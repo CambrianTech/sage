@@ -17,6 +17,13 @@ struct placement {
     size_t             largest    = 0;
 };
 
+// the device a buffer type lives on; host memory whose buffer type names none (upstream's CPU and CPU_Mapped buffer
+// types, ggml-backend.cpp "FIXME") is the CPU device's
+ggml_backend_dev_t device_of(ggml_backend_buffer_type_t buft) {
+    const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev == nullptr && ggml_backend_buft_is_host(buft) ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : dev;
+}
+
 // `each(index, offset)` for every present tensor of `own`, in order; the bytes and device of the whole run
 template <typename Each>
 placement lay_out(const std::vector<ggml_tensor *> & own, Each && each) {
@@ -27,7 +34,7 @@ placement lay_out(const std::vector<ggml_tensor *> & own, Each && each) {
             continue;
         }
         const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
-        const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const ggml_backend_dev_t dev = device_of(buft);
         out.one_device = out.one_device && (out.dev == nullptr || out.dev == dev);
         out.dev = dev;
         out.bytes = GGML_PAD(out.bytes, ggml_backend_buft_get_alignment(buft));
