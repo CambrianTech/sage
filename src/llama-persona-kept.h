@@ -45,6 +45,19 @@ struct llama_persona_kept {
         drop_empty();
     }
 
+    // the cells one write took, in any order: each contiguous run cuts only itself, so a batch that fills one hole
+    // below her end and appends past it never cuts the rows between them (a [min, max] cut copied them all again)
+    void written(std::vector<uint32_t> cells) {
+        std::sort(cells.begin(), cells.end());
+        size_t run = 0;
+        for (size_t i = 1; i <= cells.size(); ++i) {
+            if (i == cells.size() || cells[i] > cells[i - 1] + 1) {
+                written(cells[run], cells[i - 1]);
+                run = i;
+            }
+        }
+    }
+
     // the stream now holds her stored rows [0, n) exactly (her load, or her save): it overwrote whatever else was there
     void hold(uint64_t rows_id, uint32_t n) {
         forget(rows_id);
