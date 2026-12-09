@@ -75,7 +75,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && !cparams.training ? mctx->get_n_kv_rows() : 0; // Continuum: a training graph attends without the rows, over the plain mask
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && !(cparams.training && cparams.walk_active) ? mctx->get_n_kv_rows() : 0; // Continuum: the walk attends over its window's plain mask; a lesson riding a decode reads her rows as serving does
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -112,7 +112,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && !cparams.training ? mctx->get_n_kv_rows() : 0; // Continuum: a training graph attends without the rows, over the plain mask
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && !(cparams.training && cparams.walk_active) ? mctx->get_n_kv_rows() : 0; // Continuum: the walk attends over its window's plain mask; a lesson riding a decode reads her rows as serving does
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -752,10 +752,17 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
         mctx->set_input_v_idxs(self_v_idxs, ubatch);
     }
 
+    set_masks(mctx, ubatch);
+}
+
+void llm_graph_input_attn_kv::set_masks(const llama_kv_cache_context * mctx, const llama_ubatch * ubatch) const {
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. DFlash's KV-injection pass)
+    // (e.g. DFlash's KV-injection pass), or when all attention layers have their own (qwen4exp QSA, glm5-next DSA)
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
+    if (self_attn_mask_back.raw && self_attn_mask_back.raw->buffer) { // Continuum: a lesson's backward through kv_rows
+        mctx->set_input_attn_mask(self_attn_mask_back, ubatch, cparams.causal_attn);
     }
 }
 
@@ -1313,8 +1320,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
     mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
 
-    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
-    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    inp_attn->set_masks(mctx->get_attn(), ubatch);
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
     inp_rs->set_write(mctx->get_recr()); // Continuum (llama-graph-train.cpp)
@@ -3550,6 +3556,12 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch, cparams.training && !cparams.walk_active);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        // Continuum: a lesson riding a decode attends through serving's kv_rows; its backward reads the dense mask
+        if (cparams.training && !cparams.walk_active && inp->self_attn_mask.rows != nullptr) {
+            inp->self_attn_mask_back.n_kv = mctx_cur->get_n_kv();
+            inp->self_attn_mask_back.raw  = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
+            ggml_set_name(inp->self_attn_mask_back.raw, "attn_inp_kq_mask_back");
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -3647,8 +3659,9 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    // Continuum: a training graph attends through its trimmed mask, without upstream's per-sequence rows
-    ggml_tensor * cur = build_attn_mha(q, k, v, cparams.training ? kq_mask_train : kq_mask, cparams.training ? nullptr : kv_rows,
+    // Continuum: the walk attends through its trimmed window mask, without upstream's per-sequence rows; a lesson
+    // riding a decode attends through serving's rows and mask (its forward is serving's kernel)
+    ggml_tensor * cur = build_attn_mha(q, k, v, cparams.training ? kq_mask_train : kq_mask, walk_keeps_f32() ? nullptr : kv_rows,
             kq_b, nullptr, sinks, v_mla, 0, kq_scale, il, mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 

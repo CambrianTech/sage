@@ -48,7 +48,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            12 // Continuum fork: FLASH_ATTN_EXT names twelve (GGML_FA_SRC_*)
+#define GGML_MAX_SRC            13 // Continuum fork: FLASH_ATTN_EXT names thirteen (GGML_FA_SRC_*)
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -550,7 +550,8 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
-        char padding[8];
+        // Continuum fork: no padding; src's thirteenth entry (GGML_FA_SRC_BACK_MASK) takes its 8 bytes, the size stays a
+        // multiple of GGML_MEM_ALIGN (asserted in ggml.c)
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
@@ -2424,6 +2425,7 @@ extern "C" {
     #define GGML_FA_SRC_K_CUR     9 //   and the chunk's own K
     #define GGML_FA_SRC_V_TAP    10 //   the run's cached V rows
     #define GGML_FA_SRC_V_CUR    11 //   and the chunk's own V
+    #define GGML_FA_SRC_BACK_MASK 12 // ggml_flash_attn_ext_set_back_mask: the dense mask a backward through kv_rows reads
 
     // Where FLASH_ATTN_EXT's K/V gradient goes when only the last rows of its K/V can carry one:
     // k_tap / v_tap (or NULL) and k_cur / v_cur, each [D, Hkv, rows], hold the values of K/V's last
@@ -2436,6 +2438,20 @@ extern "C" {
             struct ggml_tensor * k_cur,
             struct ggml_tensor * v_tap,
             struct ggml_tensor * v_cur);
+
+    // Rows of K/V after the gradient sinks' rows that the attention still reads: empty cells, masked to every query,
+    // that pad its view to the length the backend's kernels are chosen by (a cache view padded as serving's is). The
+    // backward computes their dK/dV (zero) with the sinks' rows and gives them to no one. 0 unless set.
+    GGML_API void ggml_flash_attn_ext_set_grad_tail(
+            struct ggml_tensor * a,
+            int32_t              rows);
+
+    // An attention through kv_rows (ggml_flash_attn_ext_rows) reads K/V by each query slice's list; its backward reads K/V
+    // whole instead, all slices as one stream, through `mask` (F16 [M', N'], M' >= K's rows, N' >= every query row): the
+    // same scores where the lists hold a row and masked where they do not, so the forward stays the kernel serving runs.
+    GGML_API void ggml_flash_attn_ext_set_back_mask(
+            struct ggml_tensor * a,
+            struct ggml_tensor * mask);
 
     // the backward of FLASH_ATTN_EXT as the one op above (ggml_flash_attn_ext_set_back_tile)
     #define GGML_FA_BACK_NATIVE (-1)

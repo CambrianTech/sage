@@ -447,6 +447,12 @@ public:
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     llm_attn_mask self_attn_mask;
+    // Continuum: a lesson riding a decode that serving reads through kv_rows: the dense mask its backward reads
+    // (ggml_flash_attn_ext_set_back_mask, llama-graph-lesson.cpp)
+    llm_attn_mask self_attn_mask_back;
+
+    // the masks' one filler, for this input and the hybrid inputs that hold it
+    void set_masks(const llama_kv_cache_context * mctx, const llama_ubatch * ubatch) const;
 
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
@@ -1254,6 +1260,8 @@ struct llm_graph_context {
     // the in-place training attention's K/V grad sinks (tap k, chunk k, tap v, chunk v), set by
     // build_attn_train before build_attn_mha and taken by the FLASH_ATTN_EXT it builds
     mutable std::array<ggml_tensor *, 4> walk_grad_sinks = {};
+    mutable int32_t walk_grad_tail = 0; // Continuum: masked rows after the sinks' rows (llama-graph-lesson.cpp)
+    mutable ggml_tensor * walk_back_mask = nullptr; //   and the dense mask its backward reads where serving reads kv_rows
 
     const llama_hadamard * hdmd;
 
@@ -1692,6 +1700,10 @@ struct llm_graph_context {
     void train_fa_kv(ggml_tensor *& k, ggml_tensor *& v) const;
     // a training graph's flash attention node: its backward tile and the walk's grad sinks
     void train_fa_node(ggml_tensor * cur) const;
+    // a lesson read through its own write (its view `k`, serving's): its K/V gradient sunk into its own rows
+    // (llama-graph-lesson.cpp)
+    void train_lesson_sinks(const llama_kv_cache_context * mctx_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, bool flash,
+            const ggml_tensor * k, const llm_attn_mask & back) const;
 
     // THE ONE RULE for how many recurrent states a graph keeps per sequence, read by every family's
     // state write (delta-net, mamba, lfm2, bailing) and by the ops that produce snapshots. Serving with

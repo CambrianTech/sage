@@ -1074,6 +1074,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             head_cur = 0;
         }
 
+        if (lesson_on_top(ubatch, s, n_tokens, cells, res.idxs[s])) { if (res.idxs[s].size() < n_tokens) { return { }; } continue; } // Continuum: llama-kv-cache-lesson.cpp
+
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };
@@ -3182,6 +3184,7 @@ llama_kv_cache_context::llama_kv_cache_context(
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = single_stream || kv->get_n_stream() == 1 ? n_kv : 0; // Continuum: a single-stream context (one mind) reads one stream
+    reserve_rows = rows ? rows : n_kv; // Continuum: a lesson priced here ends at its own rows (get_lesson_view_end)
 
     const uint32_t n_stream = single_stream ? 1 : kv->get_n_stream();
 

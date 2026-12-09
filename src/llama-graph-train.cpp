@@ -374,6 +374,7 @@ bool llm_graph_context::build_attn_train(
 
         k = mctx_cur->get_k(ctx0, il, written_k);
         v = mctx_cur->get_v(ctx0, il, written_v);
+        train_lesson_sinks(mctx_cur, k_cur, v_cur, uses_flash_attn(kq_b, nullptr, sinks, v_mla), k, inp->self_attn_mask_back); // llama-graph-lesson.cpp
     }
     return true;
 }
@@ -409,7 +410,13 @@ void llm_graph_context::train_fa_node(ggml_tensor * cur) const {
     }
     if (walk_grad_sinks[1] != nullptr) {
         ggml_flash_attn_ext_set_grad_sinks(cur, walk_grad_sinks[0], walk_grad_sinks[1], walk_grad_sinks[2], walk_grad_sinks[3]);
+        ggml_flash_attn_ext_set_grad_tail(cur, walk_grad_tail);
+        if (walk_back_mask != nullptr) {
+            ggml_flash_attn_ext_set_back_mask(cur, walk_back_mask);
+        }
         walk_grad_sinks = {};
+        walk_grad_tail = 0;
+        walk_back_mask = nullptr;
     }
 }
 
