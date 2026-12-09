@@ -585,7 +585,7 @@ static int32_t checkpoint_write_file(const llama_persona * persona, const llama_
         return (int32_t) llama_persona_move::layout_mismatch;
     }
     // still hers as taken: the cells it was taken from, uncut at or below its position since, holding it
-    if (b.kv.cells.lineage() != c.lineage || !b.kv.cells.holds_checkpoint(c.mark)) {
+    if (b.seq < 0 || b.kv.cells.lineage(b.seq) != c.lineage || !b.kv.cells.holds_checkpoint(b.seq, c.mark)) {
         return (int32_t) llama_persona_move::checkpoint_stale;
     }
     if (b.seq < 0 || c.pos > b.kv.cells.seq_pos_max(b.seq)) {
@@ -658,11 +658,11 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
     // here leaves her cells and the checkpoint as they were); what follows reserves nothing and cannot throw.
     llama_kv_cells::checkpoint_position mark = std::make_shared<const llama_pos>(pos);
     b.kv.cells.prepare_checkpoint();
-    b.kv.cells.mark_checkpoint(mark);
+    b.kv.cells.mark_checkpoint(b.seq, mark);
     c.seq          = b.seq;
     c.pos          = pos;
     c.owner        = llama_persona_identity { owner, epoch };
-    c.lineage      = b.kv.cells.lineage();
+    c.lineage      = b.kv.cells.lineage(b.seq);
     c.mark         = std::move(mark);
     c.rs_layout    = layout;
     c.rs.has_state = has_state;

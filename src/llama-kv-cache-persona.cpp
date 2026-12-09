@@ -227,7 +227,7 @@ llama_persona_move llama_kv_cache::persona_check_checkpoint(llama_seq_id seq_id,
     }
     out.pos = v_cells[seq_to_stream[seq_id]].seq_pos_max(seq_id);
     auto & cells = v_cells[seq_to_stream[seq_id]];
-    out.lineage = cells.lineage();
+    out.lineage = cells.lineage(seq_id);
     try {
         out.mark = std::make_shared<const llama_pos>(out.pos);
         cells.prepare_checkpoint();
@@ -239,7 +239,7 @@ llama_persona_move llama_kv_cache::persona_check_checkpoint(llama_seq_id seq_id,
 
 void llama_kv_cache::persona_commit_checkpoint(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out) {
     out.seq = seq_id;
-    v_cells[seq_to_stream[seq_id]].mark_checkpoint(out.mark);
+    v_cells[seq_to_stream[seq_id]].mark_checkpoint(seq_id, out.mark);
 }
 
 llama_persona_move llama_kv_cache::persona_check_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) const {
@@ -255,7 +255,7 @@ llama_persona_move llama_kv_cache::persona_check_rewind(llama_seq_id seq_id, con
     // the cells must be the ones it was taken from, uncut at or below its position since (Codex on #153: a slot
     // reused by another mind must never receive these rows)
     const auto & cells = v_cells[seq_to_stream[seq_id]];
-    if (cells.lineage() != in.lineage || !cells.holds_checkpoint(in.mark)) {
+    if (cells.lineage(seq_id) != in.lineage || !cells.holds_checkpoint(seq_id, in.mark)) {
         return llama_persona_move::checkpoint_stale;
     }
     return llama_persona_move::done;

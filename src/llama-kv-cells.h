@@ -5,6 +5,7 @@
 #include "llama-kv-cell-index.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <cassert>
@@ -95,34 +96,54 @@ public:
             seq_bits[s].swap(other.seq_bits[s]);
         }
         std::swap(stale, other.stale);
-        std::swap(lineage_id, other.lineage_id);
+        std::swap(lineage_of, other.lineage_of);
         checkpoints.swap(other.checkpoints);
     }
 
     // Checkpoint handles own their positions. The cells retain a weak receipt for each
     // live prefix. A cut revokes just the receipts whose prefix it changes.
+    // Continuum (card f3f7b030): receipts and lineage are per sequence. Positions are a sequence's own, so in a
+    // unified pool one mind's cut never revokes another's checkpoints, and her receipts and lineage travel with her
+    // cells when she pages out and in (a page is a transfer, never a reset).
     using checkpoint_position = std::shared_ptr<const llama_pos>;
-    uint64_t lineage() const { return lineage_id; }
+    uint64_t lineage(llama_seq_id seq_id) const { return lineage_of.at(seq_id); }
 
-    void note_cut(llama_pos first) {
-        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(), [first](const auto & weak) {
-            const auto mark = weak.lock();
-            return !mark || *mark >= first;
+    // a cut of `seq_id` (every sequence for a negative id) at or past `first`
+    void note_cut(llama_seq_id seq_id, llama_pos first) {
+        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(), [seq_id, first](const auto & r) {
+            const auto mark = r.mark.lock();
+            return !mark || ((seq_id < 0 || r.seq == seq_id) && *mark >= first);
         }), checkpoints.end());
     }
 
+    // `seq_id`'s receipts and lineage move to `into` as its sequence `as` (her page out of a pool, or back in), and
+    // `seq_id` here starts a new lineage with none: what she counted on went with her
+    void move_checkpoints(llama_seq_id seq_id, llama_kv_cells & into, llama_seq_id as) {
+        into.lineage_of.at(as) = lineage_of.at(seq_id);
+        into.checkpoints.erase(std::remove_if(into.checkpoints.begin(), into.checkpoints.end(),
+            [as](const auto & r) { return r.seq == as; }), into.checkpoints.end());
+        for (auto & r : checkpoints) {
+            if (r.seq == seq_id && !r.mark.expired()) {
+                into.checkpoints.push_back({ as, r.mark });
+            }
+        }
+        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(),
+            [seq_id](const auto & r) { return r.seq == seq_id; }), checkpoints.end());
+        lineage_of.at(seq_id) = next_lineage();
+    }
+
     void prepare_checkpoint() {
-        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(), [](const auto & weak) {
-            return weak.expired();
+        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(), [](const auto & r) {
+            return r.mark.expired();
         }), checkpoints.end());
         checkpoints.reserve(checkpoints.size() + 1);
     }
 
-    void mark_checkpoint(const checkpoint_position & mark) { checkpoints.emplace_back(mark); }
+    void mark_checkpoint(llama_seq_id seq_id, const checkpoint_position & mark) { checkpoints.push_back({ seq_id, mark }); }
 
-    bool holds_checkpoint(const checkpoint_position & mark) const {
-        return mark && std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto & weak) {
-            return weak.lock() == mark;
+    bool holds_checkpoint(llama_seq_id seq_id, const checkpoint_position & mark) const {
+        return mark && std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto & r) {
+            return r.seq == seq_id && r.mark.lock() == mark;
         });
     }
 
@@ -158,7 +179,9 @@ public:
     }
 
     void reset() {
-        lineage_id = next_lineage();
+        for (auto & l : lineage_of) {
+            l = next_lineage();
+        }
         checkpoints.clear();
         stale.reset();
         for (uint32_t i = 0; i < pos.size(); ++i) {
@@ -554,6 +577,10 @@ public:
         }
         seq_pos[to].swap(seq_pos[from]);
         seq_bits[to].swap(seq_bits[from]);
+        std::swap(lineage_of.at(to), lineage_of.at(from));
+        for (auto & r : checkpoints) {
+            r.seq = r.seq == from ? to : (r.seq == to ? from : r.seq);
+        }
         const bool was_stale = stale.test(from);
         stale.set(from, stale.test(to));
         stale.set(to, was_stale);
@@ -752,8 +779,19 @@ private:
         static std::atomic<uint64_t> next { 1 };
         return next.fetch_add(1, std::memory_order_relaxed);
     }
-    uint64_t  lineage_id = next_lineage();
-    std::vector<std::weak_ptr<const llama_pos>> checkpoints;
+    static std::array<uint64_t, LLAMA_MAX_SEQ> fresh_lineages() {
+        std::array<uint64_t, LLAMA_MAX_SEQ> out;
+        for (auto & l : out) {
+            l = next_lineage();
+        }
+        return out;
+    }
+    struct checkpoint_receipt {
+        llama_seq_id                     seq;
+        std::weak_ptr<const llama_pos>   mark;
+    };
+    std::array<uint64_t, LLAMA_MAX_SEQ> lineage_of = fresh_lineages();
+    std::vector<checkpoint_receipt>     checkpoints;
 
     bool has_shift = false;
 
