@@ -266,27 +266,31 @@ void llama_kv_cache::persona_commit_rewind(llama_seq_id seq_id, const llama_pers
     seq_rm(seq_id, in.pos + 1, -1);
 }
 
-// The empty stream that still holds her rows unchanged since she left it (persona_kept), so her load copies only the
-// rows outside them; else the first empty one. The first empty one alone sent a returning mind wherever another had
-// been: the M5, 2026-12-09 22:28Z, 445 binds back to her own sequence, 267 kept nothing, a median of 362 MB copied each.
-int32_t llama_kv_cache::persona_empty_stream(const llama_persona_blocks & in) const {
+// The empty stream that leaves the fewest of her rows to copy: each stream still holds, unchanged since she left it,
+// the rows persona_kept names (none where another mind's rows overwrote hers), and her load copies only the rest. The
+// first empty stream alone sent a returning mind wherever another had been: the M5, 2026-12-09 22:28Z, 445 binds back
+// to her own sequence, 267 kept nothing, a median of 362 MB copied each.
+llama_persona_move llama_kv_cache::persona_empty_stream(const llama_persona_blocks & in, uint32_t & stream) const {
     if (!persona_streams_are_own()) {
-        return -1; // unified: one stream holds every sequence, so there is nothing empty to bind into
+        return llama_persona_move::no_such_stream; // unified: one stream holds every sequence, so none is empty to bind into
     }
-    const uint64_t rows_id = llama_kv_part_of(in, persona_part).rows_id;
-    int32_t first = -1;
+    const auto & kv = llama_kv_part_of(in, persona_part);
+    bool found = false;
+    uint32_t fewest = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         if (v_cells[s].get_used() != 0) {
             continue;
         }
-        if (s < persona_kept.size() && persona_kept[s].of(rows_id).rows_id != 0) {
-            return (int32_t) s;
-        }
-        if (first < 0) {
-            first = (int32_t) s;
+        const llama_persona_kept::range kept = s < persona_kept.size() ? persona_kept[s].of(kv.rows_id) : llama_persona_kept::range{};
+        const uint32_t held = std::min(kept.hi, kv.n_rows) - std::min(kept.lo, std::min(kept.hi, kv.n_rows));
+        const uint32_t copied = kv.n_rows - held;
+        if (!found || copied < fewest) {
+            found = true;
+            fewest = copied;
+            stream = s;
         }
     }
-    return first;
+    return found ? llama_persona_move::done : llama_persona_move::no_empty_stream;
 }
 
 llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint32_t stream,

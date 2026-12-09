@@ -217,8 +217,12 @@ struct llama_memory_i {
     }
     // An empty stream for a load to place her in, chosen by the memory that owns the streams (the caller never numbers
     // them); -1 when none is empty or the memory has no streams to move into.
-    // an empty stream to bind `in` into: one that still holds her rows unchanged since she left it, when one is empty
-    virtual int32_t persona_empty_stream(const llama_persona_blocks & in) const { (void) in; return -1; }
+    // the empty stream to bind `in` into, in `stream`: the one leaving the fewest of her rows to copy
+    virtual llama_persona_move persona_empty_stream(const llama_persona_blocks & in, uint32_t & stream) const {
+        (void) in;
+        (void) stream;
+        return llama_persona_move::unsupported;
+    }
     // Continuum fork (UNIFIED-PAGING.md, slice 2): one mind's KV storage built over memory the caller owns (a mapped
     // file), so her KV is a block of the block layer; 0 bytes / unsupported where the memory has no attention storage
     virtual size_t persona_storage_bytes() const { return 0; }

@@ -113,11 +113,12 @@ llama_persona_move llama_context::persona_bind(llama_seq_id seq_id, llama_person
     if (!memory) {
         return llama_persona_move::unsupported;
     }
-    const int32_t stream = memory->persona_empty_stream(in);
-    if (stream < 0) {
-        return llama_persona_move::no_empty_stream;
+    uint32_t stream = 0;
+    const llama_persona_move chosen = memory->persona_empty_stream(in, stream);
+    if (chosen != llama_persona_move::done) {
+        return chosen;
     }
-    return persona_load(seq_id, (uint32_t) stream, in, who);
+    return persona_load(seq_id, stream, in, who);
 }
 
 // Continuum fork (CONTINUUM-ENGINE 4.14): the public seam of a persona's move (llama-persona-blocks.h); the persona
