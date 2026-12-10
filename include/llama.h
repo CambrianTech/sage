@@ -1087,9 +1087,9 @@ extern "C" {
     // rows stay. save_below moves her cells at positions below pos (those she alone holds: a cell another sequence
     // shares frees nothing and stays) into her attached storage and frees them; load_from brings back her rows out
     // at positions >= pos, the newest of those out. A memory with an indexer rounds pos down to a whole pool. While
-    // rows of hers are out, llama_decode answers -1 for her before computing anything, a whole save answers
-    // stream_not_empty, and llama_persona_pool_fault names the positions [p0, p1) a step of hers needs in (false:
-    // all of her is in). Statuses as llama_persona_save / llama_persona_load.
+    // rows of hers are out, llama_decode answers -1 for her before computing anything, a whole save and a rewind to
+    // a checkpoint below them answer LLAMA_PERSONA_STATUS_ROWS_OUT, and llama_persona_pool_fault names the positions
+    // [p0, p1) to bring in (false: all of her is in). Statuses as llama_persona_save / llama_persona_load.
     LLAMA_API int32_t  llama_persona_pool_save_below(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, struct llama_persona * persona);
     LLAMA_API int32_t  llama_persona_pool_load_from(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, struct llama_persona * persona);
     LLAMA_API bool     llama_persona_pool_fault(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos * p0, llama_pos * p1);
@@ -1117,6 +1117,7 @@ extern "C" {
     enum llama_persona_status {
         LLAMA_PERSONA_STATUS_DONE         = 0,
         LLAMA_PERSONA_STATUS_NO_FREE_CELL = 10,
+        LLAMA_PERSONA_STATUS_ROWS_OUT     = 21, // a page fault: llama_persona_pool_fault names the rows to bring in
     };
 
     // A checkpoint of a BOUND sequence at its current position, taken without moving her: her recurrent rows (every

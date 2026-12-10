@@ -96,7 +96,7 @@ llama_persona_move llama_kv_cache::persona_pool_check_save(llama_seq_id seq_id, 
         return llama_persona_move::invalid_seq;
     }
     if (persona_pool_out_below(seq_id) > 0) {
-        return llama_persona_move::stream_not_empty; // rows of hers are already out by range: they come back first
+        return llama_persona_move::rows_out; // rows of hers are already out by range: they come back first
     }
     if (v_trans) {
         return llama_persona_move::transposed_v;

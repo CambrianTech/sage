@@ -251,6 +251,9 @@ llama_persona_move llama_kv_cache::persona_check_rewind(llama_seq_id seq_id, con
     if (!in.taken) {
         return llama_persona_move::no_checkpoint;
     }
+    if (in.pos + 1 < persona_pool_out_below(seq_id)) {
+        return llama_persona_move::rows_out; // Continuum (tiles): the checkpoint lies inside rows of hers out of the pool
+    }
     if (in.pos > v_cells[seq_to_stream[seq_id]].seq_pos_max(seq_id)) {
         return llama_persona_move::checkpoint_ahead;
     }

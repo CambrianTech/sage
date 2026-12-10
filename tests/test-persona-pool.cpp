@@ -388,6 +388,9 @@ static void oldest_rows_out_and_back(llama_model * model) {
         for (int i = 0; i < MINDS; ++i) {
             m.prefill(i);
         }
+        llama_persona_checkpoint * cp_old = llama_persona_checkpoint_init();
+        require_move(llama_persona_checkpoint_take(m.ctx, A, 0xA, 1, cp_old), llama_persona_move::done, "A's checkpoint after her prompt");
+        const llama_pos cp_at = llama_persona_checkpoint_pos(cp_old);
         for (int s = 0; s < WARM; ++s) {
             m.step(s % MINDS);
         }
@@ -412,7 +415,7 @@ static void oldest_rows_out_and_back(llama_model * model) {
         require(llama_memory_seq_pos_max(llama_get_memory(m.ctx), A) == m.pos[A] - 1, "her newest rows stayed in the pool");
         llama_persona_blocks whole;
         require_move((int32_t) m.ctx->persona_prepare(whole), llama_persona_move::done, "prepare (whole save while rows are out)");
-        require_move((int32_t) m.ctx->persona_save(A, whole, { 0xA, 9 }), llama_persona_move::stream_not_empty, "a whole save waits for her rows out by range");
+        require_move((int32_t) m.ctx->persona_save(A, whole, { 0xA, 9 }), llama_persona_move::rows_out, "a whole save waits for her rows out by range");
         for (int s = 0; s < OTHERS; ++s) {
             m.step(s % 2 == 0 ? B : C); // into the cells she freed
         }
@@ -427,6 +430,7 @@ static void oldest_rows_out_and_back(llama_model * model) {
             require(llama_persona_pool_fault(m.ctx, A, &p0, &p1) && p0 == 0 && p1 == quarter, "the fault narrows to what is still out");
         }
         require_move((int32_t) m.ctx->persona_pool_load_from(A, 0, a), llama_persona_move::done, "her oldest rows come back");
+
         require(!llama_persona_pool_fault(m.ctx, A, &p0, &p1), "all of her is in again");
         size_t same = 0;
         for (int s = 0; s < AFTER; ++s) {
@@ -436,6 +440,13 @@ static void oldest_rows_out_and_back(llama_model * model) {
                 "back in, her next %d steps byte-identical=%zu of %d\n", two_tiles ? "two, newer back first" : "her oldest half",
                 (int) half, (int) m.pos[A] - AFTER, freed, (int) half, AFTER, same, AFTER);
         require(same == (size_t) AFTER, "her steps after her oldest rows went out and came back equal never having left");
+        // a rewind to a checkpoint inside rows that are out is the same fault; with them back it is her rewind
+        require_move((int32_t) m.ctx->persona_pool_save_below(A, cp_at + 8, a), llama_persona_move::done, "rows past her checkpoint out");
+        require_move(llama_persona_checkpoint_rewind(m.ctx, A, 0xA, 1, cp_old), llama_persona_move::rows_out, "a rewind into rows that are out faults");
+        require(llama_memory_seq_pos_max(llama_get_memory(m.ctx), A) == m.pos[A] - 1, "the refused rewind cut nothing");
+        require_move((int32_t) m.ctx->persona_pool_load_from(A, 0, a), llama_persona_move::done, "her rows come back for the rewind");
+        require_move(llama_persona_checkpoint_rewind(m.ctx, A, 0xA, 1, cp_old), llama_persona_move::done, "her rewind, all of her in");
+        llama_persona_checkpoint_free(cp_old);
     }
 }
 
