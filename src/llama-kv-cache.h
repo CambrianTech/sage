@@ -195,6 +195,13 @@ public:
     llama_persona_move persona_empty_stream(const llama_persona_blocks & in, uint32_t & stream) const override;
     // every stream belongs to one sequence: a stream per sequence, or one stream and one sequence
     bool persona_streams_are_own() const;
+    // one stream holds every sequence (a unified pool, card f3f7b030): a mind pages in and out (llama-kv-cache-pool.cpp)
+    bool persona_pool() const;
+    llama_persona_move persona_pool_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const;
+    void persona_pool_commit_save(llama_seq_id seq_id, llama_persona_blocks & out);
+    llama_persona_move persona_pool_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,
+                                               llama_persona_slot & slot) const;
+    void persona_pool_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in);
     // a move by pointer (llama-persona-storage.cpp): the Core's one stream on host-addressed buffers
     bool persona_by_pointer() const;
     // the cache's own tensors, each layer's K then V: the order a mind's storage is laid out and viewed in

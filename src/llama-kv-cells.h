@@ -314,6 +314,41 @@ public:
         return res;
     }
 
+    // Continuum (card f3f7b030): sequence `seq_id`'s cells `idxs`, ordered by position, as a cell object of their own
+    // (rows [0, n), indexed, carrying only `seq_id`): a mind paging out of a unified pool. Allocates; a page-out's
+    // check calls it, so its commit never does.
+    llama_kv_cells gather(const std::vector<uint32_t> & idxs, llama_seq_id seq_id) const {
+        llama_kv_cells res;
+        res.resize(idxs.size());
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+            assert(shift[idx] == 0 && seq[idx].test(seq_id));
+            res.pos[j] = pos[idx];
+            res.ext[j] = ext[idx];
+            res.seq[j].set(seq_id);
+            res.used.insert(j);
+            res.seq_pos_add(j);
+        }
+        res.settle_all();
+        return res;
+    }
+
+    // Continuum (card f3f7b030): `from`'s rows [0, n) into the empty cells `idxs` here, as sequence `seq_id`: a mind
+    // paging into a unified pool, her positions and tokens as they were
+    void scatter(const std::vector<uint32_t> & idxs, const llama_kv_cells & from, llama_seq_id seq_id) {
+        assert(idxs.size() == from.pos.size());
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+            assert(pos[idx] == -1 && from.shift[j] == 0);
+            pos[idx] = from.pos[j];
+            ext[idx] = from.ext[j];
+            seq[idx].reset();
+            seq[idx].set(seq_id);
+            used.insert(idx);
+            seq_pos_add(idx);
+        }
+    }
+
     // set the state of cells [i, i + other.pos.size()) (used for save/restore the state of the cells)
     void set(uint32_t i, const llama_kv_cells & other) {
         assert(i + other.pos.size() <= pos.size());
@@ -630,6 +665,11 @@ public:
             int32_t * dst = data + s*n_per_seq;
             int32_t * end = dst + n_per_seq;
 
+            if (rows_by_position(slices[s], dst, end)) { // Continuum: one sequence's slice, in her position order
+                std::fill(dst, end, -1);
+                continue;
+            }
+
             for (uint32_t w = 0; w < n_words; ++w) {
                 uint64_t word = 0;
                 for (const llama_seq_id seq_id : slices[s].seq_ids) {
@@ -650,6 +690,23 @@ public:
 
             std::fill(dst, end, -1);
         }
+    }
+
+    // Continuum (card f3f7b030): a slice of one sequence lists her cells in her position order (her index is sorted by
+    // (position, cell)), never in cell order. In a unified pool her newest cell can land below her older ones once
+    // another mind frees lower cells, and attention then summed her keys in another order (8.9e-08 apart, the same
+    // token). The mask reads the same list, so the order changes nothing else. A slice coupling several sequences keeps
+    // the cell-order walk.
+    bool rows_by_position(const llama_kv_rows_slice & slice, int32_t *& dst, const int32_t * end) const {
+        if (slice.seq_ids.size() != 1) {
+            return false;
+        }
+        const auto & sp = seq_pos_get(slice.seq_ids[0]);
+        for (auto it = sp.lower_bound({ slice.p_min, 0 }); it != sp.end(); ++it) {
+            GGML_ASSERT(dst < end);
+            *dst++ = (int32_t) it->second;
+        }
+        return true;
     }
 
     // the minimum position of sequence seq_id currently present in any of the cells

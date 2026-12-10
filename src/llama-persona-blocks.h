@@ -68,6 +68,8 @@ struct llama_kv_stream_blocks {
     // only the rows past those (a context only appends: a switch moves her new rows, never her whole history)
     uint64_t                        rows_id = 0;
     llama_kv_cells                    cells; // hers while she is out; an empty, stream-sized object while she is in
+    // a unified pool (card f3f7b030): her cells there, ordered by position, from a page-out's check to its commit
+    std::vector<uint32_t>             pool_cells;
 };
 
 // a memory tensor's own data, recorded before its first view so a view can point it back (llama-persona-view.h)
@@ -197,6 +199,7 @@ struct llama_persona_slot {
     uint32_t                          stream = 0;
     int32_t                           cell   = -1;
     std::set<llama_seq_id>::node_type node;
+    std::vector<uint32_t>             pool_cells; // a unified pool: the free cells her page-in writes, one per row
 };
 
 enum class llama_persona_move {
@@ -210,7 +213,7 @@ enum class llama_persona_move {
     invalid_seq,        // sequence id out of range
     seq_holds_state,    // a load requires her sequence to hold no state
     shared_cell,        // her recurrent cell is shared with another sequence: not hers alone to move
-    no_free_cell,       // no free recurrent cell to load into
+    no_free_cell,       // no free recurrent cell, or not enough free cells in a unified pool, to load into
     wrong_persona,      // her blocks belong to another sequence (her metadata is tagged with it; never retagged)
     invalid_rollback,   // her rollback index exceeds this memory's snapshot groups
     wrong_owner,        // her blocks were saved by another persona or another epoch of her

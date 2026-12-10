@@ -1,15 +1,19 @@
 // Continuum fork (card f3f7b030): minds as sequences of ONE unified KV pool, each attending to her own cells through
-// per-sequence row lists (ggml_flash_attn_ext_rows), against one stream per mind. Nothing moves when another mind
-// steps: there is no bind. -m a model.
+// per-sequence row lists (ggml_flash_attn_ext_rows), against one stream per mind; and a mind paged out of the pool and
+// back in under pressure (llama-kv-cache-pool.cpp). -m a model.
 //
 // what this catches: a pool whose rows path reads another mind's cells (cells interleave here: three minds of
 // different prompt lengths take turns appending), a backend where the kv_rows probe fails (the pool is refused by
-// name, never the dense mask over every mind's cells), and a graph rebuilt on every step (n_reused must rise).
+// name, never the dense mask over every mind's cells), a graph rebuilt on every step (n_reused must rise), a page that
+// loses or reorders her rows (her next tokens after a page-in, into cells the others fragmented, equal never having
+// left), a page that resets her checkpoints (a rewind to one taken before her page-out restores her without a
+// prefill), and one mind's rewind revoking another mind's checkpoint (receipts are per sequence).
 #include "arg.h"
 #include "common.h"
 #include "llama.h"
 
 #include "../src/llama-context.h"
+#include "../src/llama-persona.h"
 
 #include <algorithm>
 #include <cmath>
@@ -26,104 +30,235 @@ static void require(bool condition, const char * message) {
     }
 }
 
+static void require_move(int32_t got, llama_persona_move want, const char * what) {
+    if (got != (int32_t) want) {
+        fprintf(stderr, "test-persona-pool: FAILED: %s: %s, want %s\n", what, llama_persona_move_name((llama_persona_move) got),
+                llama_persona_move_name(want));
+        exit(1);
+    }
+}
+
 static constexpr int MINDS = 3;
 static constexpr int STEPS = 200;
 static constexpr int PROMPT[MINDS] = { 40, 56, 72 }; // different lengths, so her cells interleave in the pool
+static constexpr int WINDOW = 512;
 
-// one mind's prompt: tokens drawn from the vocabulary by her own seed
-static std::vector<llama_token> prompt_of(int mind, int n_vocab) {
-    std::mt19937 rng(1000 + mind);
-    std::uniform_int_distribution<int> pick(10, n_vocab - 1);
-    std::vector<llama_token> out(PROMPT[mind]);
-    for (auto & t : out) {
-        t = pick(rng);
-    }
-    return out;
+using logits_t = std::vector<float>;
+
+static bool identical(const logits_t & a, const logits_t & b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
-static llama_token greedy(const float * logits, int n_vocab) {
-    return (llama_token) (std::max_element(logits, logits + n_vocab) - logits);
+static llama_token greedy(const logits_t & l) {
+    return (llama_token) (std::max_element(l.begin(), l.end()) - l.begin());
 }
 
-// what one context produced: every step's logits, in order, and its counters
-struct outcome {
-    std::vector<std::vector<float>> logits;
-    int  reused  = 0;
-    bool kv_rows = false;
-    double step_ms = 0.0;
-};
+// one context of MINDS sequences: a pool (unified) or a stream each
+struct minds {
+    llama_context *          ctx = nullptr;
+    llama_batch_ext *        batch = nullptr;
+    int                      n_vocab = 0;
+    std::vector<llama_pos>   pos = std::vector<llama_pos>(MINDS, 0);
+    std::vector<llama_token> next = std::vector<llama_token>(MINDS, 0);
 
-static outcome run(llama_model * model, bool pool, int window) {
-    llama_context_params p = llama_context_default_params();
-    p.n_ctx           = window * MINDS; // the pool is the minds' windows together; streams split it per mind
-    p.n_batch         = window;
-    p.n_ubatch        = window;
-    p.n_seq_max       = MINDS;
-    p.kv_unified      = pool;
-    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    llama_context * ctx = llama_init_from_model(model, p);
-    require(ctx != nullptr, pool ? "pool context" : "stream context");
-    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
-
-    outcome out;
-    out.kv_rows = ctx->get_cparams().fused_kv_rows;
-    if (pool) {
-        require(out.kv_rows, "the kv_rows probe failed on this backend: the pool would attend every mind's cells");
+    minds(llama_model * model, bool pool) {
+        llama_context_params p = llama_context_default_params();
+        p.n_ctx           = WINDOW * MINDS; // the pool is the minds' windows together; streams split it per mind
+        p.n_batch         = WINDOW;
+        p.n_ubatch        = WINDOW;
+        p.n_seq_max       = MINDS;
+        p.kv_unified      = pool;
+        p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        ctx = llama_init_from_model(model, p);
+        require(ctx != nullptr, pool ? "pool context" : "stream context");
+        batch   = llama_batch_ext_init(ctx);
+        n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    }
+    ~minds() {
+        llama_batch_ext_free(batch);
+        llama_free(ctx);
     }
 
-    llama_batch_ext * batch = llama_batch_ext_init(ctx);
-    std::vector<llama_pos> pos(MINDS, 0);
-    std::vector<llama_token> next(MINDS, 0);
-    int32_t last = -1; // the batch index of the entry added last
-    auto add = [&](int mind, llama_token t, bool logits) {
-        last = llama_batch_ext_add_token(batch, mind, t);
-        require(last >= 0, "batch add");
-        require(llama_batch_ext_set_pos(batch, last, &pos[mind]), "batch pos");
+    int32_t add(int mind, llama_token t, bool logits) {
+        const int32_t at = llama_batch_ext_add_token(batch, mind, t);
+        require(at >= 0, "batch add");
+        require(llama_batch_ext_set_pos(batch, at, &pos[mind]), "batch pos");
         ++pos[mind];
-        require(llama_batch_ext_set_output_logits(batch, last, logits), "batch output");
-    };
-    auto decode = [&](const char * what) {
+        require(llama_batch_ext_set_output_logits(batch, at, logits), "batch output");
+        return at;
+    }
+    logits_t take(int32_t at, int mind) {
+        const float * l = llama_get_logits_ith(ctx, at);
+        logits_t out(l, l + n_vocab);
+        next[mind] = greedy(out);
+        return out;
+    }
+    void decode(const char * what) {
         require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0, what);
-    };
-    auto keep = [&](int i, int mind) {
-        const float * l = llama_get_logits_ith(ctx, i);
-        out.logits.emplace_back(l, l + n_vocab);
-        next[mind] = greedy(l, n_vocab);
-    };
+    }
 
-    for (int m = 0; m < MINDS; ++m) { // each mind's prefill, one at a time
+    // her prompt: tokens drawn from the vocabulary by her own seed
+    logits_t prefill(int mind) {
+        std::mt19937 rng(1000 + mind);
+        std::uniform_int_distribution<int> pick(10, n_vocab - 1);
         llama_batch_ext_clear(batch);
-        const auto tokens = prompt_of(m, n_vocab);
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            add(m, tokens[i], i + 1 == tokens.size());
+        int32_t last = -1;
+        for (int i = 0; i < PROMPT[mind]; ++i) {
+            last = add(mind, pick(rng), i + 1 == PROMPT[mind]);
         }
         decode("prefill");
-        keep(last, m);
+        return take(last, mind);
     }
-
-    const int64_t t0 = ggml_time_us();
-    for (int s = 0; s < STEPS; ++s) { // minds take turns, one token each: nothing moves between them
-        const int m = s % MINDS;
+    // her next token (her own greedy choice), one step
+    logits_t step(int mind) {
         llama_batch_ext_clear(batch);
-        add(m, next[m], true);
-        decode("rotating step");
-        keep(0, m);
+        const int32_t at = add(mind, next[mind], true);
+        decode("step");
+        return take(at, mind);
     }
-    out.step_ms = (ggml_time_us() - t0) / 1000.0 / STEPS;
+    // `token` at her position `at` (after a rewind)
+    logits_t step_at(int mind, llama_pos at, llama_token token) {
+        pos[mind]  = at;
+        next[mind] = token;
+        return step(mind);
+    }
+    int reused() const { return llama_perf_context(ctx).n_reused; }
+};
 
-    llama_batch_ext_clear(batch); // every mind in one step (the lane's batched decode)
-    for (int m = 0; m < MINDS; ++m) {
-        add(m, next[m], true);
+// the pool against a stream each: every step's logits, 200 rotating and one batched step of all three
+static void pool_equals_streams(llama_model * model) {
+    std::vector<logits_t> by[2];
+    int reused[2] = { 0, 0 };
+    double step_ms[2] = { 0, 0 };
+    bool kv_rows = false;
+    for (int pool = 0; pool < 2; ++pool) {
+        minds m(model, pool == 1);
+        if (pool == 1) {
+            kv_rows = m.ctx->get_cparams().fused_kv_rows;
+            require(kv_rows, "the kv_rows probe failed on this backend: the pool would attend every mind's cells");
+        }
+        for (int i = 0; i < MINDS; ++i) {
+            by[pool].push_back(m.prefill(i));
+        }
+        const int64_t t0 = ggml_time_us();
+        for (int s = 0; s < STEPS; ++s) {
+            by[pool].push_back(m.step(s % MINDS));
+        }
+        step_ms[pool] = (ggml_time_us() - t0) / 1000.0 / STEPS;
+        llama_batch_ext_clear(m.batch); // every mind in one step (the lane's batched decode)
+        std::vector<int32_t> at;
+        for (int i = 0; i < MINDS; ++i) {
+            at.push_back(m.add(i, m.next[i], true));
+        }
+        m.decode("batched step");
+        for (int i = 0; i < MINDS; ++i) {
+            by[pool].push_back(m.take(at[i], i));
+        }
+        reused[pool] = m.reused();
     }
-    decode("batched step");
-    for (int m = 0; m < MINDS; ++m) {
-        keep(m, m);
+    size_t same = 0, same_token = 0;
+    float  max_diff = 0.0f;
+    for (size_t i = 0; i < by[0].size(); ++i) {
+        same       += identical(by[0][i], by[1][i]);
+        same_token += greedy(by[0][i]) == greedy(by[1][i]);
+        for (size_t j = 0; j < by[0][i].size(); ++j) {
+            max_diff = std::max(max_diff, std::fabs(by[0][i][j] - by[1][i][j]));
+        }
+    }
+    const size_t n = by[1].size();
+    fprintf(stderr, "test-persona-pool: kv_rows probe: pool=%s\n", kv_rows ? "enabled" : "not supported");
+    fprintf(stderr, "test-persona-pool: %zu steps (%d prefills, %d rotating, %d in one batch): byte-identical=%zu same-token=%zu max|diff|=%g\n",
+            n, MINDS, STEPS, MINDS, same, same_token, max_diff);
+    fprintf(stderr, "test-persona-pool: graphs reused: pool=%d streams=%d; rotating step: pool %.3f ms, streams %.3f ms; bytes moved between minds: 0 (no bind)\n",
+            reused[1], reused[0], step_ms[1], step_ms[0]);
+    require(same_token == n, "every step picks the same token in the pool as on her own stream");
+    require(same == n, "every step's logits byte-identical in the pool and on her own stream");
+    require(reused[1] > 0, "the pool reuses its graph across minds' steps");
+}
+
+// a mind paged out of the pool and back in, against the same mind never paged
+static void paged_equals_resident(llama_model * model) {
+    constexpr int A = 0, B = 1, C = 2;
+    constexpr int WARM = 30, AFTER = 50, OTHERS = 30;
+    const llama_persona_identity who_a { 0xA, 1 };
+
+    // the reference: A never leaves; her next AFTER steps after the warm-up rotation
+    std::vector<logits_t> ref;
+    {
+        minds r(model, true);
+        for (int i = 0; i < MINDS; ++i) {
+            r.prefill(i);
+        }
+        for (int s = 0; s < WARM; ++s) {
+            r.step(s % MINDS);
+        }
+        for (int s = 0; s < AFTER; ++s) {
+            ref.push_back(r.step(A));
+        }
     }
 
-    out.reused = llama_perf_context(ctx).n_reused;
-    llama_batch_ext_free(batch);
-    llama_free(ctx);
-    return out;
+    minds m(model, true);
+    for (int i = 0; i < MINDS; ++i) {
+        m.prefill(i);
+    }
+    for (int s = 0; s < WARM; ++s) {
+        m.step(s % MINDS);
+    }
+    // checkpoints of A and B where A's reference begins
+    llama_persona_checkpoint * cp_a = llama_persona_checkpoint_init();
+    llama_persona_checkpoint * cp_b = llama_persona_checkpoint_init();
+    require(cp_a && cp_b, "checkpoints");
+    require_move(llama_persona_checkpoint_take(m.ctx, A, 0xA, 1, cp_a), llama_persona_move::done, "A's checkpoint");
+    require_move(llama_persona_checkpoint_take(m.ctx, B, 0xB, 1, cp_b), llama_persona_move::done, "B's checkpoint");
+    const llama_pos   at_a  = llama_persona_checkpoint_pos(cp_a) + 1;
+    const llama_pos   at_b  = llama_persona_checkpoint_pos(cp_b) + 1;
+    const llama_token tok_a = m.next[A];
+    const llama_token tok_b = m.next[B];
+
+    std::vector<logits_t> got;
+    for (int s = 0; s < 5; ++s) {
+        got.push_back(m.step(A));
+    }
+    const logits_t b_first = m.step(B);
+
+    // A pages out; B and C write into the cells she freed, so her page-in finds them fragmented
+    llama_persona_blocks a;
+    require_move((int32_t) m.ctx->persona_prepare(a), llama_persona_move::done, "prepare A");
+    require_move((int32_t) m.ctx->persona_save(A, a, who_a), llama_persona_move::done, "A pages out");
+    const uint64_t out_bytes = a.moved.kv;
+    require(llama_memory_seq_pos_max(llama_get_memory(m.ctx), A) < 0, "A holds nothing in the pool once paged out");
+    for (int s = 0; s < OTHERS; ++s) {
+        m.step(s % 2 == 0 ? B : C);
+    }
+    require_move((int32_t) m.ctx->persona_load(A, 0, a, who_a), llama_persona_move::done, "A pages back in");
+    const uint64_t in_bytes = a.moved.kv;
+    while ((int) got.size() < AFTER) {
+        got.push_back(m.step(A));
+    }
+    size_t same = 0;
+    for (int s = 0; s < AFTER; ++s) {
+        same += identical(ref[s], got[s]);
+    }
+
+    // A rewinds to the checkpoint she took before her page-out: her lineage travelled with her
+    require_move(llama_persona_checkpoint_rewind(m.ctx, A, 0xA, 1, cp_a), llama_persona_move::done,
+                 "A rewinds to a checkpoint taken before her page-out");
+    const bool a_rewound = identical(m.step_at(A, at_a, tok_a), ref[0]);
+    // A's rewind cut only A's cells: B's checkpoint still holds
+    require_move(llama_persona_checkpoint_rewind(m.ctx, B, 0xB, 1, cp_b), llama_persona_move::done,
+                 "B's checkpoint survives A's rewind");
+    const logits_t b_again = m.step_at(B, at_b, tok_b);
+    const bool b_rewound = identical(b_again, b_first);
+
+    fprintf(stderr, "test-persona-pool: paged: out %llu bytes, in %llu bytes; her next %d steps byte-identical=%zu of %d; "
+            "rewind to a pre-page checkpoint byte-identical=%d; B's checkpoint after A's rewind byte-identical=%d\n",
+            (unsigned long long) out_bytes, (unsigned long long) in_bytes, AFTER, same, AFTER, (int) a_rewound, (int) b_rewound);
+    require(out_bytes > 0 && in_bytes == out_bytes, "a page moves her rows out and the same rows back");
+    require(same == (size_t) AFTER, "her steps after a page-in equal never having left");
+    require(a_rewound, "her rewind after a page restores her without a prefill");
+    require(b_rewound, "B rewinds to her own checkpoint after A's rewind");
+    llama_persona_checkpoint_free(cp_a);
+    llama_persona_checkpoint_free(cp_b);
 }
 
 int main(int argc, char ** argv) {
@@ -139,33 +274,8 @@ int main(int argc, char ** argv) {
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mp);
     require(model != nullptr, "model");
 
-    const int window = 512;
-    const outcome streams = run(model, false, window);
-    const outcome pool    = run(model, true, window);
-    require(streams.logits.size() == pool.logits.size(), "the same steps on both");
-
-    size_t identical = 0;
-    size_t same_token = 0;
-    float  max_diff = 0.0f;
-    for (size_t i = 0; i < pool.logits.size(); ++i) {
-        const auto & a = streams.logits[i];
-        const auto & b = pool.logits[i];
-        identical  += std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
-        same_token += greedy(a.data(), (int) a.size()) == greedy(b.data(), (int) b.size());
-        for (size_t j = 0; j < a.size(); ++j) {
-            max_diff = std::max(max_diff, std::fabs(a[j] - b[j]));
-        }
-    }
-    const size_t n = pool.logits.size();
-    fprintf(stderr, "test-persona-pool: kv_rows probe: pool=%s streams=%s\n", pool.kv_rows ? "enabled" : "not supported",
-            streams.kv_rows ? "enabled" : "off");
-    fprintf(stderr, "test-persona-pool: %zu steps (%d prefills, %d rotating, %d in one batch): byte-identical=%zu same-token=%zu max|diff|=%g\n",
-            n, MINDS, STEPS, MINDS, identical, same_token, max_diff);
-    fprintf(stderr, "test-persona-pool: graphs reused: pool=%d streams=%d; rotating step: pool %.3f ms, streams %.3f ms; bytes moved between minds: 0 (no bind)\n",
-            pool.reused, streams.reused, pool.step_ms, streams.step_ms);
-    require(same_token == n, "every step picks the same token in the pool as on her own stream");
-    require(identical == n, "every step's logits byte-identical in the pool and on her own stream");
-    require(pool.reused > 0, "the pool reuses its graph across minds' steps");
+    pool_equals_streams(model);
+    paged_equals_resident(model);
 
     llama_model_free(model);
     fprintf(stderr, "test-persona-pool: ok\n");

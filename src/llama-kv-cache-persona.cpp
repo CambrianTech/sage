@@ -98,13 +98,12 @@ bool llama_kv_cache::persona_streams_are_own() const {
 }
 
 llama_persona_move llama_kv_cache::persona_prepare(llama_persona_blocks & blocks) const {
-    if (!persona_streams_are_own()) {
-        return llama_persona_move::no_such_stream;
-    }
     auto & kv = llama_kv_part_of(blocks, persona_part);
     kv.layout      = persona_layout();
     kv.rows_layout = persona_rows_id;
-    kv.cells.resize(get_size()); // once per persona, at her creation
+    if (!persona_pool()) {
+        kv.cells.resize(get_size()); // once per persona, at her creation; in a pool her page-out gathers hers
+    }
     kv.k.resize(layers.size());
     kv.v.resize(layers.size());
     // the row sizes a save copies (persona_check_save), recorded for a file read to check before it allocates
@@ -119,8 +118,8 @@ llama_persona_move llama_kv_cache::persona_prepare(llama_persona_blocks & blocks
 }
 
 llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const {
-    if (!persona_streams_are_own()) {
-        return llama_persona_move::no_such_stream;
+    if (persona_pool()) {
+        return persona_pool_check_save(seq_id, out); // Continuum: llama-kv-cache-pool.cpp
     }
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         return llama_persona_move::invalid_seq;
@@ -156,6 +155,9 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
 }
 
 void llama_kv_cache::persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) {
+    if (persona_pool()) {
+        return persona_pool_commit_save(seq_id, out); // Continuum: llama-kv-cache-pool.cpp
+    }
     auto & kv = llama_kv_part_of(out, persona_part);
     const uint32_t s = seq_to_stream[seq_id];
     auto & cells = v_cells[s];
@@ -271,8 +273,9 @@ void llama_kv_cache::persona_commit_rewind(llama_seq_id seq_id, const llama_pers
 // first empty stream alone sent a returning mind wherever another had been: the M5, 2026-12-09 22:28Z, 445 binds back
 // to her own sequence, 267 kept nothing, a median of 362 MB copied each.
 llama_persona_move llama_kv_cache::persona_empty_stream(const llama_persona_blocks & in, uint32_t & stream) const {
-    if (!persona_streams_are_own()) {
-        return llama_persona_move::no_such_stream; // unified: one stream holds every sequence, so none is empty to bind into
+    if (persona_pool()) {
+        stream = 0; // the pool's one stream: she pages into its free cells (llama-kv-cache-pool.cpp)
+        return llama_persona_move::done;
     }
     const auto & kv = llama_kv_part_of(in, persona_part);
     bool found = false;
@@ -295,7 +298,10 @@ llama_persona_move llama_kv_cache::persona_empty_stream(const llama_persona_bloc
 
 llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint32_t stream,
                                                      const llama_persona_blocks & in, llama_persona_slot & slot) const {
-    if (!persona_streams_are_own() || stream >= n_stream) {
+    if (persona_pool()) {
+        return persona_pool_check_load(seq_id, stream, in, slot); // Continuum: llama-kv-cache-pool.cpp
+    }
+    if (stream >= n_stream) {
         return llama_persona_move::no_such_stream;
     }
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
@@ -337,6 +343,9 @@ llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint3
 }
 
 void llama_kv_cache::persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) {
+    if (persona_pool()) {
+        return persona_pool_commit_load(seq_id, slot, in); // Continuum: llama-kv-cache-pool.cpp
+    }
     auto & kv = llama_kv_part_of(in, persona_part);
     const uint32_t s = slot.stream;
     const bool viewed = kv.storage.viewed();

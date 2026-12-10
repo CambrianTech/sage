@@ -9,9 +9,10 @@
 
 #include <utility>
 
-// The stream can view a mind's storage on the Core's shape: one stream, so the stream is the whole layer tensor.
+// The stream can view a mind's storage on the Core's shape: one stream of one sequence, so the stream is the whole
+// layer tensor and hers alone (a unified pool is one stream of every mind: never by pointer, card f3f7b030).
 bool llama_kv_cache::persona_by_pointer() const {
-    return n_stream == 1;
+    return n_stream == 1 && !persona_pool();
 }
 
 // The cache's own tensors as one list, each layer's K then V (nullptr for a layer without V): the order her storage
