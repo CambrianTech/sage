@@ -118,7 +118,16 @@ public:
     // her rows per cell in each state tensor: every rollback group, or one under replay (the pending columns are in r,
     // and a rollback is applied by the step that verifies, so between steps her state is one row)
     uint32_t persona_groups() const;
-    std::vector<ggml_tensor *> persona_tensors() const; // per layer r, s, p (nullptr where absent), layer-major
+    // every state tensor a mind's cell is made of, layer-major, persona_parts per layer: r, s, p (the PLE conv history) and,
+    // under rs_replay, spk, spv, spgb (the pending GDN inputs); nullptr where absent. The one list every move, checkpoint,
+    // file and the walk's accumulator follow, so no state of hers is left behind in a cell another mind takes next.
+    // Built once at construction (a view rewires the tensors' data, never the tensors), so a commit reads it unallocated.
+    static constexpr size_t persona_parts = 6;
+    const std::vector<ggml_tensor *> & persona_tensors() const { return persona_list; }
+    // bytes of her rows of `t` in every snapshot group (0 for nullptr), and her blocks' rows sized to them (0 without state)
+    size_t persona_rows_bytes(const ggml_tensor * t) const;
+    void   persona_reserve(std::vector<llama_persona_rows> & rows, bool has_state) const;
+    bool   persona_rows_whole(const std::vector<llama_persona_rows> & rows) const;
     void persona_view(llama_rs_storage * storage);
     void persona_copy_with(const llama_persona_copier * copier) override;
     bool persona_copies_queued() const; // every state tensor's copy runs on its device's queue
@@ -187,7 +196,9 @@ private:
     // this memory's persona layout fingerprint, computed once at construction (the allocation layout is immutable)
     uint64_t persona_layout_id = 0;
     uint64_t compute_persona_layout() const;
-    std::vector<llama_persona_memory> persona_own;        // per layer r, s, p: this memory's own, before its first view
+    std::vector<ggml_tensor *> persona_collect() const; // the list persona_tensors() holds, from the allocated tensors
+    std::vector<ggml_tensor *>        persona_list;       // persona_tensors()
+    std::vector<llama_persona_memory> persona_own;        // per entry of persona_tensors(): this memory's own, before its first view
     llama_rs_storage *                persona_viewed = nullptr; // the mind's storage this memory views now, or nullptr
     const llama_persona_copier *      persona_copier = nullptr; // how her rows move without storage of her own (the context's)
     //const llama_model & model;

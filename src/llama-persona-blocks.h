@@ -105,10 +105,15 @@ struct llama_rs_seq_blocks {
     bool                              has_state = false;
     llama_pos                         pos       = -1;
     uint32_t                          rs_idx    = 0;
-    // the Core: her rows in her own storage, viewed by pointer (r and s below stay empty)
+    // under GDN replay her cell holds the inputs of her last ubatch's newest tokens for the next ubatch to replay: how many
+    // (rs_pend), and the largest rollback that ubatch guarantees (rs_max); they travel with her rows
+    uint32_t                          rs_pend   = 0;
+    uint32_t                          rs_max    = 0;
+    // the Core: her rows in her own storage, viewed by pointer (rows below stay empty)
     llama_rs_storage                  storage;
-    std::vector<llama_persona_rows> r; // per layer: (1 + n_rs_seq) rows of r, group-major
-    std::vector<llama_persona_rows> s; // per layer: (1 + n_rs_seq) rows of s, group-major
+    // per entry of llama_memory_recurrent::persona_tensors() (per layer r, s, p, spk, spv, spgb): her rows in every snapshot
+    // group, group-major; empty where the memory has no such tensor
+    std::vector<llama_persona_rows>   rows;
 };
 
 // the byte geometry of this memory's rows, recorded once by persona_prepare from the memory's own tensors: a read of her
@@ -117,8 +122,8 @@ struct llama_rs_seq_blocks {
 struct llama_persona_geometry {
     std::vector<size_t> k_row;   // per KV layer: bytes of one K row
     std::vector<size_t> v_row;   // per KV layer: bytes of one V row (0 for a layer without V)
-    std::vector<size_t> r_bytes; // per recurrent layer: bytes of her r rows in every snapshot group (0 without r)
-    std::vector<size_t> s_bytes; // per recurrent layer: bytes of her s rows in every snapshot group (0 without s)
+    std::vector<size_t> rs_bytes; // per entry of the recurrent memory's persona_tensors(): bytes of her rows in every
+                                  // snapshot group (0 where the memory has no such tensor)
 };
 
 // her identity travels with her blocks: the sequence her metadata is tagged with, and the layout of the memory they

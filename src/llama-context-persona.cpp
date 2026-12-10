@@ -276,10 +276,7 @@ bool llama_persona_settle(const llama_persona * persona) {
 size_t llama_persona_checkpoint_bytes(const llama_persona_checkpoint * checkpoint) {
     // what its buffers hold allocated (capacity, not the last take's size): what the governor must count
     size_t bytes = 0;
-    for (const auto & row : checkpoint->blocks.rs.r) {
-        bytes += row.capacity();
-    }
-    for (const auto & row : checkpoint->blocks.rs.s) {
+    for (const auto & row : checkpoint->blocks.rs.rows) {
         bytes += row.capacity();
     }
     return bytes;

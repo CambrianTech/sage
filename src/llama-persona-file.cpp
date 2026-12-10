@@ -11,6 +11,7 @@
 
 #include "llama.h"
 #include "llama-persona.h"
+#include "llama-memory-recurrent.h"
 #include "ggml-backend.h"
 
 #include <algorithm>
@@ -33,11 +34,14 @@
 namespace {
 
 constexpr uint32_t MAGIC   = 0x31425043; // "CPB1"
+// 4: her recurrent record carries her cell's pending replay count and rollback bound (rs_pend, rs_max), and her rows are
+// one list, every entry of the recurrent memory's persona_tensors() (r, s, p, spk, spv, spgb per layer), so nothing of
+// hers stays in a cell. Formats 1-3 are read once as the migration of the minds they hold (read_recurrent).
 // 3: her lived routing after her recurrent rows (llama-routing-rows.h), so a lesson after a restart replays what she lived.
 // 2: the stop's generation, and where her attention rows are (in her attached storage, or in this record); read as a
 // record with no routing, which it holds none of: the one migration of minds a format-2 stop preserved.
 // 1 is read as a record holding her rows with no generation and no routing.
-constexpr uint32_t VERSION = 3;
+constexpr uint32_t VERSION = 4;
 // her routing's ids per position and layer at most: one per expert a row uses, and no model past 256 experts routes
 constexpr uint32_t MAX_USED = 256;
 constexpr uint8_t ROWS_IN_RECORD  = 0;
@@ -183,13 +187,48 @@ int32_t finish_write(const llama_persona_blocks & b, writer & w, const std::stri
     return (int32_t) llama_persona_move::done;
 }
 
-// her recurrent storage's r (`which` 0) or s (1) tensor of every layer, from its layer-major r, s, p list
-std::vector<ggml_tensor *> recurrent(const llama_rs_storage & storage, size_t which) {
-    std::vector<ggml_tensor *> out;
-    for (size_t i = which; i < storage.own.t.size(); i += 3) {
-        out.push_back(storage.own.t[i]);
+constexpr size_t PARTS = llama_memory_recurrent::persona_parts;
+
+// her recurrent record after has_state, pos and rs_idx: her cell's pending replay count and rollback bound, then her rows
+// (every entry of the memory's persona_tensors(), each `expect` long from this memory's geometry, or 0 without state).
+// `format` < 4 is the one migration of a mind written before the pending rows travelled (record 1-3, checkpoint 1): it
+// holds r then s per layer and no pending count, so it is read only for a memory with no other part (its fingerprint
+// names none), and her next stop writes her in the current format.
+bool read_recurrent(reader & r, uint32_t format, bool has_state, const std::vector<size_t> & geometry,
+                    std::vector<llama_persona_rows> & rows, uint32_t & rs_pend, uint32_t & rs_max) {
+    std::vector<size_t> expect = geometry;
+    if (!has_state) {
+        std::fill(expect.begin(), expect.end(), 0);
     }
-    return out;
+    if (format >= 4) {
+        rs_pend = r.get<uint32_t>();
+        rs_max  = r.get<uint32_t>();
+        return r.ok && r.rows(rows, expect);
+    }
+    rs_pend = 0;
+    rs_max  = 0;
+    const size_t n_layers = expect.size() / PARTS;
+    std::vector<size_t> r_bytes(n_layers), s_bytes(n_layers);
+    for (size_t il = 0; il < n_layers; ++il) {
+        for (size_t part = 2; part < PARTS; ++part) {
+            if (geometry[il * PARTS + part] != 0) {
+                return false;
+            }
+        }
+        r_bytes[il] = expect[il * PARTS + 0];
+        s_bytes[il] = expect[il * PARTS + 1];
+    }
+    std::vector<llama_persona_rows> rs_r, rs_s;
+    if (!r.rows(rs_r, r_bytes) || !r.rows(rs_s, s_bytes)) {
+        return false;
+    }
+    rows.clear();
+    rows.resize(expect.size());
+    for (size_t il = 0; il < n_layers; ++il) {
+        rows[il * PARTS + 0].swap(rs_r[il]);
+        rows[il * PARTS + 1].swap(rs_s[il]);
+    }
+    return true;
 }
 
 struct closes {
@@ -265,15 +304,15 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     w.put<uint8_t>(b.rs.has_state ? 1 : 0);
     w.put<llama_pos>(b.rs.pos);
     w.put<uint32_t>(b.rs.rs_idx);
+    w.put<uint32_t>(b.rs.rs_pend);
+    w.put<uint32_t>(b.rs.rs_max);
     if (attached > 0 && b.rs.storage.held()) {
         // nothing: her recurrent rows are her storage too (slice 2c)
     } else if (b.rs.storage.held()) {
         const uint32_t whole = b.rs.has_state ? 1 : 0; // her storage tensor is her rows in every group: whole or none
-        w.rows_of(recurrent(b.rs.storage, 0), b.geometry.r_bytes, whole);
-        w.rows_of(recurrent(b.rs.storage, 1), b.geometry.s_bytes, whole);
+        w.rows_of(b.rs.storage.own.t, b.geometry.rs_bytes, whole);
     } else {
-        w.rows(b.rs.r);
-        w.rows(b.rs.s);
+        w.rows(b.rs.rows);
     }
     // her lived routing: its flags (positions x layers), then ids per flag, each one transfer
     const auto & routing = persona->routing;
@@ -346,7 +385,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     for (size_t i = 0; i < g.v_row.size(); ++i) {
         v_bytes[i] = g.v_row[i] * n_rows;
     }
-    std::vector<llama_persona_rows> k, v, rs_r, rs_s;
+    std::vector<llama_persona_rows> k, v, rs_rows;
     const bool rows_here = rows_in == ROWS_IN_RECORD;
     if (!r.ok || (rows_here && (!r.rows(k, k_bytes) || !r.rows(v, v_bytes)))) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
@@ -378,12 +417,15 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     const bool has_state = r.get<uint8_t>() != 0;
     const llama_pos rs_pos = r.get<llama_pos>();
     const uint32_t rs_idx = r.get<uint32_t>();
-    // her recurrent rows are whole when she held state and absent when she did not (persona_check_save)
-    const std::vector<size_t> r_bytes = has_state ? g.r_bytes : std::vector<size_t>(g.r_bytes.size(), 0);
-    const std::vector<size_t> s_bytes = has_state ? g.s_bytes : std::vector<size_t>(g.s_bytes.size(), 0);
-    // her recurrent rows are here unless her record says her rows are in storage and she holds recurrent storage
+    // her recurrent rows are whole when she held state and absent when she did not (persona_check_save), and here unless
+    // her record says her rows are in storage and she holds recurrent storage
     const bool rs_here = rows_here || !b.rs.storage.held();
-    if (!r.ok || (rs_here && (!r.rows(rs_r, r_bytes) || !r.rows(rs_s, s_bytes)))) {
+    uint32_t rs_pend = 0, rs_max = 0;
+    if (version >= 4 && !rs_here) {
+        rs_pend = r.get<uint32_t>();
+        rs_max  = r.get<uint32_t>();
+    }
+    if (!r.ok || (rs_here && !read_recurrent(r, version, has_state, g.rs_bytes, rs_rows, rs_pend, rs_max))) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // her lived routing (format 3), bounded by this stream before anything is allocated: at most a flag per cell and layer,
@@ -393,7 +435,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         const uint32_t n_used = r.get<uint32_t>();
         const uint64_t n_flags = r.get<uint64_t>();
         // every layer is an attention or a recurrent one (a hybrid has both), so their counts bound the layers routed
-        const uint64_t most = (uint64_t) stream_cells * (uint64_t) (g.k_row.size() + g.r_bytes.size());
+        const uint64_t most = (uint64_t) stream_cells * (uint64_t) (g.k_row.size() + g.rs_bytes.size() / PARTS);
         if (!r.ok || n_used > MAX_USED || n_flags > most || (n_flags > 0 && n_used == 0)) {
             return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
@@ -428,16 +470,16 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     b.rs.has_state = has_state;
     b.rs.pos = rs_pos;
     b.rs.rs_idx = rs_idx;
+    b.rs.rs_pend = rs_pend;
+    b.rs.rs_max = rs_max;
     if (b.rs.storage.held()) {
         // her recurrent rows land in her own storage, one transfer per tensor (none when they are already there)
-        const std::vector<ggml_tensor *> rs_r_to = recurrent(b.rs.storage, 0), rs_s_to = recurrent(b.rs.storage, 1);
-        for (size_t i = 0; i < rs_r.size() && i < rs_r_to.size(); ++i) {
-            if (!rs_r[i].empty()) { ggml_backend_tensor_set(rs_r_to[i], rs_r[i].data(), 0, rs_r[i].size()); }
-            if (!rs_s[i].empty()) { ggml_backend_tensor_set(rs_s_to[i], rs_s[i].data(), 0, rs_s[i].size()); }
+        const auto & to = b.rs.storage.own.t;
+        for (size_t i = 0; i < rs_rows.size() && i < to.size(); ++i) {
+            if (!rs_rows[i].empty()) { ggml_backend_tensor_set(to[i], rs_rows[i].data(), 0, rs_rows[i].size()); }
         }
     } else {
-        b.rs.r.swap(rs_r);
-        b.rs.s.swap(rs_s);
+        b.rs.rows.swap(rs_rows);
     }
     persona->routing = std::move(routing);
     b.seq = seq;
@@ -457,7 +499,8 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
 namespace {
 
 constexpr uint32_t CHECKPOINT_MAGIC   = 0x314B5043; // "CPK1"
-constexpr uint32_t CHECKPOINT_VERSION = 1;
+// 2: her pending replay count, rollback bound and every recurrent part (read_recurrent); 1 is read once as its migration
+constexpr uint32_t CHECKPOINT_VERSION = 2;
 
 } // namespace
 
@@ -497,8 +540,9 @@ static int32_t checkpoint_write_file(const llama_persona * persona, const llama_
     w.put<uint8_t>(c.rs.has_state ? 1 : 0);
     w.put<llama_pos>(c.rs.pos);
     w.put<uint32_t>(c.rs.rs_idx);
-    w.rows(c.rs.r);
-    w.rows(c.rs.s);
+    w.put<uint32_t>(c.rs.rs_pend);
+    w.put<uint32_t>(c.rs.rs_max);
+    w.rows(c.rs.rows);
     return finish_write(b, w, tmp, path);
 }
 
@@ -531,16 +575,15 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
         return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // hers, of this stop, for this memory, at a position her restored cells hold
-    if (magic != CHECKPOINT_MAGIC || version != CHECKPOINT_VERSION || owner != b.owner || epoch != b.owner_epoch ||
+    if (magic != CHECKPOINT_MAGIC || version < 1 || version > CHECKPOINT_VERSION || owner != b.owner || epoch != b.owner_epoch ||
         layout != b.rs_layout || written != generation || pos < 0 || b.seq < 0 || pos > b.kv.cells.seq_pos_max(b.seq)) {
         return mismatch;
     }
     // every row length from this memory's geometry (persona_prepare), never one the file claims
-    const auto & g = b.geometry;
-    const std::vector<size_t> r_bytes = has_state ? g.r_bytes : std::vector<size_t>(g.r_bytes.size(), 0);
-    const std::vector<size_t> s_bytes = has_state ? g.s_bytes : std::vector<size_t>(g.s_bytes.size(), 0);
-    std::vector<llama_persona_rows> rs_r, rs_s;
-    if (!r.rows(rs_r, r_bytes) || !r.rows(rs_s, s_bytes)) {
+    std::vector<llama_persona_rows> rs_rows;
+    uint32_t rs_pend = 0, rs_max = 0;
+    // the record's format each checkpoint version follows: 1 was written beside records 1-3, 2 beside 4
+    if (!read_recurrent(r, version >= 2 ? 4 : 3, has_state, b.geometry.rs_bytes, rs_rows, rs_pend, rs_max)) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // every check passed: bind it to her restored cells, as a take would have. Both allocations come first (a refusal
@@ -557,8 +600,9 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
     c.rs.has_state = has_state;
     c.rs.pos       = rs_pos;
     c.rs.rs_idx    = rs_idx;
-    c.rs.r.swap(rs_r);
-    c.rs.s.swap(rs_s);
+    c.rs.rs_pend   = rs_pend;
+    c.rs.rs_max    = rs_max;
+    c.rs.rows.swap(rs_rows);
     c.taken = true;
     return (int32_t) llama_persona_move::done;
 }
