@@ -3832,6 +3832,11 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
         return 0;
     }
 
+    // Continuum fork: with K/V row lists only the listed rows are dequantized, straight into the rows scratch
+    if (op->src[GGML_FA_SRC_KV_ROWS] != nullptr) {
+        return 0;
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
     const size_t k_size = ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
@@ -3871,7 +3876,9 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_tensor * kv_rows = op->src[GGML_FA_SRC_KV_ROWS];
 
-    if (!kv_rows) {
+    // only the dense path gathers: the vec and sparse kernels read the cache through the row lists in place, and a
+    // step's graph reserved the gather it never ran (Continuum fork: 4,608 MiB an op at a 262,144-row list of Q4_0)
+    if (!kv_rows || !ggml_metal_op_flash_attn_ext_rows_gather(op)) {
         return 0;
     }
 
@@ -4021,7 +4028,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     uint64_t nb22_attn = nb22;
     uint64_t nb23_attn = nb23;
 
-    if (dequant_kv) {
+    // with K/V row lists the dequant is the gather: her rows only (below)
+    GGML_ASSERT(!has_rows || !dequant_kv || rows_gather);
+
+    if (dequant_kv && !has_rows) {
         assert(ggml_metal_op_flash_attn_ext_extra_kv_f16(op) != 0);
 
         const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
@@ -4033,7 +4043,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_buffer_id bid_v_f16 = bid_kv_f16;
         bid_v_f16.offs += ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
 
-        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(lib, op);
+        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(lib, op, false);
         const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
 
         // K
@@ -4118,29 +4128,86 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         const size_t k_size = GGML_PAD(ggml_type_size(kv_type)*(size_t) ne10*ne11_attn*ne12*ne03, 16);
 
-        ggml_metal_kargs_flash_attn_ext_rows args0 = {
-            /*.ne11    =*/ (int32_t) ne11_attn,
-            /*.ne_12_2 =*/ ne12,
-            /*.ne10    =*/ ne10,
-            /*.ne20    =*/ v_is_view_of_k ? 0 : ne20, // the gathered V is a view of the gathered K
-            /*.v_off   =*/ k_size,
-            /*.nb11    =*/ nb11_attn,
-            /*.nb12    =*/ nb12_attn,
-            /*.nb21    =*/ nb21_attn,
-            /*.nb22    =*/ nb22_attn,
-        };
+        if (dequant_kv) {
+            // a quantized cache: her rows are dequantized to F16 as they are gathered, one pass, and the rest of
+            // the cache (every other mind's cells in a pool) is never read
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(lib, op, true);
+            const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
 
-        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_rows(lib, op, kv_type);
-        const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 64);
+            const int64_t nblocks1_64 = (ne10/ggml_blck_size(op->src[1]->type))*(int64_t) ne11_attn*ne12*ne03;
+            GGML_ASSERT(nblocks1_64 <= INT32_MAX);
 
-        ggml_metal_encoder_set_pipeline(enc, pipeline0);
-        ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
-        ggml_metal_encoder_set_buffer  (enc, bid_k, 1);
-        ggml_metal_encoder_set_buffer  (enc, bid_v, 2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_rows), 3);
-        ggml_metal_encoder_set_buffer  (enc, bid_rows, 4);
+            ggml_metal_kargs_flash_attn_ext_kv_f16 args_k = {
+                /*.ne0    =*/ ne10,
+                /*.ne1    =*/ (int32_t) ne11_attn,
+                /*.ne2    =*/ ne12,
+                /*.ne3    =*/ ne03,
+                /*.nb0    =*/ nb10,
+                /*.nb1    =*/ nb11,
+                /*.nb2    =*/ nb12,
+                /*.nb3    =*/ 0,
+                /*.nblocks =*/ (int32_t) nblocks1_64,
+            };
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, ne11_attn, ne03, 1, nth, 1, 1);
+            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            ggml_metal_encoder_set_bytes   (enc, &args_k, sizeof(args_k), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_rows, 2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_rows), 3);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (args_k.nblocks + nth - 1)/nth, 1, 1, nth, 1, 1);
+
+            if (!v_is_view_of_k) {
+                const int64_t nblocks2_64 = (ne20/ggml_blck_size(op->src[2]->type))*(int64_t) ne11_attn*ne22*ne03;
+                GGML_ASSERT(nblocks2_64 <= INT32_MAX);
+
+                ggml_metal_kargs_flash_attn_ext_kv_f16 args_v = {
+                    /*.ne0    =*/ ne20,
+                    /*.ne1    =*/ (int32_t) ne11_attn,
+                    /*.ne2    =*/ ne22,
+                    /*.ne3    =*/ ne03,
+                    /*.nb0    =*/ nb20,
+                    /*.nb1    =*/ nb21,
+                    /*.nb2    =*/ nb22,
+                    /*.nb3    =*/ 0,
+                    /*.nblocks =*/ (int32_t) nblocks2_64,
+                };
+
+                ggml_metal_buffer_id bid_v_rows = bid_rows;
+                bid_v_rows.offs += k_size;
+
+                ggml_metal_encoder_set_bytes   (enc, &args_v, sizeof(args_v), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src2,   1);
+                ggml_metal_encoder_set_buffer  (enc, bid_v_rows, 2);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, (args_v.nblocks + nth - 1)/nth, 1, 1, nth, 1, 1);
+            }
+        } else {
+            ggml_metal_kargs_flash_attn_ext_rows args0 = {
+                /*.ne11    =*/ (int32_t) ne11_attn,
+                /*.ne_12_2 =*/ ne12,
+                /*.ne10    =*/ ne10,
+                /*.ne20    =*/ v_is_view_of_k ? 0 : ne20, // the gathered V is a view of the gathered K
+                /*.v_off   =*/ k_size,
+                /*.nb11    =*/ nb11_attn,
+                /*.nb12    =*/ nb12_attn,
+                /*.nb21    =*/ nb21_attn,
+                /*.nb22    =*/ nb22_attn,
+            };
+
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_rows(lib, op, kv_type);
+            const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 64);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_k, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_v, 2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_rows), 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_rows, 4);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne11_attn, ne03, 1, nth, 1, 1);
+
+        }
 
         ggml_metal_op_concurrency_reset(ctx);
 

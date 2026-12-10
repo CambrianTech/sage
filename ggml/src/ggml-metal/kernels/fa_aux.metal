@@ -48,6 +48,66 @@ template [[host_name("kernel_flash_attn_ext_kv_q5_0_f16")]] kernel kernel_flash_
 template [[host_name("kernel_flash_attn_ext_kv_q5_1_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q5_1, 32, dequantize_q5_1>;
 template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q8_0, 32, dequantize_q8_0>;
 
+// Continuum fork (card f3f7b030): dequantize only the K/V rows a row list names, to contiguous F16, in one pass
+// - a pool holds every mind's cells; a mind attends to her own through her list, so her rows alone are dequantized
+//   and written compact ([D, n_rows, n_head_kv, n_slices], the gathered layout), never the whole pool and then a copy
+// - args.ne1 is the rows of a list and args.ne3 the lists (the cache has one stream: nb3 is not read)
+// - a negative row is padding: zeros, and its mask entries are -INF
+template <
+    typename block_t,
+    short QK,
+    void (*deq_t4x4)(device const block_t *, short, thread float4x4 &)>
+kernel void kernel_flash_attn_ext_kv_f16_rows(
+        constant ggml_metal_kargs_flash_attn_ext_kv_f16 & args,
+        device const char * x,
+        device       half * x_dst,
+        device const int  * rows,
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= (uint) args.nblocks) {
+        return;
+    }
+
+    const uint nb = args.ne0/QK;
+    const uint i0 = gid%nb;
+    uint ib       = gid/nb;
+    const uint i1 = ib%args.ne1;
+    ib /= args.ne1;
+    const uint i2 = ib%args.ne2;
+    const uint i3 = ib/args.ne2;
+
+    const int row = rows[i1 + i3*args.ne1];
+
+    device half4 * dst = (device half4 *) x_dst + (QK/4)*gid;
+
+    if (row < 0) {
+        for (short i = 0; i < QK/4; ++i) {
+            dst[i] = (half4) 0.0f;
+        }
+        return;
+    }
+
+    const uint64_t offs = i0*args.nb0 + ((uint64_t) row)*args.nb1 + i2*args.nb2;
+
+    device const block_t * src = (device const block_t *) (x + offs);
+
+    for (short i = 0; i < QK/16; ++i) {
+        float4x4 reg;
+        deq_t4x4(src, i, reg);
+        dst[4*i + 0] = (half4) reg[0];
+        dst[4*i + 1] = (half4) reg[1];
+        dst[4*i + 2] = (half4) reg[2];
+        dst[4*i + 3] = (half4) reg[3];
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_kv_f16_rows<block_q8_0, 32, dequantize_q8_0>) kernel_flash_attn_ext_kv_f16_rows_t;
+
+template [[host_name("kernel_flash_attn_ext_kv_q4_0_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q4_0, 32, dequantize_q4_0>;
+template [[host_name("kernel_flash_attn_ext_kv_q4_1_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q4_1, 32, dequantize_q4_1>;
+template [[host_name("kernel_flash_attn_ext_kv_q5_0_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q5_0, 32, dequantize_q5_0>;
+template [[host_name("kernel_flash_attn_ext_kv_q5_1_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q5_1, 32, dequantize_q5_1>;
+template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q8_0, 32, dequantize_q8_0>;
+
 // gather the K/V cache rows referenced by the kv_rows lists into contiguous buffers
 // - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
 //   gathered rows, which avoids the per-tile K/V gather in the main kernels

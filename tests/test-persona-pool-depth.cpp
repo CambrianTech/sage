@@ -1,6 +1,6 @@
 // Continuum fork (card f3f7b030): what one mind's step costs in a unified KV pool against her own stream, with her
-// context `-c` tokens deep (default 4096). -m a model. A timing validator: it prints, and gates nothing but a decode
-// that fails.
+// context `-c` tokens deep (default 4096). -m a model; -ctk/-ctv the type her K and V are stored as (a quantized
+// cache takes other kernels). A timing validator: it prints, and gates nothing but a decode that fails.
 //
 // what this catches: a pool whose attention walks every row a mind holds where her stream's walks only the cells the
 // model selects (Qwen4's sparse attention on Metal: an op with K/V row lists fell to the dense kernels, so a pool
@@ -43,7 +43,7 @@ static llama_token greedy(const float * logits, int n_vocab) {
     return best;
 }
 
-static reading read(llama_model * model, bool pool, int depth, int n_batch) {
+static reading read(llama_model * model, bool pool, int depth, int n_batch, ggml_type type_k, ggml_type type_v) {
     llama_context_params p = llama_context_default_params();
     p.n_ctx           = (uint32_t) (depth + STEPS + OTHER + 256) * 2;
     p.n_batch         = n_batch;
@@ -51,6 +51,8 @@ static reading read(llama_model * model, bool pool, int depth, int n_batch) {
     p.n_seq_max       = 2;
     p.kv_unified      = pool;
     p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p.type_k          = type_k;
+    p.type_v          = type_v;
     llama_context * ctx = llama_init_from_model(model, p);
     require(ctx != nullptr, pool ? "pool context" : "stream context");
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
@@ -129,11 +131,11 @@ int main(int argc, char ** argv) {
 
     reading streams, pool;
     if (run_streams) {
-        streams = read(model, false, depth, n_batch);
+        streams = read(model, false, depth, n_batch, params.cache_type_k, params.cache_type_v);
         fprintf(stderr, "test-persona-pool-depth: streams: depth %d, prefill %.1f tok/s, step %.3f ms\n", depth, streams.prefill_tps, streams.step_ms);
     }
     if (run_pool) {
-        pool = read(model, true, depth, n_batch);
+        pool = read(model, true, depth, n_batch, params.cache_type_k, params.cache_type_v);
         fprintf(stderr, "test-persona-pool-depth: pool:    depth %d, prefill %.1f tok/s, step %.3f ms\n", depth, pool.prefill_tps, pool.step_ms);
     }
     if (run_streams && run_pool) {

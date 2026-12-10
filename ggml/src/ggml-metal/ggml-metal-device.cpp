@@ -2035,12 +2035,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(
         ggml_metal_library_t lib,
-        const ggml_tensor * op) {
+        const ggml_tensor * op,
+        bool rows) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
 
-    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16", ggml_type_name(op->src[1]->type));
+    // rows: only the rows a K/V row list names, written compact (Continuum fork, a pool mind's rows)
+    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16%s", ggml_type_name(op->src[1]->type), rows ? "_rows" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
     if (!res.pipeline) {
