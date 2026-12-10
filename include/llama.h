@@ -1063,6 +1063,10 @@ extern "C" {
     // move copies rows between it and the stream (only the rows past those the stream still holds). The memory must
     // outlive her. layout_mismatch when bytes is short.
     LLAMA_API size_t  llama_persona_storage_bytes(const struct llama_context * ctx);
+    // Continuum fork (card f3f7b030): the cells of a unified pool no sequence holds now (0 for a context whose
+    // sequences each have their own stream). Its owner reads this before a load, pages another mind out when her rows
+    // need more, and so never issues a load that would answer LLAMA_PERSONA_STATUS_NO_FREE_CELL.
+    LLAMA_API uint32_t llama_persona_pool_free_cells(const struct llama_context * ctx);
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
     // Whether the KV device views her storage where it lies (a move by pointer), or copies through it.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);

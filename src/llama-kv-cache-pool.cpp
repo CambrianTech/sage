@@ -12,6 +12,11 @@ bool llama_kv_cache::persona_pool() const {
     return !persona_streams_are_own();
 }
 
+// What the block layer reads before it pages a mind in, so a page-in the pool has no room for is never issued.
+uint32_t llama_kv_cache::persona_pool_free_cells() const {
+    return persona_pool() ? v_cells[0].size() - v_cells[0].get_used() : 0;
+}
+
 namespace {
 // her cells in the pool in the order she attends to them: (position, cell), her sorted index. Positions repeat (an
 // image's cells share one position under M-RoPE), so an order by position alone would let a page reorder them and

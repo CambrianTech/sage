@@ -197,6 +197,7 @@ public:
     bool persona_streams_are_own() const;
     // one stream holds every sequence (a unified pool, card f3f7b030): a mind pages in and out (llama-kv-cache-pool.cpp)
     bool persona_pool() const;
+    uint32_t persona_pool_free_cells() const override;
     llama_persona_move persona_pool_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const;
     void persona_pool_commit_save(llama_seq_id seq_id, llama_persona_blocks & out);
     llama_persona_move persona_pool_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,

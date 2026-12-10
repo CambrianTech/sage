@@ -377,6 +377,8 @@ static void pressure_and_repeated_pages(llama_model * model) {
         m.decode("C fills the pool");
     }
     const uint32_t used_full = used();
+    require(llama_persona_pool_free_cells(m.ctx) == size - used_full && size - used_full < a_rows,
+            "the pool's free count is the cells no mind holds, and says beforehand that she does not fit");
     require(llama_memory_seq_pos_max(mem, C) + 1 == m.pos[C], "C holds every position she decoded");
     require_move((int32_t) m.ctx->persona_load(A, 0, a, who_a), llama_persona_move::no_free_cell,
                  "a page-in into a pool without room is refused");
@@ -385,6 +387,7 @@ static void pressure_and_repeated_pages(llama_model * model) {
     // C leaves the pool (retired): room for A
     require(llama_memory_seq_rm(mem, C, -1, -1), "C leaves the pool");
     m.pos[C] = 0;
+    require(llama_persona_pool_free_cells(m.ctx) == size - used() && size - used() >= a_rows, "the free count says she fits once C left");
     require_move((int32_t) m.ctx->persona_load(A, 0, a, who_a), llama_persona_move::done, "A pages in once there is room");
 
     // (2) out and in before each of her next steps
