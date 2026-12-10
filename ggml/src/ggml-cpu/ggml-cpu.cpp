@@ -584,19 +584,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 }
             }
             return true;
-        case GGML_OP_CROSS_ENTROPY_LOSS:
-        case GGML_OP_CROSS_ENTROPY_LOSS_BACK: {
-            // Continuum fork: what the kernels read (ops.cpp): F32 logits (and the forward's gradient), labels as F32
-            // distributions or I32 targets, and an optional F32 weight per row. Refusing I32 targets left the in-place
-            // learning step's loss with no backend on a CPU-only engine, which aborted it (GGML_ASSERT cur_backend_id).
-            const bool back = op->op == GGML_OP_CROSS_ENTROPY_LOSS_BACK;
-            const ggml_tensor * logits  = back ? op->src[1] : op->src[0];
-            const ggml_tensor * labels  = back ? op->src[2] : op->src[1];
-            const ggml_tensor * weights = back ? op->src[3] : op->src[2];
-            return logits->type == GGML_TYPE_F32 && (!back || op->src[0]->type == GGML_TYPE_F32) &&
-                   (labels->type == GGML_TYPE_F32 || labels->type == GGML_TYPE_I32) && ggml_cross_entropy_labels_ok(logits, labels) &&
-                   (weights == nullptr || weights->type == GGML_TYPE_F32);
-        }
         default:
             return true;
     }
