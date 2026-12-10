@@ -283,6 +283,10 @@ size_t llama_persona_checkpoint_bytes(const llama_persona_checkpoint * checkpoin
     return bytes;
 }
 
+// the public statuses are the moves they name
+static_assert((int32_t) llama_persona_move::done == LLAMA_PERSONA_STATUS_DONE, "llama_persona_status: done");
+static_assert((int32_t) llama_persona_move::no_free_cell == LLAMA_PERSONA_STATUS_NO_FREE_CELL, "llama_persona_status: no_free_cell");
+
 const char * llama_persona_status_name(int32_t status) {
     return llama_persona_move_name((llama_persona_move) status);
 }

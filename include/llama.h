@@ -1081,6 +1081,14 @@ extern "C" {
 
     LLAMA_API const char * llama_persona_status_name(int32_t status);
 
+    // The statuses a caller acts on by value, never by name. LLAMA_PERSONA_STATUS_NO_FREE_CELL: a load into a
+    // unified pool found fewer free cells than her rows (or no free recurrent cell). Nothing changed; the caller makes
+    // room (another mind out) and loads again.
+    enum llama_persona_status {
+        LLAMA_PERSONA_STATUS_DONE         = 0,
+        LLAMA_PERSONA_STATUS_NO_FREE_CELL = 10,
+    };
+
     // A checkpoint of a BOUND sequence at its current position, taken without moving her: her recurrent rows (every
     // snapshot group) are copied out, her attention KV stays where it is. A rewind writes the rows back and cuts what she
     // holds past the checkpoint's position, so the next decode continues from there. Both are two-phase: a refused
