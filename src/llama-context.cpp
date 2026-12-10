@@ -802,7 +802,7 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    const uint32_t n_seqs = cparams.n_seq_max;
+    const uint32_t n_seqs = persona_pool_reserve_seqs(); // Continuum (llama-context-persona.cpp): the minds a step carries
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
@@ -2211,6 +2211,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
     if (seq_adapters_refuse(batch_inp)) { // Continuum: a token under two sequences' different sets (llama-adapter-seq.cpp)
+        return -1;
+    }
+    if (persona_pool_refuses(batch_inp)) { // Continuum: more minds than the pool's owner said a step carries
         return -1;
     }
 

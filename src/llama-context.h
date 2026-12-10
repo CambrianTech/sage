@@ -76,6 +76,13 @@ struct llama_context {
     void persona_moved();
     // Continuum (llama-context-persona.cpp): the rows a mind holds in a pool; more of them retakes the worst-case reserve
     bool persona_pool_set_rows(uint32_t rows);
+    // Continuum (llama-context-persona.cpp): the minds one step carries in a pool, said by the owner of that number.
+    // 0: never said (the reserve is upstream's, every sequence). The worst-case graph is reserved for that many
+    // minds each at her rows, and a batch carrying more is refused before anything is computed.
+    bool     persona_pool_set_minds(uint32_t minds);
+    uint32_t persona_pool_reserve_seqs() const;
+    bool     persona_pool_refuses(const llama_batch_ext & batch) const;
+    uint32_t persona_pool_minds = 0;
     void persona_copies_ready(); // Continuum: the copier her rows move by, built once the backends exist
     // load her into an empty stream the memory chooses (no_empty_stream when none is)
     llama_persona_move persona_bind(llama_seq_id seq_id, llama_persona_blocks & in, const llama_persona_identity & who);
