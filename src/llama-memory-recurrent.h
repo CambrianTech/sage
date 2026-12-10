@@ -117,8 +117,14 @@ public:
     bool persona_by_pointer() const;
     // her rows per cell in each state tensor: every rollback group, or one under replay (the pending columns are in r,
     // and a rollback is applied by the step that verifies, so between steps her state is one row)
-    uint32_t persona_groups() const;
-    std::vector<ggml_tensor *> persona_tensors() const; // per layer r, s, p (nullptr where absent), layer-major
+    // her state tensors, layer-major: r, s, p, then rs_replay's pending k, v, gates and betas (nullptr where absent)
+    static constexpr size_t PERSONA_PER_LAYER = 6;
+    // every row her cell owns of `t` (each snapshot group of r, s and p; one pending row), and their bytes
+    uint32_t persona_rows_of(const ggml_tensor * t) const;
+    size_t   persona_bytes_of(const ggml_tensor * t) const;
+    // per layer r, s, p, then the pending k, v, gates and betas (nullptr where absent), layer-major: listed once at
+    // construction, so a commit reads it without allocating
+    const std::vector<ggml_tensor *> & persona_tensors() const { return persona_state; }
     void persona_view(llama_rs_storage * storage);
     void persona_copy_with(const llama_persona_copier * copier) override;
     bool persona_copies_queued() const; // every state tensor's copy runs on its device's queue
@@ -186,6 +192,8 @@ private:
 
     // this memory's persona layout fingerprint, computed once at construction (the allocation layout is immutable)
     uint64_t persona_layout_id = 0;
+    std::vector<ggml_tensor *> persona_state;
+    std::vector<ggml_tensor *> list_persona_tensors() const;
     uint64_t compute_persona_layout() const;
     std::vector<llama_persona_memory> persona_own;        // per layer r, s, p: this memory's own, before its first view
     llama_rs_storage *                persona_viewed = nullptr; // the mind's storage this memory views now, or nullptr

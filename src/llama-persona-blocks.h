@@ -99,16 +99,20 @@ struct llama_rs_storage {
     ~llama_rs_storage();
 };
 
-// her recurrent state: per layer, her row in every snapshot group (live group 0, then the rollback groups), and her
-// cell's record
+// her recurrent state: her rows of every state tensor, and her cell's record
 struct llama_rs_seq_blocks {
     bool                              has_state = false;
     llama_pos                         pos       = -1;
     uint32_t                          rs_idx    = 0;
-    // the Core: her rows in her own storage, viewed by pointer (r and s below stay empty)
+    // rs_replay: the tokens of her last ubatch kept pending (her next step replays them from the pending rows), and how
+    // many of them may still be taken back. Pending travels with her: left on the cell, the next mind replays it.
+    uint32_t                          rs_pend   = 0;
+    uint32_t                          rs_max    = 0;
+    // the Core: her rows in her own storage, viewed by pointer (rows below stay empty)
     llama_rs_storage                  storage;
-    std::vector<llama_persona_rows> r; // per layer: (1 + n_rs_seq) rows of r, group-major
-    std::vector<llama_persona_rows> s; // per layer: (1 + n_rs_seq) rows of s, group-major
+    // per tensor of llama_memory_recurrent::persona_tensors() (per layer r, s, p, then rs_replay's pending k, v, gates
+    // and betas): every row her cell owns of it (each snapshot group for r, s and p), group-major; empty where absent
+    std::vector<llama_persona_rows> rows;
 };
 
 // the byte geometry of this memory's rows, recorded once by persona_prepare from the memory's own tensors: a read of her
@@ -117,8 +121,8 @@ struct llama_rs_seq_blocks {
 struct llama_persona_geometry {
     std::vector<size_t> k_row;   // per KV layer: bytes of one K row
     std::vector<size_t> v_row;   // per KV layer: bytes of one V row (0 for a layer without V)
-    std::vector<size_t> r_bytes; // per recurrent layer: bytes of her r rows in every snapshot group (0 without r)
-    std::vector<size_t> s_bytes; // per recurrent layer: bytes of her s rows in every snapshot group (0 without s)
+    std::vector<size_t> rs_bytes; // per recurrent state tensor (persona_tensors()): bytes of every row her cell owns
+    size_t              rs_layers = 0; // recurrent layers (rs_bytes holds llama_memory_recurrent::PERSONA_PER_LAYER each)
 };
 
 // her identity travels with her blocks: the sequence her metadata is tagged with, and the layout of the memory they

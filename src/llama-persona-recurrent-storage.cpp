@@ -14,17 +14,22 @@ bool llama_memory_recurrent::persona_by_pointer() const {
     return size == 1;
 }
 
-uint32_t llama_memory_recurrent::persona_groups() const {
-    return rs_replay ? 1 : 1 + n_rs_seq;
+uint32_t llama_memory_recurrent::persona_rows_of(const ggml_tensor * t) const {
+    return t ? (uint32_t) (t->ne[1] / size) : 0;
 }
 
-std::vector<ggml_tensor *> llama_memory_recurrent::persona_tensors() const {
+size_t llama_memory_recurrent::persona_bytes_of(const ggml_tensor * t) const {
+    return t ? ggml_row_size(t->type, t->ne[0]) * persona_rows_of(t) : 0;
+}
+
+std::vector<ggml_tensor *> llama_memory_recurrent::list_persona_tensors() const {
+    const auto at = [](const std::vector<ggml_tensor *> & l, size_t il) { return il < l.size() ? l[il] : nullptr; };
     std::vector<ggml_tensor *> own;
-    own.reserve(3 * r_l.size());
+    own.reserve(PERSONA_PER_LAYER * r_l.size());
     for (size_t il = 0; il < r_l.size(); ++il) {
-        own.push_back(r_l[il]);
-        own.push_back(s_l[il]);
-        own.push_back(il < p_l.size() ? p_l[il] : nullptr);
+        for (ggml_tensor * t : { r_l[il], s_l[il], at(p_l, il), at(spk_l, il), at(spv_l, il), at(spgb_l, il) }) {
+            own.push_back(t);
+        }
     }
     return own;
 }
