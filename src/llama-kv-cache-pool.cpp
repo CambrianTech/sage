@@ -6,7 +6,6 @@
 // so her checkpoints hold across it. Kept beside llama-kv-cache.cpp so upstream's cache merges without touching it.
 #include "llama-kv-cache.h"
 
-#include <algorithm>
 
 // One stream holds every sequence: the persona moves of a stream per sequence do not apply, these do.
 bool llama_kv_cache::persona_pool() const {
@@ -14,16 +13,16 @@ bool llama_kv_cache::persona_pool() const {
 }
 
 namespace {
-// her cells in the pool, ordered by position
+// her cells in the pool in the order she attends to them: (position, cell), her sorted index. Positions repeat (an
+// image's cells share one position under M-RoPE), so an order by position alone would let a page reorder them and
+// attention sum her keys in another order; gathered in this order and scattered into ascending free cells, she
+// attends to them in the same order after a page as before it.
 std::vector<uint32_t> cells_of(const llama_kv_cells & cells, llama_seq_id seq_id) {
     std::vector<uint32_t> out;
     out.reserve(cells.seq_n_cells(seq_id));
-    for (uint32_t i = cells.used_min(); i < cells.used_max_p1(); ++i) {
-        if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
-            out.push_back(i);
-        }
+    for (const auto & [pos, cell] : cells.seq_pos_get(seq_id)) {
+        out.push_back(cell);
     }
-    std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return cells.pos_get(a) < cells.pos_get(b); });
     return out;
 }
 

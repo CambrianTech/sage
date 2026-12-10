@@ -13,6 +13,7 @@
 #include "llama.h"
 
 #include "../src/llama-context.h"
+#include "../src/llama-model.h"
 #include "../src/llama-persona.h"
 
 #include <algorithm>
@@ -261,6 +262,79 @@ static void paged_equals_resident(llama_model * model) {
     llama_persona_checkpoint_free(cp_b);
 }
 
+// a mind whose context holds an image (embedding rows without tokens, one shared M-RoPE time position and a grid of
+// 2D positions) pages out and back in while the others write into the cells she freed: her next steps equal never
+// having left. Image cells share a position, so this catches a page that reorders equal-position cells or drops their
+// 2D positions.
+static void paged_image_equals_resident(llama_model * model) {
+    constexpr int A = 0, GRID = 4, AFTER = 40, OTHERS = 30;
+    const llama_persona_identity who_a { 0xA, 2 };
+    const int n_embd = llama_model_n_embd(model);
+    std::vector<float> image((size_t) GRID * GRID * n_embd);
+    std::mt19937 rng(77);
+    std::normal_distribution<float> value(0.0f, 0.02f);
+    for (auto & v : image) {
+        v = value(rng);
+    }
+
+    // her context: a text prompt, an image, then her own steps
+    auto with_image = [&](minds & m) {
+        for (int i = 0; i < MINDS; ++i) {
+            m.prefill(i);
+        }
+        const uint32_t n_pos = m.ctx->get_model().hparams.n_pos_per_embd();
+        const llama_pos t = m.pos[A];
+        llama_batch_ext_clear(m.batch);
+        int32_t last = -1;
+        for (int r = 0; r < GRID * GRID; ++r) {
+            const llama_embd row = { image.data() + (size_t) r * n_embd, 1, (size_t) n_embd };
+            last = llama_batch_ext_add_embd(m.batch, A, row);
+            require(last >= 0, "image row into the batch");
+            // [t, y, x, z] under M-RoPE: every row at her time position, laid out on the grid
+            const llama_pos p[4] = { n_pos > 1 ? t : t + r, r / GRID, r % GRID, 0 };
+            require(llama_batch_ext_set_pos(m.batch, last, p), "image row position");
+            require(llama_batch_ext_set_output_logits(m.batch, last, r + 1 == GRID * GRID), "image row output");
+        }
+        m.decode("image");
+        m.pos[A] = n_pos > 1 ? t + GRID : t + GRID * GRID; // her next text position follows the image
+        m.take(last, A);
+        return n_pos;
+    };
+
+    std::vector<logits_t> ref;
+    uint32_t n_pos = 0;
+    {
+        minds r(model, true);
+        n_pos = with_image(r);
+        for (int s = 0; s < AFTER; ++s) {
+            ref.push_back(r.step(A));
+        }
+    }
+    minds m(model, true);
+    with_image(m);
+    std::vector<logits_t> got;
+    for (int s = 0; s < 5; ++s) {
+        got.push_back(m.step(A));
+    }
+    llama_persona_blocks a;
+    require_move((int32_t) m.ctx->persona_prepare(a), llama_persona_move::done, "prepare A (image)");
+    require_move((int32_t) m.ctx->persona_save(A, a, who_a), llama_persona_move::done, "A with an image pages out");
+    for (int s = 0; s < OTHERS; ++s) {
+        m.step(1 + s % 2);
+    }
+    require_move((int32_t) m.ctx->persona_load(A, 0, a, who_a), llama_persona_move::done, "A with an image pages back in");
+    while ((int) got.size() < AFTER) {
+        got.push_back(m.step(A));
+    }
+    size_t same = 0;
+    for (int s = 0; s < AFTER; ++s) {
+        same += identical(ref[s], got[s]);
+    }
+    fprintf(stderr, "test-persona-pool: paged with an image (%d rows, %u positions per row): out %llu bytes; her next %d steps byte-identical=%zu of %d\n",
+            GRID * GRID, n_pos, (unsigned long long) a.moved.kv, AFTER, same, AFTER);
+    require(same == (size_t) AFTER, "a mind with an image in her context pages out and in unchanged");
+}
+
 int main(int argc, char ** argv) {
     common_params params;
     common_init();
@@ -276,6 +350,7 @@ int main(int argc, char ** argv) {
 
     pool_equals_streams(model);
     paged_equals_resident(model);
+    paged_image_equals_resident(model);
 
     llama_model_free(model);
     fprintf(stderr, "test-persona-pool: ok\n");
