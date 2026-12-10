@@ -337,6 +337,53 @@ bool llama_context::persona_pool_set_rows(uint32_t rows) {
     return true;
 }
 
+// The minds one step carries. The worst-case graph was reserved for every sequence of the context in one ubatch,
+// each at her full rows: on Metal with a Q4_0 pool of 4 x 262,144 that is 20,488 MiB of compute against a stream's
+// 3,218, and 6,658 at one mind a step (Fable, the M5, 2026-12-10 17:36Z). How many minds step together is the
+// lane's choice by its cost model, so its owner says it here and says it again when it changes; more than before
+// retakes the reserve before this returns, as for rows.
+bool llama_context::persona_pool_set_minds(uint32_t minds) {
+    if (!memory || memory->persona_pool_rows() == 0 || minds == 0 || minds > cparams.n_seq_max) {
+        return false; // not a pool whose owner has said a mind's rows, or no such number of minds
+    }
+    const uint32_t before = persona_pool_reserve_seqs();
+    persona_pool_minds = minds;
+    sched_need_reserve = sched_need_reserve || minds > before;
+    try {
+        sched_reserve();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: the reserve for %u minds a step was not taken: %s\n", __func__, minds, err.what());
+        sched_need_reserve = true;
+        return false;
+    }
+    return true;
+}
+
+uint32_t llama_context::persona_pool_reserve_seqs() const {
+    return persona_pool_minds == 0 ? cparams.n_seq_max : std::min(persona_pool_minds, cparams.n_seq_max);
+}
+
+// A batch carrying more minds than its owner said step together is the caller's defect, answered before anything
+// is computed: served, it would retake the reserve at a width nobody budgeted.
+bool llama_context::persona_pool_refuses(const llama_batch_ext & batch) const {
+    if (persona_pool_minds == 0) {
+        return false;
+    }
+    std::unordered_set<llama_seq_id> minds;
+    for (const auto & token : batch.tokens) {
+        minds.insert(token.seq_ids.begin(), token.seq_ids.end());
+    }
+    if (minds.size() <= persona_pool_minds) {
+        return false;
+    }
+    LLAMA_LOG_ERROR("%s: the batch carries %zu minds; the pool's owner said %u step together\n", __func__, minds.size(), persona_pool_minds);
+    return true;
+}
+
+bool llama_persona_pool_set_minds(llama_context * ctx, uint32_t minds) {
+    return ctx->persona_pool_set_minds(minds);
+}
+
 uint32_t llama_persona_pool_rows(const llama_context * ctx) {
     const llama_memory_t memory = llama_get_memory(ctx);
     return memory ? memory->persona_pool_rows() : 0;

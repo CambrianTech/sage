@@ -381,7 +381,19 @@ static void grows_past_the_reserve(llama_model * model) {
         std::mt19937 rng(4242);
         std::uniform_int_distribution<int> pick(10, m.n_vocab - 1);
         if (when == before) {
+            require(!llama_persona_pool_set_minds(m.ctx, 1), "minds a step are said after a mind's rows");
             require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives her window before her prompt");
+            require(!llama_persona_pool_set_minds(m.ctx, 0) && !llama_persona_pool_set_minds(m.ctx, MINDS + 1), "no such number of minds");
+            require(llama_persona_pool_set_minds(m.ctx, 1), "one mind a step");
+            // two minds in one batch: refused before anything is computed, and nothing of either is written
+            llama_batch_ext_clear(m.batch);
+            m.add(A, 11, true);
+            m.add(1, 12, true);
+            require(llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, m.batch) != 0, "more minds than the owner said step together are refused");
+            require(llama_memory_seq_pos_max(llama_get_memory(m.ctx), A) < 0 && llama_memory_seq_pos_max(llama_get_memory(m.ctx), 1) < 0,
+                    "a refused batch wrote nothing");
+            m.pos[A] = 0;
+            m.pos[1] = 0;
         }
         llama_batch_ext_clear(m.batch);
         int32_t last = -1;

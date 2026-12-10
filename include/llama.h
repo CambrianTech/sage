@@ -1075,6 +1075,13 @@ extern "C" {
     // before this returns. false: not a pool, rows is 0 or more than the pool's cells, or that reserve did not fit.
     LLAMA_API bool     llama_persona_pool_set_rows(struct llama_context * ctx, uint32_t rows);
     LLAMA_API uint32_t llama_persona_pool_rows(const struct llama_context * ctx);
+    // Continuum fork (card f3f7b030): the minds one step carries in a unified pool, said after the rows. The
+    // worst-case graph is reserved for that many minds, each at her rows, and not for every sequence of the context;
+    // llama_decode answers -1 before computing anything for a batch that carries more. Said again whenever the
+    // owner of that number changes it; more than before retakes the reserve before this returns. Never said, the
+    // reserve is for every sequence. false: no rows said yet, minds is 0 or more than the context's sequences, or
+    // the reserve did not fit.
+    LLAMA_API bool     llama_persona_pool_set_minds(struct llama_context * ctx, uint32_t minds);
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
     // Whether the KV device views her storage where it lies (a move by pointer), or copies through it.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);
