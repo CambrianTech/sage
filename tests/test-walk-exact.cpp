@@ -2502,6 +2502,42 @@ int main(int argc, char ** argv) {
         // Restore the fixture's original neighbour for its unchanged-custody assertions below.
         GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), 1) == neighbour_before.size());
         const bool learned = progress == LLAMA_OPT_LEARN_DONE;
+        // What this catches (the 5090, 2026-12-10 22:48Z: two seats refused their save after one learned step each): a
+        // learned reply that can no longer be saved once a LATER tiled reply accumulated a gradient and was revoked.
+        // Her state writes after the learned reply; a second tiled reply trains at least one tile, is drained, and
+        // restores her; her weights are what they were and her state must write again.
+        if (learned && streams && getenv("WALK_LIVE_TILES")) {
+            const std::vector<uint8_t> her_learned = seq_state(ctx, 0);
+            const std::vector<float> weights_learned = adapter_params(adapter);
+            FILE * after_learned = tmpfile();
+            GGML_ASSERT(after_learned && llama_opt_state_write(ctx, after_learned, "learned"));
+            fclose(after_learned);
+            GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+            GGML_ASSERT(llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, nullptr));
+            GGML_ASSERT(llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8));
+            uint32_t trained = 0;
+            llama_opt_learn_status revoked = LLAMA_OPT_LEARN_MORE;
+            while (revoked == LLAMA_OPT_LEARN_MORE && trained == 0) {
+                revoked = llama_opt_learn_step(ctx);
+                trained += llama_opt_learn_last_unit(ctx).trained;
+            }
+            GGML_ASSERT(revoked == LLAMA_OPT_LEARN_MORE && trained > 0); // a gradient is accumulated, the update not made
+            GGML_ASSERT(llama_opt_learn_drain(ctx));
+            do { revoked = llama_opt_learn_step(ctx); } while (revoked == LLAMA_OPT_LEARN_MORE);
+            GGML_ASSERT(revoked == LLAMA_OPT_LEARN_DONE);
+            const bool weights_kept = adapter_params(adapter) == weights_learned;
+            FILE * after_revoke = tmpfile();
+            GGML_ASSERT(after_revoke != nullptr);
+            const bool savable = llama_opt_state_write(ctx, after_revoke, "learned");
+            fclose(after_revoke);
+            printf("  learned, then a tiled reply revoked after %u trained rows: her weights %s, her state %s\n", trained,
+                    weights_kept ? "unchanged" : "CHANGED", savable ? "writes" : "REFUSED");
+            if (!weights_kept || !savable) {
+                fprintf(stderr, "FAILED: a revoked tiled reply changed her weights or left her learned step unsavable\n");
+                ++failures;
+            }
+            GGML_ASSERT(llama_state_seq_set_data(ctx, her_learned.data(), her_learned.size(), 0) == her_learned.size());
+        }
         if (getenv("WALK_LIVE_GRAPH_SEGMENTS")) {
             GGML_ASSERT(graph_segments > 0);
             printf("  synchronous graph-view segments observed: %zu (not serving yields)\n", graph_segments);
