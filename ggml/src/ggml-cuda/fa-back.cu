@@ -1,7 +1,7 @@
 // FLASH_ATTN_BACK: the gradients of FLASH_ATTN_EXT, recomputing the scores instead of keeping them, so
 // the memory is the gradients alone. A port of Metal's per-row path (kernels/fa_back.metal,
 // kernel_flash_attn_back_{scale,q,kv}) and the CPU reference (ggml-cpu ops.cpp
-// ggml_compute_forward_flash_attn_back_f32): one warp per row, each lane holding every 32nd element.
+// ggml_compute_forward_flash_attn_back_f32): each lane holds every 32nd element.
 //   pass Q, per query row and head: the row's log-sum-exp over the window, then in one more sweep
 //          D = sum_j p_j dp_j, A = sum_j p_j dp_j k_j and B = sum_j p_j k_j, so dq = scale (A - D B);
 //          lse and D go to the scratch after dV for the KV pass.
@@ -42,10 +42,13 @@ static __device__ __forceinline__ float fa_back_mask(const fa_back_args & a, con
     return __half2float(((const half *) (mask + i*a.nbm1 + (h % a.nem2)*a.nbm2))[j]);
 }
 
-template <typename T>
+template <typename T, int warps>
 static __global__ void fa_back_q(const fa_back_args a, const char * q, const char * k, const char * v, const char * mask,
         const char * d, char * dst) {
     const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    __shared__ float maxima[warps], sums[warps];
+    __shared__ float partial[warps][FA_BACK_MAX_D];
     const int i  = blockIdx.x % a.N;
     const int h  = blockIdx.x / a.N;
     const int hk = h / (a.H / a.Hkv);
@@ -65,7 +68,7 @@ static __global__ void fa_back_q(const fa_back_args a, const char * q, const cha
     // the log-sum-exp, online
     float m = -INFINITY;
     float l = 0.0f;
-    for (int j = 0; j < a.M; ++j) {
+    for (int j = warp; j < a.M; j += warps) {
         const float mj = fa_back_mask(a, mask, j, i, h);
         if (mj == -INFINITY) {
             continue;
@@ -80,12 +83,30 @@ static __global__ void fa_back_q(const fa_back_args a, const char * q, const cha
         l = l*expf(m - mn) + expf(s - mn);
         m = mn;
     }
+    // Merge online normalizers in fixed order. Fully masked stripes contribute zero.
+    if constexpr (warps > 1) {
+        if (lane == 0) {
+            maxima[warp] = m;
+            sums[warp] = l;
+        }
+        __syncthreads();
+        for (int w = 0; w < warps; ++w) {
+            m = fmaxf(m, maxima[w]);
+        }
+        l = 0.0f;
+        for (int w = 0; w < warps; ++w) {
+            if (sums[w] != 0.0f) {
+                l += sums[w]*expf(maxima[w] - m);
+            }
+        }
+        __syncthreads();
+    }
     const float lse = m == -INFINITY ? -INFINITY : m + logf(l);
 
     // D, A and B in one sweep
     float dd = 0.0f;
     if (lse != -INFINITY) {
-        for (int j = 0; j < a.M; ++j) {
+        for (int j = warp; j < a.M; j += warps) {
             const float mj = fa_back_mask(a, mask, j, i, h);
             if (mj == -INFINITY) {
                 continue;
@@ -111,11 +132,35 @@ static __global__ void fa_back_q(const fa_back_args a, const char * q, const cha
         }
     }
 
-    float * dq = (float *) dst + ((size_t) h*a.N + i)*a.D;
-    for (int c = 0; c < nq; ++c) {
-        dq[lane + WARP_SIZE*c] = a.scale*(ac[c] - dd*bc[c]);
+    // Each stripe needs the full D before it can form its contribution to dQ.
+    if constexpr (warps > 1) {
+        if (lane == 0) {
+            sums[warp] = dd;
+        }
+        __syncthreads();
+        dd = 0.0f;
+        for (int w = 0; w < warps; ++w) {
+            dd += sums[w];
+        }
+        for (int c = 0; c < nq; ++c) {
+            partial[warp][lane + WARP_SIZE*c] = ac[c] - dd*bc[c];
+        }
+        __syncthreads();
     }
-    if (lane == 0) {
+    float * dq = (float *) dst + ((size_t) h*a.N + i)*a.D;
+    for (int c = warp; c < nq; c += warps) {
+        const int col = lane + WARP_SIZE*c;
+        float value = 0.0f;
+        if constexpr (warps > 1) {
+            for (int w = 0; w < warps; ++w) {
+                value += partial[w][col];
+            }
+        } else {
+            value = ac[c] - dd*bc[c];
+        }
+        dq[col] = a.scale*value;
+    }
+    if (warp == 0 && lane == 0) {
         float * lsev = (float *) (dst + a.offs_lse);
         lsev[h*a.N + i] = lse;
         lsev[a.N*a.H + h*a.N + i] = dd;
@@ -212,7 +257,7 @@ static __global__ void fa_back_scale(const fa_back_args a, const char * d, char 
 }
 
 bool ggml_cuda_flash_attn_back_supported(const ggml_tensor * op) {
-    // one warp per row: head sizes a multiple of 32, at most FA_BACK_MAX_D (Metal's rule exactly, so a
+    // Head sizes a multiple of 32, at most FA_BACK_MAX_D (Metal's rule exactly, so a
     // node that has either native kernel takes the same graph)
     const ggml_tensor * q = op->src[0];
     const ggml_tensor * k = op->src[1];
@@ -238,7 +283,16 @@ static void fa_back_launch(const fa_back_args & a, const ggml_tensor * dst, cuda
     const int L = a.M - a.kv0;
     fa_back_scale<<<1, FA_BACK_SCALE_NT, 0, stream>>>(a, d, out);
     // Q writes each row's lse and D; KV reads them: same stream, in order
-    fa_back_q<T><<<a.N*a.H, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+    // On RTX 5090, 16 warps cut a labelled row at 100k keys from 5769.4 to 617.3 ms.
+    // At head size 512 the partial gradients and two statistics per warp use
+    // 16*(512 + 2)*4 = 32896 bytes of shared memory, within the 48 KiB limit.
+    // Heuristic: give each stripe at least a warp's worth of keys to amortize barriers.
+    constexpr int stripes = 16;
+    if (a.M >= stripes*WARP_SIZE) {
+        fa_back_q<T, stripes><<<a.N*a.H, dim3(WARP_SIZE, stripes), 0, stream>>>(a, q, k, v, mask, d, out);
+    } else {
+        fa_back_q<T, 1><<<a.N*a.H, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+    }
     if (L > 0) {
         fa_back_kv<T><<<L*a.Hkv, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
     }
