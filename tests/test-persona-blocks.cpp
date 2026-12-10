@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,24 @@ void operator delete(void * p) noexcept { std::free(p); }
 void operator delete[](void * p) noexcept { std::free(p); }
 void operator delete(void * p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void * p, std::size_t) noexcept { std::free(p); }
+
+// this run's own directory for the files it writes: runs at once (ctest -j, two nodes' builds on one host) never share
+// a path, so one run never reads a file another run removed (an uncaught file_size error, 16 of 24 under load, 12-10)
+// (removed at exit, whichever path returns; held for the process so the exit handler outlives every static)
+static std::filesystem::path scratch(const char * name) {
+    static const std::filesystem::path * dir = [] {
+        auto * d = new std::filesystem::path(std::filesystem::temp_directory_path() /
+                       ("test-persona-blocks-" + std::to_string(std::random_device{}()) + "-" + std::to_string(std::random_device{}())));
+        std::filesystem::create_directories(*d);
+        return d;
+    }();
+    static const bool removed_at_exit = std::atexit([] {
+        std::error_code ignored; // a run that cannot clean its own scratch leaves it in the temp directory, nothing more
+        std::filesystem::remove_all(*dir, ignored);
+    }) == 0;
+    (void) removed_at_exit;
+    return *dir / name;
+}
 
 static void require(bool condition, const char * message) {
     if (!condition) {
@@ -310,7 +329,7 @@ int main(int argc, char ** argv) {
         // her file from her own storage, read into a fresh persona and bound on the Core: she continues as her control
         {
             auto st = [](int32_t s) { return (llama_persona_move) s; };
-            const std::string path = (std::filesystem::temp_directory_path() / "test-persona-core.cpb").string();
+            const std::string path = scratch("core.cpb").string();
             llama_memory_clear(llama_get_memory(f.ctx), true);
             f.prompt(0, 1);
             llama_persona * saved = llama_persona_init(f.ctx, 0xC, 1);
@@ -339,7 +358,7 @@ int main(int argc, char ** argv) {
         // takes only her record and continues as her control. Without attached storage the record is refused.
         {
             auto st = [](int32_t s) { return (llama_persona_move) s; };
-            const std::string path = (std::filesystem::temp_directory_path() / "test-persona-core-attached.cpb").string();
+            const std::string path = scratch("core-attached.cpb").string();
             std::vector<uint8_t> mem_c(storage + 2 * page);
             llama_memory_clear(llama_get_memory(f.ctx), true);
             llama_persona * saved = llama_persona_init(f.ctx, 0xD, 1);
@@ -887,7 +906,7 @@ int main(int argc, char ** argv) {
     {
         const bool routes = llama_set_routing_capture(f.ctx, true) == LLAMA_ROUTING_CAPTURE_RECORDING;
         auto st = [](int32_t s) { return (llama_persona_move) s; };
-        const std::string path = (std::filesystem::temp_directory_path() / "test-persona-blocks-a.cpb").string();
+        const std::string path = scratch("a.cpb").string();
         llama_persona * saved = llama_persona_init(f.ctx, 0xA, 1);
         require(saved != nullptr, "a persona to save");
         llama_memory_clear(llama_get_memory(f.ctx), true);
@@ -904,7 +923,7 @@ int main(int argc, char ** argv) {
         require_move(st(llama_persona_write_file(saved, path.c_str(), 7)), llama_persona_move::done, "a written again over her file");
         // what this catches: an io_error nobody can diagnose (the 5090, 2026-12-03: Sahar's stop wrote io_error with no
         // step, path or OS error). A failed write names its step and the OS's error; the next good one clears it.
-        const std::string nowhere = (std::filesystem::temp_directory_path() / "test-persona-blocks-no-dir" / "a.cpb").string();
+        const std::string nowhere = (scratch("no-dir") / "a.cpb").string();
         require_move(st(llama_persona_write_file(saved, nowhere.c_str(), 7)), llama_persona_move::io_error, "a write into no directory");
         const llama_persona_io_receipt failed = llama_persona_last_io_failure(saved);
         require(failed.step == LLAMA_PERSONA_IO_OPEN && failed.os_error == ENOENT, "the failed write names its open and ENOENT");
@@ -1056,8 +1075,8 @@ int main(int argc, char ** argv) {
     // leaves the checkpoint untaken and writes no file, and she still binds and serves.
     {
         auto st = [](int32_t s) { return (llama_persona_move) s; };
-        const std::string record = (std::filesystem::temp_directory_path() / "test-persona-checkpoint.cpb").string();
-        const std::string kept   = (std::filesystem::temp_directory_path() / "test-persona-checkpoint.ckp").string();
+        const std::string record = scratch("checkpoint.cpb").string();
+        const std::string kept   = scratch("checkpoint.ckp").string();
         const std::string unwritten = kept + ".refused";
         const llama_token other = 9 % f.n_vocab;
         llama_memory_clear(llama_get_memory(f.ctx), true);
