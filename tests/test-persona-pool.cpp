@@ -366,6 +366,61 @@ static void paged_image_equals_resident(llama_model * model) {
     require(same == (size_t) AFTER, "a mind with an image in her context pages out and in unchanged");
 }
 
+// The worst-case graph is reserved at a mind's rows, one pad of them until the pool's owner says more. A mind who
+// grows past what was reserved is still served (the scheduler retakes the reserve when it meets the wider graph), and
+// when the owner gives her window the reserve is retaken once. What she computes is the same whenever the owner spoke:
+// before her prompt, after it, or never. Against a stream of her own the tokens are compared and the largest
+// difference printed: past 512 cells the CPU kernel chunks a stream's K/V and not a row list, so the sums are taken
+// in another order there (measured below; a kernel matter, not this reserve's).
+static void grows_past_the_reserve(llama_model * model) {
+    constexpr int A = 0, LONG = 300, AFTER = 20; // 300 rows: past one pad of 256
+    enum said { never, before, after };
+    auto run = [&](bool pool, said when) {
+        minds m(model, pool);
+        std::vector<logits_t> out;
+        std::mt19937 rng(4242);
+        std::uniform_int_distribution<int> pick(10, m.n_vocab - 1);
+        if (when == before) {
+            require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives her window before her prompt");
+        }
+        llama_batch_ext_clear(m.batch);
+        int32_t last = -1;
+        for (int i = 0; i < LONG; ++i) {
+            last = m.add(A, pick(rng), i + 1 == LONG);
+        }
+        m.decode("a prompt longer than the reserve");
+        out.push_back(m.take(last, A));
+        if (when == after) {
+            require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives her window after her prompt");
+        }
+        for (int s = 0; s < AFTER; ++s) {
+            out.push_back(m.step(A));
+        }
+        return out;
+    };
+    const auto each = run(false, never);
+    const auto ref  = run(true, before);
+    const auto late = run(true, after);
+    const auto none = run(true, never);
+    size_t same_late = 0, same_none = 0, same_stream = 0, same_token = 0;
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        same_late   += identical(ref[i], late[i]);
+        same_none   += identical(ref[i], none[i]);
+        same_stream += identical(ref[i], each[i]);
+        same_token  += greedy(ref[i]) == greedy(each[i]);
+        for (size_t j = 0; j < ref[i].size(); ++j) {
+            max_diff = std::max(max_diff, std::fabs(ref[i][j] - each[i][j]));
+        }
+    }
+    fprintf(stderr, "test-persona-pool: past the reserve (%d rows, reserved for 256): byte-identical to rows said before her prompt: "
+            "said after %zu of %zu, never said %zu of %zu; against a stream of her own: byte-identical %zu, same-token %zu of %zu, max|diff|=%g\n",
+            LONG, same_late, ref.size(), same_none, ref.size(), same_stream, same_token, ref.size(), (double) max_diff);
+    require(same_late == ref.size(), "the reserve retaken at her window changes nothing she computes");
+    require(same_none == ref.size(), "a mind past the reserve is served the same with the reserve never raised");
+    require(same_token == ref.size(), "her tokens equal a stream of her own");
+}
+
 // the pool under pressure and a mind paged many times: (1) a page-in into a pool with fewer free cells than her rows is
 // refused (no_free_cell) and changes nothing; once another mind's cells are cut she pages in; (2) she pages out and
 // back in before each of her next steps. Her steps equal never having left: she attends only to her own cells, so her
@@ -458,6 +513,7 @@ int main(int argc, char ** argv) {
     paged_equals_resident(model, true);
     paged_image_equals_resident(model);
     pressure_and_repeated_pages(model);
+    grows_past_the_reserve(model);
 
     llama_model_free(model);
     fprintf(stderr, "test-persona-pool: ok\n");

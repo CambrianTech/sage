@@ -74,6 +74,8 @@ struct llama_context {
     llama_persona_move persona_load(llama_seq_id seq_id, uint32_t stream, llama_persona_blocks & in, const llama_persona_identity & who);
     // a move may exchange the KV storage a built graph points into: no graph is reused across it
     void persona_moved();
+    // Continuum (llama-context-persona.cpp): the rows a mind holds in a pool; more of them retakes the worst-case reserve
+    bool persona_pool_set_rows(uint32_t rows);
     void persona_copies_ready(); // Continuum: the copier her rows move by, built once the backends exist
     // load her into an empty stream the memory chooses (no_empty_stream when none is)
     llama_persona_move persona_bind(llama_seq_id seq_id, llama_persona_blocks & in, const llama_persona_identity & who);
