@@ -2536,6 +2536,69 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "FAILED: a revoked tiled reply changed her weights or left her learned step unsavable\n");
                 ++failures;
             }
+            // What this catches (Astra, 2026-12-10): a state written after the revoke that is not her learned state. It
+            // is restored into a FRESH context, whose next tiled reply must take the step this context takes from
+            // her learned state (the control), and this context is then put back to her learned generation.
+            if (weights_kept && savable) {
+                const uint32_t tile = getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8;
+                const auto tiled_reply = [&](llama_context * c) {
+                    GGML_ASSERT(llama_opt_learn_begin(c, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, nullptr));
+                    GGML_ASSERT(llama_opt_learn_tile(c, tile));
+                    llama_opt_learn_status status;
+                    do { status = llama_opt_learn_step(c); } while (status == LLAMA_OPT_LEARN_MORE);
+                    return status == LLAMA_OPT_LEARN_DONE;
+                };
+                GGML_ASSERT(llama_set_adapters_lora(ctx, nullptr, 0, nullptr) == 0);
+                const std::string kept = init + ".revoked";
+                GGML_ASSERT(llama_adapter_lora_save(adapter, kept.c_str()) == 0);
+                FILE * weights = fopen(kept.c_str(), "rb");
+                FILE * optimizer = tmpfile();
+                GGML_ASSERT(weights && optimizer && llama_opt_state_write(ctx, optimizer, "after-revoke"));
+                GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+                GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+                GGML_ASSERT(tiled_reply(ctx));
+                const std::vector<float> control_next = adapter_params(adapter);
+                GGML_ASSERT(control_next != weights_learned);
+
+                llama_context * fresh = two_seq_ctx();
+                GGML_ASSERT(llama_set_adapters_lora(fresh, &adapter, 1, &scale) == 0);
+                llama_opt_init(fresh, model, lopt);
+                llama_batch retained = llama_opt_batch_init(WINDOW - r0);
+                walk_batch_clear(retained);
+                for (uint32_t i = 0; i < WINDOW - r0; ++i) {
+                    walk_batch_add(retained, tokens[r0 + i], r0 + i, {0}, true);
+                    retained.label[i] = labels[i];
+                }
+                GGML_ASSERT(llama_opt_prepare_restore(fresh, retained));
+                llama_opt_batch_free(retained);
+                GGML_ASSERT(llama_set_adapters_lora(fresh, nullptr, 0, nullptr) == 0);
+                rewind(weights); rewind(optimizer);
+                GGML_ASSERT(llama_opt_state_restore(fresh, adapter, weights, optimizer, "after-revoke"));
+                GGML_ASSERT(adapter_params(adapter) == weights_learned);
+                GGML_ASSERT(llama_set_adapters_lora(fresh, &adapter, 1, &scale) == 0);
+                decode_span(fresh, 0, tokens.data(), 0, r0);
+                GGML_ASSERT(tiled_reply(fresh));
+                const std::vector<float> fresh_next = adapter_params(adapter);
+                std::vector<float> fresh_step(weights_learned.size()), control_step(weights_learned.size());
+                for (size_t i = 0; i < weights_learned.size(); ++i) {
+                    fresh_step[i]   = fresh_next[i] - weights_learned[i];
+                    control_step[i] = control_next[i] - weights_learned[i];
+                }
+                if (!same_step(compare("restored after a revoke, fresh context, next step vs the learned control", fresh_step, control_step))) {
+                    fprintf(stderr, "FAILED: the state written after a revoke is not her learned state\n");
+                    ++failures;
+                }
+                GGML_ASSERT(llama_set_adapters_lora(fresh, nullptr, 0, nullptr) == 0);
+                llama_free(fresh);
+                // this context back to her learned generation, for the enclosing comparisons
+                GGML_ASSERT(llama_set_adapters_lora(ctx, nullptr, 0, nullptr) == 0);
+                rewind(weights); rewind(optimizer);
+                GGML_ASSERT(llama_opt_state_restore(ctx, adapter, weights, optimizer, "after-revoke"));
+                GGML_ASSERT(adapter_params(adapter) == weights_learned);
+                GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+                fclose(weights); fclose(optimizer);
+                std::remove(kept.c_str());
+            }
             GGML_ASSERT(llama_state_seq_set_data(ctx, her_learned.data(), her_learned.size(), 0) == her_learned.size());
         }
         if (getenv("WALK_LIVE_GRAPH_SEGMENTS")) {
