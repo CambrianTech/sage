@@ -8291,52 +8291,112 @@ void ggml_build_forward_order(struct ggml_cgraph * cgraph, struct ggml_tensor * 
 // returns the first one it cannot pass through (with why), else NULL. ggml_build_backward_expand
 // and ggml_graph_backward_refusal share it, so a caller that must not abort (a training request
 // on a serving process) refuses exactly the graphs the build would.
+// The sources of `node` its gradient never flows back to, whatever the graph (shapes, indices, positions, routing).
+static void ggml_backward_ignored_srcs(const struct ggml_tensor * node, bool ignore_src[GGML_MAX_SRC]) {
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        ignore_src[j] = false;
+    }
+    switch (node->op) {
+        // gradients in node->src[0] for one reason or another have no effect on output gradients
+        case GGML_OP_IM2COL:      // only used for its shape
+        case GGML_OP_IM2COL_BACK: // same as IM2COL
+            ignore_src[0] = true;
+            break;
+        case GGML_OP_UNARY: {
+            const enum ggml_unary_op uop = ggml_get_unary_op(node);
+            // SGN and STEP unary ops are piecewise constant
+            if (uop == GGML_UNARY_OP_SGN || uop == GGML_UNARY_OP_STEP) {
+                ignore_src[0] = true;
+            }
+        } break;
+
+        // a 0 / -inf mask of the picked cells: piecewise constant in every source, so no gradient reaches any (Continuum)
+        case GGML_OP_TOP_K_MASK:
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                ignore_src[j] = true;
+            }
+            break;
+
+        // gradients in node->src[1] for one reason or another have no effect on output gradients
+        case GGML_OP_CPY:           // gradients in CPY target are irrelevant
+        case GGML_OP_GET_ROWS:      // row indices not differentiable
+        case GGML_OP_GET_ROWS_BACK: // same as for GET_ROWS
+        case GGML_OP_ROPE:          // positions not differentiable
+            ignore_src[1] = true;
+            break;
+
+        // the routing (I32 ids) and the gather's expert pointer table (I64) are not
+        // differentiable; the experts and the activations are
+        case GGML_OP_MUL_MAT_ID:
+            ignore_src[2] = true;
+            ignore_src[3] = true;
+            break;
+
+        default:
+            break;
+    }
+}
+
+// Which nodes need a gradient: those that depend on a trained parameter AND lie on a path to the loss (Continuum fork).
+// Depending alone is not enough: a score that only ranks (qwen4exp's lightning indexer, read by an I32 top-k whose picks
+// build the attention mask) depends on her adapters but no gradient reaches it, so it needs no backward; the forward-only
+// rule refused every lesson on it (the 5090, 2026-12-08: "no backward through LIGHTNING_INDEXER", indexer_score-7).
+// A parameter, a loss and a tensor flagged for its gradient need one whatever the graph, as before.
 static struct ggml_tensor * ggml_backward_mark(const struct ggml_cgraph * cgraph, bool * grads_needed, const char ** why) {
+    const size_t size = cgraph->visited_hash_set.size;
+    bool * depends = calloc(size, sizeof(bool));
+    bool * reaches = calloc(size, sizeof(bool));
+    bool ignore_src[GGML_MAX_SRC];
+    struct ggml_tensor * refused = NULL;
+
+    // forward: what a parameter (or a flagged tensor) feeds
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         struct ggml_tensor * node = cgraph->nodes[i];
-
         if (node->type == GGML_TYPE_I32) {
             continue;
         }
-
-        bool node_needs_grad = (node->flags & (GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_LOSS | GGML_TENSOR_FLAG_GRAD)) != 0;
-        bool ignore_src[GGML_MAX_SRC] = {false};
-        switch (node->op) {
-            // gradients in node->src[0] for one reason or another have no effect on output gradients
-            case GGML_OP_IM2COL:      // only used for its shape
-            case GGML_OP_IM2COL_BACK: // same as IM2COL
-                ignore_src[0] = true;
-                break;
-            case GGML_OP_UNARY: {
-                const enum ggml_unary_op uop = ggml_get_unary_op(node);
-                // SGN and STEP unary ops are piecewise constant
-                if (uop == GGML_UNARY_OP_SGN || uop == GGML_UNARY_OP_STEP) {
-                    ignore_src[0] = true;
-                }
-            } break;
-
-            // gradients in node->src[1] for one reason or another have no effect on output gradients
-            case GGML_OP_CPY:           // gradients in CPY target are irrelevant
-            case GGML_OP_GET_ROWS:      // row indices not differentiable
-            case GGML_OP_GET_ROWS_BACK: // same as for GET_ROWS
-            case GGML_OP_ROPE:          // positions not differentiable
-                ignore_src[1] = true;
-                break;
-
-            // the routing (I32 ids) and the gather's expert pointer table (I64) are not
-            // differentiable; the experts and the activations are
-            case GGML_OP_MUL_MAT_ID:
-                ignore_src[2] = true;
-                ignore_src[3] = true;
-                break;
-
-            default:
-                break;
+        bool d = (node->flags & (GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_LOSS | GGML_TENSOR_FLAG_GRAD)) != 0;
+        ggml_backward_ignored_srcs(node, ignore_src);
+        for (int j = 0; j < GGML_MAX_SRC && !d; ++j) {
+            d = node->src[j] && !ignore_src[j] && depends[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])];
         }
+        depends[ggml_hash_find(&cgraph->visited_hash_set, node)] = d;
+    }
+    // backward: what the loss is computed from, through sources a gradient flows to
+    for (int i = cgraph->n_nodes - 1; i >= 0; --i) {
+        struct ggml_tensor * node = cgraph->nodes[i];
+        const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
+        reaches[ihash] = reaches[ihash] || (node->flags & GGML_TENSOR_FLAG_LOSS);
+        if (!reaches[ihash] || node->type == GGML_TYPE_I32) {
+            continue;
+        }
+        ggml_backward_ignored_srcs(node, ignore_src);
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (node->src[j] && !ignore_src[j]) {
+                reaches[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])] = true;
+            }
+        }
+    }
+
+    for (int i = 0; i < cgraph->n_nodes && !refused; ++i) {
+        struct ggml_tensor * node = cgraph->nodes[i];
+        if (node->type == GGML_TYPE_I32) {
+            continue;
+        }
+        const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
+        GGML_ASSERT(ihash != GGML_HASHSET_FULL);
+        GGML_ASSERT(ggml_bitset_get(cgraph->visited_hash_set.used, ihash));
+        const bool flagged = (node->flags & (GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_LOSS | GGML_TENSOR_FLAG_GRAD)) != 0;
+        if (!flagged && !(depends[ihash] && reaches[ihash])) {
+            continue;
+        }
+        ggml_backward_ignored_srcs(node, ignore_src);
+        bool from_src = false;
+        for (int j = 0; j < GGML_MAX_SRC && !refused; ++j) {
             if (!node->src[j] || ignore_src[j] || !grads_needed[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])]) {
                 continue;
             }
+            from_src = true;
             // A gradient is F32 whatever its tensor's type. A quantized source is admitted where
             // the backward only re-shapes the gradient or casts its tile to F32 (a training graph
             // that attends to a q8_0 cache in place, as serving does); every other op needs float.
@@ -8345,34 +8405,33 @@ static struct ggml_tensor * ggml_backward_mark(const struct ggml_cgraph * cgraph
             if (!(node->src[j]->type == GGML_TYPE_F32 || node->src[j]->type == GGML_TYPE_F16 ||
                     (shapes_only && ggml_is_quantized(node->src[j]->type)))) {
                 *why = "a source it must differentiate is neither F32 nor F16";
-                return node;
+                refused = node;
             }
-            node_needs_grad = true;
-            break;
         }
-        if (!node_needs_grad) {
+        if (refused || (!flagged && !from_src)) {
             continue;
         }
-
         if (!ggml_node_has_backward(node)) {
             *why = "its op has no backward, or it is an in-place write";
-            return node;
+            refused = node;
+            continue;
         }
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (node->src[j] && !ignore_src[j] && grads_needed[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])] &&
                     !ggml_backward_reaches_src(node, j)) {
                 *why = "its backward gives no gradient to a source that needs one (a MoE's experts, a softmax mask, "
                        "rope frequency factors or loss labels)";
-                return node;
+                refused = node;
+                break;
             }
         }
-
-        const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
-        GGML_ASSERT(ihash != GGML_HASHSET_FULL);
-        GGML_ASSERT(ggml_bitset_get(cgraph->visited_hash_set.used, ihash));
-        grads_needed[ihash] = true;
+        if (!refused) {
+            grads_needed[ihash] = true;
+        }
     }
-    return NULL;
+    free(depends);
+    free(reaches);
+    return refused;
 }
 
 struct ggml_tensor * ggml_graph_backward_refusal(const struct ggml_cgraph * cgraph, const char ** why) {

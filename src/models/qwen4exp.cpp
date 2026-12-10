@@ -395,7 +395,9 @@ llama_model_qwen4exp::graph::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
+    // Continuum fork: the fused HC ops have no backward, so a training graph (a lesson, its measure) mixes the streams
+    // with the plain ops, as the fused KV rows are left out of it (llama-graph.cpp, cparams.training)
+    if (cparams.fused_dsv4_hc_pre && !cparams.training && il >= 0) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
@@ -440,7 +442,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     w = ggml_scale(ctx0, w, 2.0f);
 
     ggml_tensor * cur = nullptr;
-    if (cparams.fused_dsv4_hc_post && il >= 0) {
+    // Continuum fork: no backward through DSV4_HC_POST either: a training graph combines with the plain ops
+    if (cparams.fused_dsv4_hc_post && !cparams.training && il >= 0) {
         // identity comb: every stream adds the same block output, scaled by its own weight
         cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});

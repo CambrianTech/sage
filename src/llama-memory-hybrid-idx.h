@@ -55,6 +55,9 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    // Continuum fork: the one-stream full context the learning measure and planner reserve on, with the indexer's
+    // context beside the attention's, as every qwen4exp graph reads it (llama-memory-hybrid-idx.cpp)
+    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -178,6 +181,9 @@ public:
     // used to create a full-cache context
     explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
 
+    // used to create a one-stream full-cache context of `rows` cells (Continuum fork: the learning measure and planner)
+    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t rows);
+
     // used to create an update context
     llama_memory_hybrid_idx_context(
             llama_memory_hybrid_idx * mem,
@@ -221,6 +227,9 @@ public:
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
 
 private:
+    // a full-cache context's k-pool state: every pool the cache can hold is new, so the graph reserves the worst case
+    void kpool_reserve();
+
     llama_memory_hybrid_idx * mem = nullptr;
 
     // streams per ubatch, read from the slot infos before ctx_idx takes them
