@@ -1,6 +1,6 @@
 // Continuum fork (card f3f7b030): minds as sequences of ONE unified KV pool, each attending to her own cells through
 // per-sequence row lists (ggml_flash_attn_ext_rows), against one stream per mind; and a mind paged out of the pool and
-// back in under pressure (llama-kv-cache-pool.cpp). -m a model.
+// back in under pressure (llama-kv-cache-pool.cpp). -m a model; -ctk/-ctv the type K and V are stored as.
 //
 // what this catches: a pool whose rows path reads another mind's cells (cells interleave here: three minds of
 // different prompt lengths take turns appending), a backend where the kv_rows probe fails (the pool is refused by
@@ -54,6 +54,13 @@ static llama_token greedy(const logits_t & l) {
     return (llama_token) (std::max_element(l.begin(), l.end()) - l.begin());
 }
 
+// the type every context here stores K and V as: -ctk/-ctv, so a node gates the pool at the cache type it serves.
+// A backend may give a pool and a stream different attention kernels for one type and the same for another (CUDA
+// sm120, 2026-12-10: f16 K/V through kv_rows steps on MMA_F16 where a stream steps on VEC, fattn.cu
+// ggml_cuda_get_best_fattn_kernel, and the logits part by 0.26; q8_0 takes VEC in both and is the same bytes)
+static ggml_type KV_TYPE_K = GGML_TYPE_F16;
+static ggml_type KV_TYPE_V = GGML_TYPE_F16;
+
 // one context of MINDS sequences: a pool (unified) or a stream each
 struct minds {
     llama_context *          ctx = nullptr;
@@ -70,6 +77,8 @@ struct minds {
         p.n_seq_max       = MINDS;
         p.kv_unified      = pool;
         p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        p.type_k          = KV_TYPE_K;
+        p.type_v          = KV_TYPE_V;
         ctx = llama_init_from_model(model, p);
         require(ctx != nullptr, pool ? "pool context" : "stream context");
         batch   = llama_batch_ext_init(ctx);
@@ -200,15 +209,8 @@ static void pool_equals_streams(llama_model * model) {
             n, MINDS, STEPS, MINDS, same, same_token, max_diff);
     fprintf(stderr, "test-persona-pool: graphs reused: pool=%d streams=%d; rotating step: pool %.3f ms, streams %.3f ms; bytes moved between minds: 0 (no bind)\n",
             reused[1], reused[0], step_ms[1], step_ms[0]);
-    // POOL_LOGIT_TOLERANCE: for a backend whose pool and stream attention kernels sum in different orders. The gate
-    // is then every step's logits within it of her stream's (teacher-forced above, so the bound holds step by step);
-    // unset, the two are the same arithmetic and must be the same bytes
-    if (const char * tolerance = getenv("POOL_LOGIT_TOLERANCE")) {
-        require(max_diff <= (float) atof(tolerance), "every step's logits within POOL_LOGIT_TOLERANCE of her own stream's");
-    } else {
-        require(same_token == n, "every step picks the same token in the pool as on her own stream");
-        require(same == n, "every step's logits byte-identical in the pool and on her own stream");
-    }
+    require(same_token == n, "every step picks the same token in the pool as on her own stream");
+    require(same == n, "every step's logits byte-identical in the pool and on her own stream");
     require(reused[1] > 0, "the pool reuses its graph across minds' steps");
 }
 
@@ -626,6 +628,10 @@ int main(int argc, char ** argv) {
     mp.n_gpu_layers = params.n_gpu_layers;
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mp);
     require(model != nullptr, "model");
+
+    KV_TYPE_K = params.cache_type_k;
+    KV_TYPE_V = params.cache_type_v;
+    fprintf(stderr, "test-persona-pool: K as %s, V as %s\n", ggml_type_name(KV_TYPE_K), ggml_type_name(KV_TYPE_V));
 
     pool_equals_streams(model);
     paged_equals_resident(model, false);
