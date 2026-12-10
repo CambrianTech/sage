@@ -82,6 +82,9 @@ struct llama_context {
     bool     persona_pool_set_minds(uint32_t minds);
     uint32_t persona_pool_reserve_seqs() const;
     bool     persona_pool_refuses(const llama_batch_ext & batch) const;
+    // Continuum (llama-context-persona.cpp, tiles): a mind's oldest rows out of the pool and back by position
+    llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out);
+    llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in);
     uint32_t persona_pool_minds = 0;
     void persona_copies_ready(); // Continuum: the copier her rows move by, built once the backends exist
     // load her into an empty stream the memory chooses (no_empty_stream when none is)

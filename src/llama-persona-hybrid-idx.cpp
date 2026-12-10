@@ -115,3 +115,32 @@ llama_persona_move llama_memory_hybrid_idx::persona_attach_storage(llama_persona
     }
     return keys;
 }
+
+// Her oldest rows by range (llama-kv-cache-pool.cpp, tiles): her attention rows and her indexer keys are cut at the
+// same position, rounded down to a whole pool of the indexer so no pool of hers is half in, and her pooled layout is
+// regrouped from the cells she has in the pool after either move.
+static llama_pos whole_pools(llama_pos pos, uint32_t kpool) {
+    return kpool > 1 ? pos - pos % (llama_pos) kpool : pos;
+}
+
+llama_persona_move llama_memory_hybrid_idx::persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) {
+    pos = whole_pools(pos, hparams_idx.indexer_kpool);
+    const llama_persona_move rows = llama_memory_hybrid::persona_pool_save_below(seq_id, pos, out);
+    if (rows != llama_persona_move::done || mem_idx == nullptr) {
+        return rows;
+    }
+    const llama_persona_move keys = mem_idx->persona_pool_save_below(seq_id, pos, out);
+    mem_idx_stale_set(seq_id, -1);
+    return keys;
+}
+
+llama_persona_move llama_memory_hybrid_idx::persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) {
+    pos = whole_pools(pos, hparams_idx.indexer_kpool);
+    const llama_persona_move rows = llama_memory_hybrid::persona_pool_load_from(seq_id, pos, in);
+    if (rows != llama_persona_move::done || mem_idx == nullptr) {
+        return rows;
+    }
+    const llama_persona_move keys = mem_idx->persona_pool_load_from(seq_id, pos, in);
+    mem_idx_stale_set(seq_id, -1);
+    return keys;
+}

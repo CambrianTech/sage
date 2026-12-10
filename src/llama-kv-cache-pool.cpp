@@ -95,6 +95,9 @@ llama_persona_move llama_kv_cache::persona_pool_check_save(llama_seq_id seq_id, 
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         return llama_persona_move::invalid_seq;
     }
+    if (persona_pool_out_below(seq_id) > 0) {
+        return llama_persona_move::stream_not_empty; // rows of hers are already out by range: they come back first
+    }
     if (v_trans) {
         return llama_persona_move::transposed_v;
     }
@@ -228,4 +231,135 @@ void llama_kv_cache::persona_pool_commit_load(llama_seq_id seq_id, llama_persona
         kv.cells.move_checkpoints(in.seq, v_cells[0], seq_id); // her receipts and lineage, as they were
     }
     v_cells[0].settle_all();
+}
+
+// ---- tiles: a mind's oldest rows out of the pool and back while her newer rows stay ----
+//
+// The pager puts out a mind's oldest rows before anyone's newest. Her rows out are always her oldest: those below one
+// position, `persona_out[seq]`, kept here so a step that needs them is a fault that names the range and never a
+// silent read of fewer rows. They lie in her storage in (position, cell) order, rows [0, n_rows), and the next rows
+// out follow them. A cell another sequence also holds (a shared head) frees nothing and stays hers in the pool, so it
+// is never a second copy when she returns. Her checkpoints and lineage stay in the pool while any cell of hers does.
+llama_pos llama_kv_cache::persona_pool_out_below(llama_seq_id seq_id) const {
+    return seq_id >= 0 && (size_t) seq_id < persona_out.size() ? persona_out[seq_id] : 0;
+}
+
+llama_persona_move llama_kv_cache::persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) {
+    if (!persona_pool()) {
+        return llama_persona_move::unsupported;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return llama_persona_move::invalid_seq;
+    }
+    if (v_trans) {
+        return llama_persona_move::transposed_v;
+    }
+    auto & kv = llama_kv_part_of(out, persona_part);
+    if (kv.layout != persona_layout() || !kv.storage.copied()) {
+        return llama_persona_move::unsupported; // her rows by range live in storage her owner holds
+    }
+    auto & cells = v_cells[0];
+    const uint32_t held = persona_pool_out_below(seq_id) > 0 ? kv.n_rows : 0;
+    // hers below `pos` that she alone holds, in the order she attends to them
+    kv.pool_cells.clear();
+    for (const auto & [p, cell] : cells.seq_pos_get(seq_id)) {
+        if (p >= pos) {
+            break;
+        }
+        if (cells.seq_get_all(cell).count() == 1) {
+            kv.pool_cells.push_back(cell);
+        }
+    }
+    if (kv.pool_cells.empty()) {
+        return llama_persona_move::done; // nothing of hers below it frees a cell
+    }
+    const uint32_t n = (uint32_t) kv.pool_cells.size();
+    if (!storage_holds(kv, held + n)) {
+        return llama_persona_move::layout_mismatch;
+    }
+    llama_kv_cells gathered = cells.gather_after(kv.cells, held, kv.pool_cells, seq_id);
+    static const llama_persona_copier synchronous;
+    const llama_persona_copier & copier = persona_copier ? *persona_copier : synchronous;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto & layer = layers[i];
+        for (const bool is_k : { true, false }) {
+            ggml_tensor * t  = is_k ? layer.k_stream[0] : (layer.v_stream.empty() ? nullptr : layer.v_stream[0]);
+            uint8_t *     to = home_of(kv, i, is_k);
+            if (t == nullptr || to == nullptr) {
+                continue;
+            }
+            const size_t row = ggml_row_size(t->type, t->ne[0]);
+            runs(kv.pool_cells, [&](size_t first_row, uint32_t first_cell, size_t count) {
+                copier.get(t, to + (held + first_row) * row, first_cell * row, count * row, out.pending);
+                out.moved.kv += count * row;
+            });
+        }
+    }
+    for (const uint32_t cell : kv.pool_cells) {
+        cells.seq_rm(cell, seq_id);
+    }
+    cells.settle_all();
+    kv.cells  = std::move(gathered);
+    kv.n_rows = held + n;
+    kv.pool_cells.clear();
+    if (persona_out.size() <= (size_t) seq_id) {
+        persona_out.resize(seq_to_stream.size(), 0);
+    }
+    persona_out[seq_id] = std::max(persona_out[seq_id], pos);
+    return llama_persona_move::done;
+}
+
+llama_persona_move llama_kv_cache::persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) {
+    if (!persona_pool()) {
+        return llama_persona_move::unsupported;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return llama_persona_move::invalid_seq;
+    }
+    if (persona_pool_out_below(seq_id) <= 0) {
+        return llama_persona_move::done; // all of her is in
+    }
+    auto & kv = llama_kv_part_of(in, persona_part);
+    if (kv.layout != persona_layout() || !kv.storage.copied() || kv.cells.size() < kv.n_rows) {
+        return llama_persona_move::layout_mismatch;
+    }
+    // her rows out at or past `pos`: the newest of those out, a suffix of her rows there
+    uint32_t first = kv.n_rows;
+    while (first > 0 && kv.cells.pos_get(first - 1) >= pos) {
+        --first;
+    }
+    const uint32_t n = kv.n_rows - first;
+    auto & cells = v_cells[0];
+    std::vector<uint32_t> into;
+    into.reserve(n);
+    for (uint32_t i = 0; i < cells.size() && into.size() < n; ++i) {
+        if (cells.is_empty(i)) {
+            into.push_back(i);
+        }
+    }
+    if (into.size() < n) {
+        return llama_persona_move::no_free_cell;
+    }
+    static const llama_persona_copier synchronous;
+    const llama_persona_copier & copier = persona_copier ? *persona_copier : synchronous;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto & layer = layers[i];
+        for (const bool is_k : { true, false }) {
+            ggml_tensor *   t    = is_k ? layer.k_stream[0] : (layer.v_stream.empty() ? nullptr : layer.v_stream[0]);
+            const uint8_t * from = home_of(kv, i, is_k);
+            if (t == nullptr || from == nullptr) {
+                continue;
+            }
+            const size_t row = ggml_row_size(t->type, t->ne[0]);
+            runs(into, [&](size_t first_row, uint32_t first_cell, size_t count) {
+                copier.set(t, from + (first + first_row) * row, first_cell * row, count * row, in.pending);
+                in.moved.kv += count * row;
+            });
+        }
+    }
+    cells.scatter_rows(into, kv.cells, first, seq_id);
+    cells.settle_all();
+    kv.n_rows = first;
+    persona_out[seq_id] = first == 0 ? 0 : std::min(persona_out[seq_id], pos);
+    return llama_persona_move::done;
 }

@@ -1083,6 +1083,16 @@ extern "C" {
     // reserve is for every sequence. false: not a pool, minds is 0 or more than the context's sequences, or
     // the reserve did not fit.
     LLAMA_API bool     llama_persona_pool_set_minds(struct llama_context * ctx, uint32_t minds);
+    // Continuum fork (card f3f7b030, tiles): a mind's OLDEST rows out of a unified pool and back, while her newer
+    // rows stay. save_below moves her cells at positions below pos (those she alone holds: a cell another sequence
+    // shares frees nothing and stays) into her attached storage and frees them; load_from brings back her rows out
+    // at positions >= pos, the newest of those out. A memory with an indexer rounds pos down to a whole pool. While
+    // rows of hers are out, llama_decode answers -1 for her before computing anything, a whole save answers
+    // stream_not_empty, and llama_persona_pool_fault names the positions [p0, p1) a step of hers needs in (false:
+    // all of her is in). Statuses as llama_persona_save / llama_persona_load.
+    LLAMA_API int32_t  llama_persona_pool_save_below(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, struct llama_persona * persona);
+    LLAMA_API int32_t  llama_persona_pool_load_from(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, struct llama_persona * persona);
+    LLAMA_API bool     llama_persona_pool_fault(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos * p0, llama_pos * p1);
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
     // Whether the KV device views her storage where it lies (a move by pointer), or copies through it.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);
