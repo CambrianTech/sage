@@ -372,9 +372,14 @@ static void run_cpu_takes_the_indexed_loss() {
     CHECK(ggml_backend_supports_op(cpu, ggml_cross_entropy_loss_weighted(ctx, logits, indexed, weights)));
     CHECK(ggml_backend_supports_op(cpu, ggml_cross_entropy_loss_back(ctx, grad, logits, one_hot)));
     CHECK(ggml_backend_supports_op(cpu, ggml_cross_entropy_loss_back(ctx, grad, logits, indexed)));
+    // a label layout the kernels assert against is refused here, where the scheduler can place it, never taken and
+    // aborted in the kernel: one-hot rows read through a transpose are not dense
+    ggml_tensor * strided = ggml_transpose(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 8));
+    CHECK(!ggml_backend_supports_op(cpu, ggml_cross_entropy_loss(ctx, logits, strided)));
+    CHECK(!ggml_backend_supports_op(cpu, ggml_cross_entropy_loss_back(ctx, grad, logits, strided)));
     ggml_free(ctx);
     ggml_backend_free(cpu);
-    printf("PASS the CPU backend takes the loss labelled by index, weighted or not, and its backward\n");
+    printf("PASS the CPU backend takes the loss labelled by index, weighted or not, and its backward; refuses strided labels\n");
 }
 
 static void run_out_prod_broadcast(ggml_type type, bool transpose) {
