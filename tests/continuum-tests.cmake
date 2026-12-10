@@ -82,6 +82,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
     )
     set_tests_properties(test-persona-pool-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # two minds of the pool hold a common head once (S5): taken by reference, her tail and steps equal prefilling it
+    # herself, and the donor's page-out leaves the head for her
+    llama_build(test-persona-pool-shared.cpp)
+    llama_test(
+        test-persona-pool-shared
+        NAME test-persona-pool-shared-hybrid
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
+    )
+    set_tests_properties(test-persona-pool-shared-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
     llama_test(
         test-persona-blocks
         NAME test-persona-blocks-hybrid
