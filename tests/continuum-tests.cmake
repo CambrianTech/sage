@@ -82,6 +82,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
     )
     set_tests_properties(test-persona-pool-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # what a pool mind's step costs against her own stream as her context deepens (a timing validator, run by hand
+    # with -m a model and -c a depth: no model the build generates is deep enough to tell)
+    llama_build(test-persona-pool-depth.cpp)
     # two minds of the pool hold a common head once (S5): taken by reference, her tail and steps equal prefilling it
     # herself, and the donor's page-out leaves the head for her
     llama_build(test-persona-pool-shared.cpp)

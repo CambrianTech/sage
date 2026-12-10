@@ -43,6 +43,7 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * rows,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         GGML_VSIMD_ARGS_T(uint)) {
@@ -179,8 +180,9 @@ kernel void kernel_flash_attn_ext_vec(
         // K/V row list of the current slice (ggml_flash_attn_ext_rows)
         // with kv_rows, the loop below runs over the mask columns (args.ne11) and the K/V cache rows
         // are read indirectly through the list. negative entries are padding, their mask is -INF
+        // with the sparse lists too, the loop runs over the finite mask columns and each column names its cache row
         device const int * rows_list = FC_flash_attn_ext_vec_has_rows ?
-            (device const int *) idx + (int64_t)(iq3%args.ne33)*args.ne11 : nullptr;
+            (device const int *) rows + (int64_t)(iq3%args.ne33)*args.ne_rows : nullptr;
 
         float slope = 1.0f;
 
@@ -247,7 +249,7 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
                     const short i = ii*NW + tiisg;
 
-                    spidx[i] = FC_flash_attn_ext_vec_has_rows ? rows_list[ic + i] : pidx[ic + i];
+                    spidx[i] = FC_flash_attn_ext_vec_has_sparse ? pidx[ic + i] : rows_list[ic + i];
                 }
                 vsimd_barrier(tiisg);
             }
@@ -322,7 +324,10 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                     if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
                         // the KV rows are gathered from the index list; -1 entries are padding
-                        const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+                        int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+                        if (FC_flash_attn_ext_vec_has_sparse && FC_flash_attn_ext_vec_has_rows && i11 >= 0) {
+                            i11 = rows_list[i11]; // a finite mask column to the cache row it names
+                        }
                         if (i11 >= 0) {
                             if (is_same<kd4_t, k4_t>::value) {
                                 device const k4_t * pk4s = (device const k4_t *) (k + i11*args.nb11) + tx;
@@ -466,7 +471,10 @@ kernel void kernel_flash_attn_ext_vec(
                 if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                         // the KV rows are gathered from the index list; -1 entries are padding
-                        const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+                        int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+                        if (FC_flash_attn_ext_vec_has_sparse && FC_flash_attn_ext_vec_has_rows && i11 >= 0) {
+                            i11 = rows_list[i11]; // a finite mask column to the cache row it names
+                        }
                         if (i11 >= 0) {
                             if (is_same<vd4_t, v4_t>::value) {
                                 device const v4_t * pv4 = (device const v4_t *) (v + i11*args.nb21);
