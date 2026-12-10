@@ -1,6 +1,6 @@
 // Continuum fork (card f3f7b030): minds as sequences of ONE unified KV pool, each attending to her own cells through
 // per-sequence row lists (ggml_flash_attn_ext_rows), against one stream per mind; and a mind paged out of the pool and
-// back in under pressure (llama-kv-cache-pool.cpp). -m a model.
+// back in under pressure (llama-kv-cache-pool.cpp). -m a model; -ctk/-ctv the type K and V are stored as.
 //
 // what this catches: a pool whose rows path reads another mind's cells (cells interleave here: three minds of
 // different prompt lengths take turns appending), a backend where the kv_rows probe fails (the pool is refused by
@@ -54,6 +54,13 @@ static llama_token greedy(const logits_t & l) {
     return (llama_token) (std::max_element(l.begin(), l.end()) - l.begin());
 }
 
+// the type every context here stores K and V as: -ctk/-ctv, so a node gates the pool at the cache type it serves.
+// A backend may give a pool and a stream different attention kernels for one type and the same for another (CUDA
+// sm120, 2026-12-10: f16 K/V through kv_rows steps on MMA_F16 where a stream steps on VEC, fattn.cu
+// ggml_cuda_get_best_fattn_kernel, and the logits part by 0.26; q8_0 takes VEC in both and is the same bytes)
+static ggml_type KV_TYPE_K = GGML_TYPE_F16;
+static ggml_type KV_TYPE_V = GGML_TYPE_F16;
+
 // one context of MINDS sequences: a pool (unified) or a stream each
 struct minds {
     llama_context *          ctx = nullptr;
@@ -70,6 +77,8 @@ struct minds {
         p.n_seq_max       = MINDS;
         p.kv_unified      = pool;
         p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        p.type_k          = KV_TYPE_K;
+        p.type_v          = KV_TYPE_V;
         ctx = llama_init_from_model(model, p);
         require(ctx != nullptr, pool ? "pool context" : "stream context");
         batch   = llama_batch_ext_init(ctx);
@@ -129,6 +138,11 @@ struct minds {
 // the pool against a stream each: every step's logits, 200 rotating and one batched step of all three
 static void pool_equals_streams(llama_model * model) {
     std::vector<logits_t> by[2];
+    // the pool run decodes the tokens the streams run chose: where the two layouts' kernels are not bitwise equal
+    // (CUDA: ~2e-6 on the tiny Qwen4, 2026-12-10), one flipped near-tie would otherwise send the runs down different
+    // tokens and every later step would compare unrelated logits
+    std::vector<llama_token> chose;
+    size_t forced = 0;
     int reused[2] = { 0, 0 };
     double step_ms[2] = { 0, 0 };
     bool kv_rows = false;
@@ -138,12 +152,21 @@ static void pool_equals_streams(llama_model * model) {
             kv_rows = m.ctx->get_cparams().fused_kv_rows;
             require(kv_rows, "the kv_rows probe failed on this backend: the pool would attend every mind's cells");
         }
+        auto follow = [&](int mind) {
+            if (pool == 0) {
+                chose.push_back(m.next[mind]);
+            } else {
+                m.next[mind] = chose[forced++];
+            }
+        };
         for (int i = 0; i < MINDS; ++i) {
             by[pool].push_back(m.prefill(i));
+            follow(i);
         }
         const int64_t t0 = ggml_time_us();
         for (int s = 0; s < STEPS; ++s) {
             by[pool].push_back(m.step(s % MINDS));
+            follow(s % MINDS);
         }
         step_ms[pool] = (ggml_time_us() - t0) / 1000.0 / STEPS;
         llama_batch_ext_clear(m.batch); // every mind in one step (the lane's batched decode)
@@ -159,13 +182,27 @@ static void pool_equals_streams(llama_model * model) {
     }
     size_t same = 0, same_token = 0;
     float  max_diff = 0.0f;
+    // by kind of step: the prefills, the rotating single steps, the one batched step
+    const char * const kinds[3] = { "prefill", "rotating", "batched" };
+    float  kind_diff[3] = { 0.0f, 0.0f, 0.0f };
+    long   first = -1;
     for (size_t i = 0; i < by[0].size(); ++i) {
-        same       += identical(by[0][i], by[1][i]);
+        const int kind = i < (size_t) MINDS ? 0 : i < (size_t) (MINDS + STEPS) ? 1 : 2;
+        const bool bytes = identical(by[0][i], by[1][i]);
+        same       += bytes;
         same_token += greedy(by[0][i]) == greedy(by[1][i]);
+        float diff = 0.0f;
         for (size_t j = 0; j < by[0][i].size(); ++j) {
-            max_diff = std::max(max_diff, std::fabs(by[0][i][j] - by[1][i][j]));
+            diff = std::max(diff, std::fabs(by[0][i][j] - by[1][i][j]));
         }
+        if (!bytes && first < 0) {
+            first = (long) i;
+            fprintf(stderr, "test-persona-pool: first mismatch at step %zu (%s): max|diff|=%g\n", i, kinds[kind], diff);
+        }
+        kind_diff[kind] = std::max(kind_diff[kind], diff);
+        max_diff        = std::max(max_diff, diff);
     }
+    fprintf(stderr, "test-persona-pool: max|diff| by kind: prefill %g, rotating %g, batched %g\n", kind_diff[0], kind_diff[1], kind_diff[2]);
     const size_t n = by[1].size();
     fprintf(stderr, "test-persona-pool: kv_rows probe: pool=%s\n", kv_rows ? "enabled" : "not supported");
     fprintf(stderr, "test-persona-pool: %zu steps (%d prefills, %d rotating, %d in one batch): byte-identical=%zu same-token=%zu max|diff|=%g\n",
@@ -670,6 +707,10 @@ int main(int argc, char ** argv) {
     mp.n_gpu_layers = params.n_gpu_layers;
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mp);
     require(model != nullptr, "model");
+
+    KV_TYPE_K = params.cache_type_k;
+    KV_TYPE_V = params.cache_type_v;
+    fprintf(stderr, "test-persona-pool: K as %s, V as %s\n", ggml_type_name(KV_TYPE_K), ggml_type_name(KV_TYPE_V));
 
     pool_equals_streams(model);
     paged_equals_resident(model, false);
