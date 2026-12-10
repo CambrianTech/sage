@@ -259,7 +259,26 @@ static void run(int32_t opt_period, bool test_residency_gate = false, bool refus
 // is SGD on (0.5 + 0.25 + 3 + 1) * x. Each graph's x is a GRAD leaf, whose gradient (the
 // weight times w, plus 3 w in the second) must read back after its eval; a following period
 // starts from zero.
-static void run_manual(bool abandon_first_chunk = false) {
+// The learner's state as ggml_opt_state_write gives it, or empty when the write is refused.
+static std::vector<uint8_t> saved_state(ggml_opt_context_t opt_ctx) {
+    std::vector<uint8_t> bytes;
+    FILE * file = tmpfile();
+    CHECK(file);
+    if (ggml_opt_state_write(opt_ctx, file, "revoked-reply")) {
+        bytes.resize((size_t) ftell(file));
+        rewind(file);
+        CHECK(fread(bytes.data(), 1, bytes.size(), file) == bytes.size());
+    }
+    fclose(file);
+    return bytes;
+}
+
+// revoke_after_commit, what this catches (the 5090, 2026-12-10 22:48Z, two seats refused their save after one learned
+// step each): a completed update that can no longer be saved once a later reply accumulated a gradient and was
+// revoked. After the first period's step her state is written; the second period's first graph only accumulates and
+// is revoked (ggml_opt_reset, gradients only); her state must then write again, and the period after it steps as from a
+// clean optimizer.
+static void run_manual(bool abandon_first_chunk = false, bool revoke_after_commit = false) {
     // by type, not ggml_backend_cpu_init: in a dynamically loaded backend build (CI) the CPU
     // backend is its own library
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -283,6 +302,7 @@ static void run_manual(bool abandon_first_chunk = false) {
     // cross-entropy over 2 classes of logits [w x, 0] with label class 0:
     // dCE/dlogit0 = softmax0 - 1, so d/dw = (s0 - 1) x and d/dx = (s0 - 1) w
     const float scales[3] = { 0.5f, 0.25f, 1.0f };
+    std::vector<uint8_t> committed;
     for (int period = 0; period < 2; ++period) {
         float expected_grad_w = 0.0f;
         for (int k = 0; k < 3; ++k) {
@@ -329,6 +349,17 @@ static void run_manual(bool abandon_first_chunk = false) {
             if (abandon_first_chunk && period == 0 && k == 0) {
                 ggml_opt_reset(opt_ctx, false);
                 expected_grad_w = 0.0f;
+            }
+            if (revoke_after_commit && period == 0 && k == 2) {
+                committed = saved_state(opt_ctx);
+                CHECK(!committed.empty() && "a completed update is savable");
+            }
+            if (revoke_after_commit && period == 1 && k == 0) {
+                CHECK(saved_state(opt_ctx).empty() && "a gradient accumulated past the update is not a state to save");
+                ggml_opt_reset(opt_ctx, false);
+                expected_grad_w = 0.0f;
+                // the same state but for her spent gradient, which the write holds and the next period zeroes
+                CHECK(saved_state(opt_ctx).size() == committed.size() && "revoking the reply leaves her last update savable");
             }
             ggml_free(ctx_compute);
 
@@ -909,6 +940,7 @@ int main() {
     run(1, false, false, true, 0, false, false, true);
     run_manual();
     run_manual(true);
+    run_manual(false, true);
     run_refuses_graph_without_backward();
     run_refuses_graph_without_backward(true);
     run_trains_through_broadcast_divisor();

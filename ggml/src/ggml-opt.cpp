@@ -101,6 +101,10 @@ struct ggml_opt_context {
     struct ggml_tensor * next_extra_loss = nullptr;
     bool                 period_fresh    = true; // the next backward starts a period (zeroed gradients)
     bool                 checkpoint_ready = false;
+    // Continuum: an optimizer update has completed (or a learned state was restored) and nothing since has changed
+    // the parameters or the optimizer's moments. Gradient-only graphs and a gradient reset leave it standing: they
+    // touch only gradients, so the state at the last update is still the state.
+    bool                 checkpoint_committed = false;
     bool                 evaluation_attempted = false;
     bool                 restore_pending = false;
     bool                 restore_preparation_failed = false;
@@ -1106,7 +1110,12 @@ void ggml_opt_visit_owned_buffers(ggml_opt_context_t opt_ctx, ggml_opt_buffer_ca
 
 void ggml_opt_reset(ggml_opt_context_t opt_ctx, bool optimizer) {
     GGML_ASSERT(!opt_ctx->allocation_pending && !ggml_backend_sched_graph_pending(opt_ctx->backend_sched));
-    opt_ctx->checkpoint_ready = false;
+    // Continuum: clearing accumulated gradients returns her to her last completed update, which is still savable.
+    // (The 5090, 2026-12-10 22:48Z: two seats refused shadow_state_write after one learned step each, then a tiled
+    // reply was revoked: its gradient-only graphs and this reset had each cleared the flag, so a committed step
+    // could not be saved.) An optimizer reset is no learned state.
+    opt_ctx->checkpoint_committed = opt_ctx->checkpoint_committed && !optimizer;
+    opt_ctx->checkpoint_ready = opt_ctx->checkpoint_committed && opt_ctx->checkpoint_trusted;
     if (optimizer) {
         ggml_graph_reset(opt_ctx->gb_opt);
         opt_ctx->iter = 1;
@@ -1374,6 +1383,7 @@ bool ggml_opt_state_apply(ggml_opt_context_t ctx, ggml_opt_state * state) {
     ctx->period_fresh = true;
     ctx->checkpoint_trusted = true;
     ctx->checkpoint_ready = !state->initial;
+    ctx->checkpoint_committed = !state->initial;
     ctx->restore_pending = false;
     return true;
 }
@@ -2119,6 +2129,7 @@ enum ggml_status ggml_opt_eval_step(ggml_opt_context_t opt_ctx, ggml_opt_result_
     if (status == GGML_STATUS_SUCCESS && !graph_complete) { return status; }
     opt_ctx->checkpoint_trusted &= status == GGML_STATUS_SUCCESS;
     opt_ctx->checkpoint_ready = opt_ctx->checkpoint_trusted && opt_ctx->allocated_graph == opt_ctx->gb_opt;
+    opt_ctx->checkpoint_committed = opt_ctx->checkpoint_trusted && (opt_ctx->checkpoint_committed || opt_ctx->checkpoint_ready);
     if (status != GGML_STATUS_SUCCESS) {
         // the step's gradients (and the optimizer update inside this graph) were computed on
         // memory the backend says it did not have: the run must stop, never continue on them
