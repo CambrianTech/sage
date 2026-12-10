@@ -240,12 +240,10 @@ static void paged_equals_resident(llama_model * model, bool stored) {
                 "rows of nothing, or of more than the pool, are not a mind's");
         require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives a mind her window");
         storage = llama_persona_storage_bytes(m.ctx);
-        if (on_a_stream == 0) { // this memory has no storage a caller can own (an indexer beside the KV)
-            require(storage == 0, "no storage on a stream each, none in the pool");
-            fprintf(stderr, "test-persona-pool: paged into her storage: this memory has none\n");
-            return;
-        }
-        require(storage == on_a_stream, "one mind's storage in the pool is her storage on a stream of her own");
+        require(storage > 0, "in a pool every memory gives a mind storage her owner holds");
+        if (on_a_stream > 0) {
+            require(storage == on_a_stream, "one mind's storage in the pool is her storage on a stream of her own");
+        } // else: a memory with an indexer has storage only in a pool (her keys follow her attention and recurrent rows)
         const size_t page = 1u << 16;
         mem_a.resize(storage + 2 * page);
         void * base = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(mem_a.data()) + page - 1) & ~(uintptr_t) (page - 1));
@@ -381,10 +379,9 @@ static void grows_past_the_reserve(llama_model * model) {
         std::mt19937 rng(4242);
         std::uniform_int_distribution<int> pick(10, m.n_vocab - 1);
         if (when == before) {
-            require(!llama_persona_pool_set_minds(m.ctx, 1), "minds a step are said after a mind's rows");
-            require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives her window before her prompt");
             require(!llama_persona_pool_set_minds(m.ctx, 0) && !llama_persona_pool_set_minds(m.ctx, MINDS + 1), "no such number of minds");
-            require(llama_persona_pool_set_minds(m.ctx, 1), "one mind a step");
+            require(llama_persona_pool_set_minds(m.ctx, 1), "one mind a step, said before the rows so they are reserved at that width");
+            require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives her window before her prompt");
             // two minds in one batch: refused before anything is computed, and nothing of either is written
             llama_batch_ext_clear(m.batch);
             m.add(A, 11, true);

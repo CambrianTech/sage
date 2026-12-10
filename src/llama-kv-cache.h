@@ -202,6 +202,7 @@ public:
     // the row lists' width the worst-case graph is reserved at: `full` unless this is a pool whose owner said a mind's rows
     uint32_t persona_pool_reserve_rows(uint32_t full) const;
     uint32_t persona_pool_rows() const override { return persona_rows; }
+    bool persona_pooled() const override { return persona_pool(); }
     llama_persona_move persona_pool_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const;
     void persona_pool_commit_save(llama_seq_id seq_id, llama_persona_blocks & out);
     llama_persona_move persona_pool_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,

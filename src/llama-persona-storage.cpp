@@ -143,15 +143,16 @@ bool llama_kv_cache::persona_storage_viewable() const {
 // Her storage built over `base..base+bytes`, memory the caller owns (her mapped file, UNIFIED-PAGING.md "One kind of
 // block"), on every device: viewed where the device wraps host memory, her rows' home that moves copy through elsewhere.
 llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
-    if (blocks.kv.storage.held()) {
+    auto & part = llama_kv_part_of(blocks, persona_part); // her attention rows, or her indexer keys (this cache's part)
+    if (part.storage.held()) {
         return llama_persona_move::stream_not_empty; // she already holds storage: attach once, before her first move
     }
     llama_persona_tensors built;
     const storage_shape shape(persona_slot_tensors(), persona_pool(), persona_rows);
     const llama_persona_move attached = llama_persona_view::attach(shape.t, base, bytes, persona_by_pointer(), built);
     if (attached == llama_persona_move::done) {
-        blocks.kv.storage = split(std::move(built));
-        blocks.kv.storage.attached_bytes = llama_persona_view::bytes(shape.t);
+        part.storage = split(std::move(built));
+        part.storage.attached_bytes = llama_persona_view::bytes(shape.t);
     }
     return attached;
 }

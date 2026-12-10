@@ -101,6 +101,7 @@ public:
     uint32_t persona_pool_free_cells() const override { return mem_attn->persona_pool_free_cells(); }
     bool persona_pool_set_rows(uint32_t rows) override { return mem_attn->persona_pool_set_rows(rows); }
     uint32_t persona_pool_rows() const override { return mem_attn->persona_pool_rows(); }
+    bool persona_pooled() const override { return mem_attn->persona_pooled(); }
     bool persona_storage_viewable() const override;
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
     llama_persona_move persona_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,

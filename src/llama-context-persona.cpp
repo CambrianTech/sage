@@ -341,10 +341,12 @@ bool llama_context::persona_pool_set_rows(uint32_t rows) {
 // each at her full rows: on Metal with a Q4_0 pool of 4 x 262,144 that is 20,488 MiB of compute against a stream's
 // 3,218, and 6,658 at one mind a step (Fable, the M5, 2026-12-10 17:36Z). How many minds step together is the
 // lane's choice by its cost model, so its owner says it here and says it again when it changes; more than before
-// retakes the reserve before this returns, as for rows.
+// retakes the reserve before this returns, as for rows. A reserve never shrinks, so the owner says the minds BEFORE
+// the rows at a start (the reserve is one pad of rows then, and the rows' retake is taken at this width): said after,
+// the rows were already reserved for every sequence (Fable, the M5, 17:58Z: 5,307 MiB either way, 2,997 said first).
 bool llama_context::persona_pool_set_minds(uint32_t minds) {
-    if (!memory || memory->persona_pool_rows() == 0 || minds == 0 || minds > cparams.n_seq_max) {
-        return false; // not a pool whose owner has said a mind's rows, or no such number of minds
+    if (!memory || !memory->persona_pooled() || minds == 0 || minds > cparams.n_seq_max) {
+        return false; // not a pool, or no such number of minds
     }
     const uint32_t before = persona_pool_reserve_seqs();
     persona_pool_minds = minds;
