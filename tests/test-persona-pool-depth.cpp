@@ -55,6 +55,11 @@ static reading read(llama_model * model, bool pool, int depth, int n_batch, ggml
     p.type_v          = type_v;
     llama_context * ctx = llama_init_from_model(model, p);
     require(ctx != nullptr, pool ? "pool context" : "stream context");
+    if (pool && !getenv("POOL_DEPTH_ROWS_UNSAID")) {
+        // her rows, said as a pool's owner says them: unsaid, the worst-case graph is one pad and every ubatch that
+        // deepens her past it retakes the reserve, which a serving context never does
+        require(llama_persona_pool_set_rows(ctx, p.n_ctx / 2), "a mind's rows");
+    }
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
