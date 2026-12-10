@@ -228,6 +228,10 @@ struct llama_memory_i {
     virtual size_t persona_storage_bytes() const { return 0; }
     // Continuum fork (card f3f7b030): cells of a unified pool no sequence holds; 0 for a memory that is not one
     virtual uint32_t persona_pool_free_cells() const { return 0; }
+    // Continuum fork (card f3f7b030): the rows a mind's storage holds in a unified pool, set by the owner of the
+    // node's memory and changed whenever it decides; false for a memory that is not a pool, or rows outside it
+    virtual bool persona_pool_set_rows(uint32_t rows) { (void) rows; return false; }
+    virtual uint32_t persona_pool_rows() const { return 0; }
     virtual bool persona_storage_viewable() const { return false; }
     virtual llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
         (void) blocks; (void) base; (void) bytes;

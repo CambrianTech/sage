@@ -177,8 +177,10 @@ static void pool_equals_streams(llama_model * model) {
     require(reused[1] > 0, "the pool reuses its graph across minds' steps");
 }
 
-// a mind paged out of the pool and back in, against the same mind never paged
-static void paged_equals_resident(llama_model * model) {
+// a mind paged out of the pool and back in, against the same mind never paged. `stored`: her rows page into storage
+// this test owns (the block layer's role: her mapped file), sized by the rows the pool's owner gives a mind, so one
+// mind's storage in the pool is what it is on a stream of her own and not the pool's whole width.
+static void paged_equals_resident(llama_model * model, bool stored) {
     constexpr int A = 0, B = 1, C = 2;
     constexpr int WARM = 30, AFTER = 50, OTHERS = 30;
     const llama_persona_identity who_a { 0xA, 1 };
@@ -225,6 +227,34 @@ static void paged_equals_resident(llama_model * model) {
     // A pages out; B and C write into the cells she freed, so her page-in finds them fragmented
     llama_persona_blocks a;
     require_move((int32_t) m.ctx->persona_prepare(a), llama_persona_move::done, "prepare A");
+    std::vector<uint8_t> mem_a;
+    size_t storage = 0;
+    if (stored) {
+        size_t on_a_stream = 0;
+        {
+            minds each(model, false);
+            on_a_stream = llama_persona_storage_bytes(each.ctx);
+        }
+        require(llama_persona_storage_bytes(m.ctx) == 0, "a pool has no storage until its owner says a mind's rows");
+        require(!llama_persona_pool_set_rows(m.ctx, 0) && !llama_persona_pool_set_rows(m.ctx, WINDOW * MINDS + 1),
+                "rows of nothing, or of more than the pool, are not a mind's");
+        require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives a mind her window");
+        storage = llama_persona_storage_bytes(m.ctx);
+        if (on_a_stream == 0) { // this memory has no storage a caller can own (an indexer beside the KV)
+            require(storage == 0, "no storage on a stream each, none in the pool");
+            fprintf(stderr, "test-persona-pool: paged into her storage: this memory has none\n");
+            return;
+        }
+        require(storage == on_a_stream, "one mind's storage in the pool is her storage on a stream of her own");
+        const size_t page = 1u << 16;
+        mem_a.resize(storage + 2 * page);
+        void * base = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(mem_a.data()) + page - 1) & ~(uintptr_t) (page - 1));
+        require_move((int32_t) llama_get_memory(m.ctx)->persona_attach_storage(a, base, storage + page), llama_persona_move::done,
+                     "her storage attached");
+        // the owner changes what it gives: her storage keeps the rows it was built with
+        require(llama_persona_pool_set_rows(m.ctx, WINDOW / 2) && llama_persona_storage_bytes(m.ctx) < storage,
+                "a smaller allowance is a smaller storage for the next mind");
+    }
     require_move((int32_t) m.ctx->persona_save(A, a, who_a), llama_persona_move::done, "A pages out");
     const uint64_t out_bytes = a.moved.kv;
     require(llama_memory_seq_pos_max(llama_get_memory(m.ctx), A) < 0, "A holds nothing in the pool once paged out");
@@ -251,9 +281,10 @@ static void paged_equals_resident(llama_model * model) {
     const logits_t b_again = m.step_at(B, at_b, tok_b);
     const bool b_rewound = identical(b_again, b_first);
 
-    fprintf(stderr, "test-persona-pool: paged: out %llu bytes, in %llu bytes; her next %d steps byte-identical=%zu of %d; "
+    fprintf(stderr, "test-persona-pool: paged%s: her storage %zu bytes; out %llu bytes, in %llu bytes; her next %d steps byte-identical=%zu of %d; "
             "rewind to a pre-page checkpoint byte-identical=%d; B's checkpoint after A's rewind byte-identical=%d\n",
-            (unsigned long long) out_bytes, (unsigned long long) in_bytes, AFTER, same, AFTER, (int) a_rewound, (int) b_rewound);
+            stored ? " into her storage" : "", storage, (unsigned long long) out_bytes, (unsigned long long) in_bytes, AFTER, same, AFTER,
+            (int) a_rewound, (int) b_rewound);
     require(out_bytes > 0 && in_bytes == out_bytes, "a page moves her rows out and the same rows back");
     require(same == (size_t) AFTER, "her steps after a page-in equal never having left");
     require(a_rewound, "her rewind after a page restores her without a prefill");
@@ -423,7 +454,8 @@ int main(int argc, char ** argv) {
     require(model != nullptr, "model");
 
     pool_equals_streams(model);
-    paged_equals_resident(model);
+    paged_equals_resident(model, false);
+    paged_equals_resident(model, true);
     paged_image_equals_resident(model);
     pressure_and_repeated_pages(model);
 

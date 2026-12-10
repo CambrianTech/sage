@@ -1067,6 +1067,13 @@ extern "C" {
     // sequences each have their own stream). Its owner reads this before a load, pages another mind out when her rows
     // need more, and so never issues a load that would answer LLAMA_PERSONA_STATUS_NO_FREE_CELL.
     LLAMA_API uint32_t llama_persona_pool_free_cells(const struct llama_context * ctx);
+    // Continuum fork (card f3f7b030): the rows one mind's storage holds in a unified pool. A pool's stream is every
+    // mind's cells together, so its width is not a mind's; the owner of the node's memory sets this from what each
+    // mind needs and the node has now, and sets it again whenever that changes. llama_persona_storage_bytes and
+    // llama_persona_storage_attach read it; a storage already attached keeps the rows it was built with. Until it is
+    // set a pool has no storage (storage_bytes 0). false: not a pool, or rows is 0 or more than the pool's cells.
+    LLAMA_API bool     llama_persona_pool_set_rows(struct llama_context * ctx, uint32_t rows);
+    LLAMA_API uint32_t llama_persona_pool_rows(const struct llama_context * ctx);
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
     // Whether the KV device views her storage where it lies (a move by pointer), or copies through it.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);

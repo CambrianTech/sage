@@ -310,6 +310,16 @@ uint32_t llama_persona_pool_free_cells(const llama_context * ctx) {
     return memory ? memory->persona_pool_free_cells() : 0;
 }
 
+bool llama_persona_pool_set_rows(llama_context * ctx, uint32_t rows) {
+    const llama_memory_t memory = llama_get_memory(ctx);
+    return memory ? memory->persona_pool_set_rows(rows) : false;
+}
+
+uint32_t llama_persona_pool_rows(const llama_context * ctx) {
+    const llama_memory_t memory = llama_get_memory(ctx);
+    return memory ? memory->persona_pool_rows() : 0;
+}
+
 int32_t llama_persona_storage_attach(llama_context * ctx, llama_persona * persona, void * base, size_t bytes) {
     const llama_memory_t memory = llama_get_memory(ctx);
     if (memory == nullptr) {

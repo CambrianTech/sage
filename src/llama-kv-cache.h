@@ -198,6 +198,8 @@ public:
     // one stream holds every sequence (a unified pool, card f3f7b030): a mind pages in and out (llama-kv-cache-pool.cpp)
     bool persona_pool() const;
     uint32_t persona_pool_free_cells() const override;
+    bool persona_pool_set_rows(uint32_t rows) override;
+    uint32_t persona_pool_rows() const override { return persona_rows; }
     llama_persona_move persona_pool_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const;
     void persona_pool_commit_save(llama_seq_id seq_id, llama_persona_blocks & out);
     llama_persona_move persona_pool_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,
@@ -209,6 +211,8 @@ public:
     std::vector<ggml_tensor *> persona_tensors() const;
     // one stream's slot of each, the shape a mind's storage takes at any stream count
     std::vector<ggml_tensor *> persona_slot_tensors() const;
+    // the rows a mind's storage holds in a pool (llama-kv-cache-pool.cpp); 0 until its owner sets it: no storage
+    uint32_t persona_rows = 0;
     // the stream views a mind's storage (nullptr: its own memory); a mind's storage never changes hands
     void persona_view(llama_kv_storage * storage);
     // zero what the stream reads now (its own buffers or a mind's), never a parked mind's storage

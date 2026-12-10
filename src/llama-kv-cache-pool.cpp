@@ -17,6 +17,17 @@ uint32_t llama_kv_cache::persona_pool_free_cells() const {
     return persona_pool() ? v_cells[0].size() - v_cells[0].get_used() : 0;
 }
 
+// The rows one mind's storage holds in the pool: a stream's width says nothing of a mind here (the stream is every
+// mind), so the owner of the node's memory says it, and says it again whenever what the node can give changes. A
+// storage already attached keeps the rows it was built with: her own storage is the record of what she was given.
+bool llama_kv_cache::persona_pool_set_rows(uint32_t rows) {
+    if (!persona_pool() || rows == 0 || rows > v_cells[0].size()) {
+        return false;
+    }
+    persona_rows = rows;
+    return true;
+}
+
 namespace {
 // her cells in the pool in the order she attends to them: (position, cell), her sorted index. Positions repeat (an
 // image's cells share one position under M-RoPE), so an order by position alone would let a page reorder them and
