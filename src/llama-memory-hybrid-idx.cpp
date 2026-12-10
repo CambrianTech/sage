@@ -774,7 +774,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, bool by_rows) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -848,8 +848,21 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
-    // padding and absent cells point at the n_kv sentinel row, one past the live cells
-    const int32_t sentinel = (int32_t) n_kv;
+    // Continuum fork (card 745d1ea3): where the attention reads her rows, the selection addresses them: a member or
+    // tail cell is written as its row in her kv_rows list (llama_kv_row_map, the one translation), never as a cell
+    // of the whole cache. new_pool_idxs, new_pool_rep and pool_cells stay cells: they read and write the indexer cache.
+    const llama_kv_row_map rows = by_rows ? get_attn()->kv_row_map(*ubatch) : llama_kv_row_map();
+    GGML_ASSERT(!by_rows || rows.n_rows > 0);
+
+    // padding and absent cells point at the sentinel row, one past the live cells (or her rows)
+    const int32_t sentinel = by_rows ? (int32_t) rows.n_rows : (int32_t) n_kv;
+    auto sel_idx = [&](llama_seq_id s, uint32_t cell) -> int32_t {
+        if (!by_rows) {
+            return (int32_t) cell;
+        }
+        const int32_t row = rows.of(s, cell);
+        return row < 0 ? sentinel : row; // a cell her list does not hold is not attended
+    };
 
     float *  gm    = nullptr;
     uint32_t n_sel = 0;
@@ -926,7 +939,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             pcell[ip] = (int32_t) gcell(sq, rep);
             for (uint32_t k = 0; k < kpool; ++k) {
-                pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
+                pidx[(size_t) ip*kpool + k] = sel_idx(s, sq.cells[j + k].second);
             }
 
             pool_end.push_back(sq.cells[j + kpool - 1].first);
@@ -1008,13 +1021,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             bool    real = false;
             if (k < n_tail && by_order) {
                 const uint32_t c = sq.cells[rank[i] - k].second;
-                cell = (int32_t) c;
+                cell = sel_idx(s, c);
                 real = true;
             } else if (k < n_tail) {
                 const llama_pos pt = p - (llama_pos) k;
                 auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
                 if (it != sq.cells.end() && it->first == pt) {
-                    cell = (int32_t) it->second;
+                    cell = sel_idx(s, it->second);
                     real = true;
                 }
             }

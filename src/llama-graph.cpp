@@ -75,7 +75,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && !(cparams.training && cparams.walk_active) ? mctx->get_n_kv_rows() : 0; // Continuum: the walk attends over its window's plain mask; a lesson riding a decode reads her rows as serving does
+    const uint32_t n_kv_rows = llm_graph_n_kv_rows(cparams, mctx);
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -112,7 +112,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && !(cparams.training && cparams.walk_active) ? mctx->get_n_kv_rows() : 0; // Continuum: the walk attends over its window's plain mask; a lesson riding a decode reads her rows as serving does
+    const uint32_t n_kv_rows = llm_graph_n_kv_rows(cparams, mctx);
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -430,6 +430,11 @@ bool llm_graph_input_moe_ids::can_reuse(const llm_graph_params & params) {
     res &= ids->ne[1] == params.ubatch.n_tokens;
 
     return res;
+}
+
+uint32_t llm_graph_n_kv_rows(const llama_cparams & cparams, const llama_kv_cache_context * mctx) {
+    // Continuum: the walk attends over its window's plain mask; a lesson riding a decode attends through serving's rows
+    return cparams.fused_kv_rows && !(cparams.training && cparams.walk_active) ? mctx->get_n_kv_rows() : 0;
 }
 
 bool llm_graph_pools_spans(const llama_cparams & cparams) {
@@ -758,7 +763,8 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_attn_kv::set_masks(const llama_kv_cache_context * mctx, const llama_ubatch * ubatch) const {
     // the mask is left unallocated when the graph only stores K/V without attending
     // (e.g. DFlash's KV-injection pass), or when all attention layers have their own (qwen4exp QSA, glm5-next DSA)
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    // Continuum fork (card 745d1ea3): or her kv_rows alone, when every attending layer brings its own mask (QSA)
+    if ((self_attn_mask.raw && self_attn_mask.raw->buffer) || (self_attn_mask.rows && self_attn_mask.rows->buffer)) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
     if (self_attn_mask_back.raw && self_attn_mask_back.raw->buffer) { // Continuum: a lesson's backward through kv_rows

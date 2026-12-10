@@ -74,6 +74,21 @@ struct llama_kv_rows_slice {
     llama_pos p_min = -1;
 };
 
+// Continuum fork (card 745d1ea3): where each cell sits in the kv_rows lists of one ubatch, the inverse of
+// get_seq_cells. The one translation from a cell to a row: whatever is written in row space reads it.
+struct llama_kv_row_map {
+    uint32_t n_rows   = 0; // 0: this ubatch does not attend by rows
+    uint32_t n_slices = 0;
+    uint32_t n_cells  = 0;
+    std::vector<int32_t> row;          // [n_slices*n_cells]: her row, -1 for a cell her slice's list does not hold
+    std::vector<int32_t> slice_of_seq; // the slice whose list holds the sequence's cells, -1 for one not in the ubatch
+
+    int32_t of(llama_seq_id seq, uint32_t cell) const {
+        const int32_t s = slice_of_seq[seq];
+        return s < 0 ? -1 : row[(size_t) s*n_cells + cell];
+    }
+};
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {

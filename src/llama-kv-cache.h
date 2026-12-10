@@ -262,6 +262,8 @@ public:
 
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
+    // Continuum fork (card 745d1ea3): the inverse of the kv_rows lists set_input_attn_mask writes for `ubatch`
+    llama_kv_row_map kv_row_map(const llama_ubatch & ubatch, uint32_t n_rows) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, ggml_tensor * written = nullptr) const;
@@ -503,6 +505,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    llama_kv_row_map kv_row_map(const llama_ubatch & ubatch) const; // Continuum fork (card 745d1ea3): of the ubatch being set
     uint32_t get_lesson_view_end() const; // Continuum: llama-kv-cache-lesson.cpp
 
     ggml_type type_k() const;

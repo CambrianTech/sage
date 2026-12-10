@@ -1457,6 +1457,38 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
+// Continuum fork (card 745d1ea3): built from the same lists set_input_attn_mask writes, so a row here is her row
+// there. One pass over the lists per ubatch.
+llama_kv_row_map llama_kv_cache::kv_row_map(const llama_ubatch & ubatch, uint32_t n_rows) const {
+    llama_kv_row_map map;
+    if (n_rows == 0 || n_stream != 1) {
+        return map;
+    }
+    const uint32_t n_slices = get_n_kv_slices(ubatch);
+    const auto     slices   = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+
+    std::vector<int32_t> lists((size_t) n_rows*n_slices);
+    v_cells[0].get_seq_cells(slices, lists.data(), n_rows);
+
+    map.n_rows   = n_rows;
+    map.n_slices = n_slices;
+    map.n_cells  = get_size();
+    map.row.assign((size_t) n_slices*map.n_cells, -1);
+    map.slice_of_seq.assign(LLAMA_MAX_SEQ, -1);
+    for (uint32_t s = 0; s < n_slices; ++s) {
+        for (const llama_seq_id seq_id : slices[s].seq_ids) {
+            map.slice_of_seq[seq_id] = (int32_t) s;
+        }
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            const int32_t cell = lists[(size_t) s*n_rows + r];
+            if (cell >= 0) {
+                map.row[(size_t) s*map.n_cells + cell] = (int32_t) r;
+            }
+        }
+    }
+    return map;
+}
+
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, ggml_tensor * written) const {
     const int32_t ikv = map_layer_ids.at(il);
 
@@ -3260,6 +3292,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+llama_kv_row_map llama_kv_cache_context::kv_row_map(const llama_ubatch & ubatch) const {
+    return kv->kv_row_map(ubatch, n_kv_rows);
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

@@ -291,6 +291,9 @@ public:
 
 // true if the context pools spans instead of sequences
 bool llm_graph_pools_spans(const llama_cparams & cparams);
+// Continuum fork (card 745d1ea3): the width of her kv_rows lists when this graph attends by rows, else 0. The walk
+// attends over its window's plain mask. One owner: the dense mask and the sparse selection both ask here.
+uint32_t llm_graph_n_kv_rows(const llama_cparams & cparams, const llama_kv_cache_context * mctx);
 
 // number of pooled rows, fixed when pooling spans to avoid a realloc
 int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch);
