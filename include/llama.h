@@ -1071,7 +1071,8 @@ extern "C" {
     // mind's cells together, so its width is not a mind's; the owner of the node's memory sets this from what each
     // mind needs and the node has now, and sets it again whenever that changes. llama_persona_storage_bytes and
     // llama_persona_storage_attach read it; a storage already attached keeps the rows it was built with. Until it is
-    // set a pool has no storage (storage_bytes 0). false: not a pool, or rows is 0 or more than the pool's cells.
+    // set a pool has no storage (storage_bytes 0). More rows than before retakes the worst-case graph reserve
+    // before this returns. false: not a pool, rows is 0 or more than the pool's cells, or that reserve did not fit.
     LLAMA_API bool     llama_persona_pool_set_rows(struct llama_context * ctx, uint32_t rows);
     LLAMA_API uint32_t llama_persona_pool_rows(const struct llama_context * ctx);
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);

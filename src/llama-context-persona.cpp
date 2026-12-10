@@ -315,7 +315,9 @@ bool llama_persona_pool_set_rows(llama_context * ctx, uint32_t rows) {
 }
 
 // The worst-case graph is reserved at a mind's rows (llama_kv_cache::persona_pool_reserve_rows), so more rows than
-// it was last reserved for retakes it at the next decode; fewer needs nothing (the reserve is an upper bound).
+// it was last reserved for retakes it here, before this returns: what the context holds is then true for whoever
+// reads memory next (an admission check), not only after a first decode. Fewer needs nothing (an upper bound).
+// false with the rows kept when the retake could not be allocated: the next decode tries again and says why.
 bool llama_context::persona_pool_set_rows(uint32_t rows) {
     if (!memory) {
         return false;
@@ -325,6 +327,13 @@ bool llama_context::persona_pool_set_rows(uint32_t rows) {
         return false;
     }
     sched_need_reserve = sched_need_reserve || rows > before;
+    try {
+        sched_reserve();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: the reserve at %u rows was not taken: %s\n", __func__, rows, err.what());
+        sched_need_reserve = true;
+        return false;
+    }
     return true;
 }
 
