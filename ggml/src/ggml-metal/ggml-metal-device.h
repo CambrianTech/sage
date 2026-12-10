@@ -330,6 +330,7 @@ struct ggml_metal_device_props {
     bool use_residency_sets;
     bool use_shared_buffers;
     bool is_integrated;   // a low-power GPU beside a discrete one: used only when chosen, or when nothing else is there
+    bool drives_display;  // a display is attached to it (Continuum fork: ggml-metal-pace.h)
 
     enum ggml_metal_device_id device_id;
     int gpu_family;

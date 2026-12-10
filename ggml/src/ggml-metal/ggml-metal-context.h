@@ -33,6 +33,9 @@ ggml_metal_event_t ggml_metal_get_ev_cpy(ggml_metal_t ctx);
 
 void ggml_metal_set_n_cb            (ggml_metal_t ctx, int n_cb);
 void ggml_metal_set_abort_callback  (ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data);
+// Continuum fork: on a paced device (ggml-metal-pace.h) the tokens a micro-batch takes, one tile column of the
+// matrix-matrix kernel (ggml_metal_continuum_tile_columns); 0 on any other device
+int64_t ggml_metal_paced_columns     (ggml_metal_t ctx);
 
 bool ggml_metal_supports_family     (ggml_metal_t ctx, int family);
 void ggml_metal_capture_next_compute(ggml_metal_t ctx);

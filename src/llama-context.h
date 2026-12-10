@@ -370,6 +370,13 @@ struct llama_context {
     bool opt_learn_tile(uint32_t tile);
     bool opt_tiles_past_ubatch();
     bool opt_tiles_admit(const llama_token * labels, int32_t n);
+    // Continuum: the micro-batch a serving decode splits at, bounded by a backend that sizes its kernels
+    // (llama-context-paced.cpp); n_ubatch for a decode that trains or reads in one pass
+    uint32_t n_ubatch_paced(bool output_all);
+    uint32_t paced_ubatch();
+    uint32_t n_ubatch_reserved(); // the tokens the scheduler's graph memory is reserved for
+    bool     paced_resolved = false;
+    uint32_t paced_columns  = 0; // the smallest a backend asked for, 0 when none bounds its kernels
     llama_opt_learn_status opt_tiles_step();
     bool opt_tiles_unit(opt_tiles & tiles);
     llama_opt_learn_unit opt_last_unit = {0, 0}; // the last tiled step's work (llama_opt_learn_last_unit)

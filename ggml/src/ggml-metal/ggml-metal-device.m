@@ -135,6 +135,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(MUL_MV,          mul_mv)         \
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
+    X(MUL_MM_TILED,    mul_mm_tiled)   \
     X(OUT_PROD,        out_prod)       \
     X(MUL_MM_TENSOR,   mul_mm_tensor)  \
     X(QUANTIZE,        quantize)       \
@@ -1229,9 +1230,11 @@ ggml_metal_device_t ggml_metal_device_init(int device, int phys, int n_devices) 
                 dev->props.device_virt = phys == 0 ? device : 0;
 
 #if TARGET_OS_OSX
-                dev->props.is_integrated = dev->mtl_device.isLowPower;
+                dev->props.is_integrated  = dev->mtl_device.isLowPower;
+                dev->props.drives_display = !dev->mtl_device.isHeadless;
 #else
-                dev->props.is_integrated = false;
+                dev->props.is_integrated  = false;
+                dev->props.drives_display = true; // the device's own screen
 #endif
 
                 // SIMD-scoped reductions: Apple7+, and the Mac2 family (Intel and AMD GPUs in Macs) per Apple's

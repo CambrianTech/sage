@@ -9,6 +9,7 @@ ggml_add_backend_library(ggml-metal
                          ggml-metal-device.m
                          ggml-metal-device.cpp
                          ggml-metal-common.cpp
+                         ggml-metal-continuum.cpp
                          ggml-metal-context.m
                          ggml-metal-fusion.cpp
                          ggml-metal-ops.cpp
@@ -16,6 +17,7 @@ ggml_add_backend_library(ggml-metal
                          ggml-metal-timing.m
                          ggml-metal-timing-ops.m
                          ggml-metal-replay.m
+                         ggml-metal-pace.m
                         )
 
 target_link_libraries(ggml-metal PRIVATE
@@ -60,6 +62,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/mul_mv.metal
     kernels/mul_mv_mma.metal
     kernels/mul_mm.metal
+    kernels/mul_mm_tiled.metal
     kernels/out_prod.metal
     kernels/mul_mm_tensor.metal
     kernels/quantize.metal

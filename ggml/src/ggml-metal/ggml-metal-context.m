@@ -8,6 +8,8 @@
 #import "ggml-metal-ops.h"
 #import "ggml-metal-fusion.h"
 #import "ggml-metal-timing.h" // Continuum fork: GGML_METAL_TIMING=1 measures each step's encode, GPU work and idle gap
+#import "ggml-metal-pace.h"   // Continuum fork: a discrete GPU driving a display gets its graph in paced chunks
+#import "ggml-metal-continuum.h" // Continuum fork: its micro-batch is one tile column of the matmul
 #import "ggml-metal-replay.h" // Continuum fork: a reused graph replays the encoder calls its first compute recorded
 
 #import <Foundation/Foundation.h>
@@ -89,6 +91,9 @@ struct ggml_metal {
     // lookups that found no buffer while THIS context encoded its current graph (counted by the
     // encode blocks through ggml_metal_nil_sink_set; read once every block has finished)
     uint64_t nil_lookups;
+
+    // Continuum fork: the chunk pace on a discrete GPU that drives a display, NULL elsewhere (ggml-metal-pace.h)
+    ggml_metal_pace_t pace;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -195,12 +200,17 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
+        res->pace = ggml_metal_pace_init(props_dev->has_unified_memory, props_dev->drives_display);
+        GGML_LOG_INFO("%s: paced chunks       = %s\n", __func__, res->pace ? "true" : "false");
+
         return res;
     }
 }
 
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    ggml_metal_pace_free(ctx->pace);
 
     for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) { // the main thread's buffer is the last of the MAX + 1
         if (ctx->cmd_bufs[i].obj) {
@@ -595,10 +605,16 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
-                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-                    i1 += ggml_metal_fusion_max(gf, i1);
+                struct ggml_metal_pace_chunk chunk = { 0 };
+                if (ctx->pace) {
+                    chunk = ggml_metal_pace_chunk_at(ctx->pace, gf, i0);
+                    i1    = chunk.end;
+                } else {
+                    while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
+                        i1 += ggml_metal_fusion_max(gf, i1);
+                    }
+                    i1 = MIN(i1, gf->n_nodes);
                 }
-                i1 = MIN(i1, gf->n_nodes);
 
                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
                 [cmd_buf retain];
@@ -618,7 +634,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_free(ctx_op);
 
-                [cmd_buf commit];
+                if (ctx->pace) {
+                    ggml_metal_pace_commit(ctx->pace, cmd_buf, chunk);
+                } else {
+                    [cmd_buf commit];
+                }
 
                 // checked and released by ggml_metal_synchronize
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
@@ -891,6 +911,10 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             [cmd_buf commit];
         }
     });
+}
+
+int64_t ggml_metal_paced_columns(ggml_metal_t ctx) {
+    return ctx->pace ? ggml_metal_continuum_tile_columns() : 0;
 }
 
 void ggml_metal_set_abort_callback(ggml_metal_t ctx, ggml_abort_callback abort_callback, void * user_data) {
