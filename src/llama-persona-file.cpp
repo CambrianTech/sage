@@ -138,6 +138,59 @@ struct reader {
         ok = n == 0 || std::fread(out.data(), 1, n, f) == n;
         return ok;
     }
+    // Every layer checked and passed over, none read: where each layer's bytes begin, for rows that land in her
+    // storage. They are read at the commit, one layer at a time through one buffer (land_rows), so a restore's host
+    // memory is her largest layer and never her whole KV (sage card c66e4b1d: a 7.87 GB mind's restore held all of it
+    // in host vectors before uploading any). A file cut short inside these rows fails the reads that follow them, so
+    // it is still refused before anything of hers changes.
+    bool skip_rows(std::vector<std::fpos_t> & at, const std::vector<size_t> & expect) {
+        const uint32_t n = get<uint32_t>();
+        if (!ok || n != expect.size()) {
+            return false;
+        }
+        at.resize(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (get<uint64_t>() != expect[i] || !ok) {
+                return false;
+            }
+            ok = std::fgetpos(f, &at[i]) == 0;
+            for (size_t left = expect[i]; ok && left > 0;) {
+                const long step = (long) std::min<size_t>(left, 1u << 30); // a long is 32 bits on Windows
+                ok = std::fseek(f, step, SEEK_CUR) == 0;
+                left -= (size_t) step;
+            }
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // The layers skip_rows passed over, into her storage tensors: one read and one host-to-device transfer a layer,
+    // through one buffer (the device's pinned host memory where it has one, as the write side's rows_of).
+    bool land_rows(const std::vector<std::fpos_t> & at, const std::vector<size_t> & bytes, const std::vector<ggml_tensor *> & to) {
+        size_t largest = 0;
+        ggml_backend_buffer_type_t pinned = nullptr;
+        for (size_t i = 0; i < at.size() && i < to.size(); ++i) {
+            if (to[i] != nullptr && bytes[i] > 0) {
+                largest = std::max(largest, bytes[i]);
+                const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(to[i]->buffer));
+                pinned = pinned ? pinned : (dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr);
+            }
+        }
+        ggml_backend_buffer_ptr held(pinned && largest > 0 ? ggml_backend_buft_alloc_buffer(pinned, largest) : nullptr);
+        std::vector<uint8_t> ordinary(held ? 0 : largest);
+        uint8_t * staging = held ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(held.get())) : ordinary.data();
+        for (size_t i = 0; i < at.size() && i < to.size() && ok; ++i) {
+            if (to[i] == nullptr || bytes[i] == 0) {
+                continue;
+            }
+            ok = std::fsetpos(f, &at[i]) == 0 && std::fread(staging, 1, bytes[i], f) == bytes[i];
+            if (ok) {
+                ggml_backend_tensor_set(to[i], staging, 0, bytes[i]);
+            }
+        }
+        return ok;
+    }
     // every layer, each the length `expect` names; a file with another layer count is not this memory's
     template <typename R> bool rows(std::vector<R> & out, const std::vector<size_t> & expect) {
         const uint32_t n = get<uint32_t>();
@@ -452,7 +505,11 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     const std::vector<size_t> k_bytes = times(b.kv.k_row, n_rows), v_bytes = times(b.kv.v_row, n_rows);
     std::vector<llama_persona_rows> k, v, rs_rows;
     const bool rows_here = rows_in == ROWS_IN_RECORD;
-    if (!r.ok || (rows_here && (!r.rows(k, k_bytes) || !r.rows(v, v_bytes)))) {
+    // rows that land in her storage are checked here and read at the commit, a layer at a time (reader::skip_rows)
+    const bool to_storage = rows_here && b.kv.storage.held();
+    std::vector<std::fpos_t> k_at, v_at;
+    if (!r.ok || (to_storage && (!r.skip_rows(k_at, k_bytes) || !r.skip_rows(v_at, v_bytes)))
+              || (rows_here && !to_storage && (!r.rows(k, k_bytes) || !r.rows(v, v_bytes)))) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // her cells, a fresh stream-sized object committed below only when every check passed
@@ -519,12 +576,17 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     b.pending.settle(); // her rows are replaced below: none of her old ones may still be in flight
     b.kv.n_rows = n_rows;
     b.kv.rows_id = 0;   // written by the CPU: no stream holds these rows
-    if (b.kv.storage.held()) {
-        // the Core's pointer move: her rows land in her own storage, one transfer per layer
-        for (size_t i = 0; i < k.size(); ++i) {
-            if (!k[i].empty()) { ggml_backend_tensor_set(b.kv.storage.k[i], k[i].data(), 0, k[i].size()); }
-            if (!v[i].empty()) { ggml_backend_tensor_set(b.kv.storage.v[i], v[i].data(), 0, v[i].size()); }
+    if (to_storage) {
+        // the Core's pointer move: her rows land in her own storage, one read and one transfer per layer. A read the
+        // OS fails here (every length and the file's end were checked above) leaves her storage part written: she
+        // holds no rows, and the caller hears the read failed.
+        if (!r.land_rows(k_at, k_bytes, b.kv.storage.k) || !r.land_rows(v_at, v_bytes, b.kv.storage.v)) {
+            b.kv.n_rows = 0;
+            b.owned = false;
+            return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
+    } else if (b.kv.storage.held()) {
+        // her record says her rows are in her attached storage already: nothing to land
     } else {
         b.kv.k.swap(k);
         b.kv.v.swap(v);
