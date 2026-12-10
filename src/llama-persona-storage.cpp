@@ -40,6 +40,28 @@ std::vector<ggml_tensor *> llama_kv_cache::persona_slot_tensors() const {
 }
 
 namespace {
+// The shape one mind's storage takes: a stream's slot where each mind has her own stream; in a pool, that slot cut to
+// the rows a mind holds (the stream there is every mind's cells together). Descriptions only: no memory is behind them.
+struct storage_shape {
+    std::vector<ggml_tensor>   held;
+    std::vector<ggml_tensor *> t;
+
+    storage_shape(const std::vector<ggml_tensor *> & slot, bool pool, uint32_t rows) {
+        held.reserve(slot.size());
+        for (const ggml_tensor * s : slot) {
+            if (s == nullptr || (pool && rows == 0)) {
+                t.push_back(nullptr); // a pool whose owner has not said a mind's rows has no storage to describe
+                continue;
+            }
+            held.push_back(*s);
+            if (pool) {
+                held.back().ne[1] = rows;
+            }
+            t.push_back(&held.back());
+        }
+    }
+};
+
 // her storage's K and V as the cache's one list
 std::vector<ggml_tensor *> listed(const llama_kv_storage & storage) {
     std::vector<ggml_tensor *> out;
@@ -109,7 +131,7 @@ bool llama_kv_cache::persona_clear_view() {
 
 // The bytes one mind's storage takes: one stream slot (0: KV on more than one device).
 size_t llama_kv_cache::persona_storage_bytes() const {
-    return llama_persona_view::bytes(persona_slot_tensors());
+    return llama_persona_view::bytes(storage_shape(persona_slot_tensors(), persona_pool(), persona_rows).t);
 }
 
 // Whether her storage can be memory the caller owns (a mapped file): the KV device wraps host memory. Where it cannot
@@ -125,10 +147,11 @@ llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks &
         return llama_persona_move::stream_not_empty; // she already holds storage: attach once, before her first move
     }
     llama_persona_tensors built;
-    const llama_persona_move attached = llama_persona_view::attach(persona_slot_tensors(), base, bytes, persona_by_pointer(), built);
+    const storage_shape shape(persona_slot_tensors(), persona_pool(), persona_rows);
+    const llama_persona_move attached = llama_persona_view::attach(shape.t, base, bytes, persona_by_pointer(), built);
     if (attached == llama_persona_move::done) {
         blocks.kv.storage = split(std::move(built));
-        blocks.kv.storage.attached_bytes = llama_persona_view::bytes(persona_slot_tensors());
+        blocks.kv.storage.attached_bytes = llama_persona_view::bytes(shape.t);
     }
     return attached;
 }

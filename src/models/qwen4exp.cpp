@@ -735,7 +735,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, by_rows);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -752,8 +752,10 @@ public:
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
-        // the scatter mask shape follows n_kv
-        res &= n_kv              == idx->get_n_kv();
+        // the selection mask is as wide as what the attention reads: her kv_rows, or the whole cache
+        const uint32_t n_rows = llm_graph_n_kv_rows(params.cparams, mctx->get_attn());
+        res &= by_rows           == (n_rows > 0);
+        res &= n_kv              == (n_rows > 0 ? n_rows : idx->get_n_kv());
         res &= n_new             == mctx->get_n_kpool_new();
 
         return res;
@@ -773,7 +775,8 @@ public:
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
-    uint32_t n_kv  = 0;
+    uint32_t n_kv  = 0;       // width of the selection mask: her kv_rows when by_rows, else the cache's n_kv
+    bool     by_rows = false; // Continuum fork (card 745d1ea3): pool_idxs and tail_idxs are rows of her kv_rows list
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -801,7 +804,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
-    inp->n_kv  = mctx_idx->get_n_kv();
+    // Continuum fork (card 745d1ea3): QSA attends her rows where the dense path does, so the selection is in row space
+    const uint32_t n_rows = llm_graph_n_kv_rows(cparams, mctx_hyb->get_attn());
+    inp->by_rows = n_rows > 0;
+    inp->n_kv    = inp->by_rows ? n_rows : mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
@@ -1001,13 +1007,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    // the selection replaces the kq_mask: split it into the streams of the K view
-    const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    // the selection replaces the kq_mask: split it into the streams of the K view, or the slices of her kv_rows
+    // Continuum fork (card 745d1ea3): where the dense path gathers her rows, QSA does too; the selection came in row space
+    ggml_tensor * kv_rows = inp->self_attn_mask.rows;
+    const int64_t n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
+    GGML_ASSERT(sel->ne[0] == (kv_rows ? kv_rows->ne[0] : k->ne[2]) && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, sel, kv_rows, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
