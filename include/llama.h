@@ -1153,6 +1153,13 @@ extern "C" {
     LLAMA_API void    llama_persona_checkpoint_free(struct llama_persona_checkpoint * checkpoint);
     LLAMA_API int32_t llama_persona_checkpoint_take(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * out);
     LLAMA_API int32_t llama_persona_checkpoint_rewind(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, const struct llama_persona_checkpoint * in);
+    // `her` empty sequence takes sequence `donor`'s state as it stood at `head`, a checkpoint taken from the donor's cells
+    // and uncut since: the attention cells up to it by reference (no byte is copied, the two sequences hold them
+    // together) and the checkpoint's recurrent rows in a cell of her own. She then stands at the checkpoint's position
+    // whatever the donor has decoded since. One pool only (kv_unified); refused whole, changing nothing, otherwise
+    // (a llama_persona_move status). Whose prefix `her` may read is the caller's to decide: the checkpoint's owner is
+    // not checked here, the cells are.
+    LLAMA_API int32_t llama_persona_share(struct llama_context * ctx, llama_seq_id donor, llama_seq_id her, const struct llama_persona_checkpoint * head);
     // The position a taken checkpoint holds through (-1 when none is taken), and the bytes its buffers hold allocated.
     LLAMA_API llama_pos llama_persona_checkpoint_pos(const struct llama_persona_checkpoint * checkpoint);
     LLAMA_API size_t    llama_persona_checkpoint_bytes(const struct llama_persona_checkpoint * checkpoint);

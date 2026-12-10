@@ -88,6 +88,7 @@ public:
     void persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) override;
     void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) override;
     void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) override;
+    llama_persona_move persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const override; // llama-persona-share.cpp: refused, her indexer keys are not shared yet
     // her indexer keys have no place in her one run of storage yet: she moves by copy (storage of 0 bytes)
     size_t persona_storage_bytes() const override { return 0; }
     bool persona_storage_viewable() const override { return false; }

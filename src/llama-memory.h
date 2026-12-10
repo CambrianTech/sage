@@ -254,6 +254,14 @@ struct llama_memory_i {
     virtual void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) {
         (void) seq_id; (void) in;
     }
+    // Continuum fork (llama-persona-share.cpp): `her` empty sequence takes `donor`'s state at a checkpoint the donor still holds
+    virtual llama_persona_move persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
+        (void) donor; (void) her; (void) head; (void) slot;
+        return llama_persona_move::unsupported;
+    }
+    virtual void persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
+        (void) donor; (void) her; (void) head; (void) slot;
+    }
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 

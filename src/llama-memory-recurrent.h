@@ -112,6 +112,9 @@ public:
     void persona_commit_checkpoint_rows(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out);
     llama_persona_move persona_check_rewind_rows(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) const;
     void persona_commit_rewind_rows(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in);
+    // llama-persona-share.cpp: a checkpoint's rows placed in a free cell as an empty sequence's state
+    llama_persona_move persona_check_share_rows(llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const;
+    void persona_commit_share_rows(llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot);
 
     // Her recurrent state by pointer (llama-persona-recurrent-storage.cpp, UNIFIED-PAGING slice 2c): on the Core's one
     // cell each layer's r, s and p tensors are exactly her rows, so binding her points them at her storage and parking

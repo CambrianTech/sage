@@ -1,0 +1,143 @@
+// Continuum fork (CONTINUUM-ENGINE section 6, "The pool is the page table"): a prefix two minds hold in common is held
+// once. `her` empty sequence takes the donor's attention cells up to a checkpoint by reference (upstream's seq_cp inside
+// the pool's one stream: her sequence joins the cells, no byte moves) and the checkpoint's recurrent rows in a free cell
+// of her own, so she stands at the checkpoint's position however far the donor has decoded past it. The checkpoint must
+// be one the donor's cells still hold, uncut at or below it (the same test a rewind makes), so her rows are never set
+// beside cells they were not computed from. Everything is checked before anything is written. Kept in its own file so
+// upstream's memories merge without touching it.
+#include "llama-context.h"
+#include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-recurrent.h"
+#include "llama-persona.h"
+
+llama_persona_move llama_kv_cache::persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
+    (void) slot;
+    if (!persona_pool()) {
+        return llama_persona_move::unsupported; // a stream per sequence: cells are shared only inside one pool
+    }
+    if (her < 0 || (size_t) her >= seq_to_stream.size() || her == donor) {
+        return llama_persona_move::invalid_seq;
+    }
+    // the donor still holds the cells the checkpoint was taken from, uncut at or below it
+    const llama_persona_move held = persona_check_rewind(donor, head);
+    if (held != llama_persona_move::done) {
+        return held;
+    }
+    if (v_cells[seq_to_stream[her]].seq_pos_max(her) >= 0) {
+        return llama_persona_move::seq_holds_state;
+    }
+    return llama_persona_move::done;
+}
+
+void llama_kv_cache::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
+    (void) slot;
+    seq_cp(donor, her, 0, head.pos + 1);
+}
+
+llama_persona_move llama_memory_recurrent::persona_check_share_rows(llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
+    if (her < 0 || (uint32_t) her >= size || (uint32_t) her >= n_seq_max) {
+        return llama_persona_move::invalid_seq;
+    }
+    if (!head.taken) {
+        return llama_persona_move::no_checkpoint;
+    }
+    if (cells[her].tail >= 0) {
+        return llama_persona_move::seq_holds_state;
+    }
+    if (head.rs_layout != persona_layout()) {
+        return llama_persona_move::layout_mismatch;
+    }
+    const auto & rs = head.rs;
+    slot.cell = -1;
+    if (!rs.has_state) {
+        return llama_persona_move::done;
+    }
+    if (rs.rs_idx > n_rs_seq || rs.rs_max > n_rs_seq || rs.rs_pend > n_rs_seq + 1 || (!rs_replay && rs.rs_pend > 0)) {
+        return llama_persona_move::invalid_rollback;
+    }
+    if (!persona_rows_whole(rs.rows)) {
+        return llama_persona_move::layout_mismatch;
+    }
+    for (uint32_t i = 0; i < size; ++i) {
+        if (cells[i].is_empty() && cells[i].pos < 0) {
+            slot.cell = (int32_t) i;
+            // her cell's sequence-set node is reserved here, so the commit inserts it without allocating
+            try {
+                std::set<llama_seq_id> node_source { her };
+                slot.node = node_source.extract(node_source.begin());
+            } catch (const std::bad_alloc &) {
+                return llama_persona_move::out_of_memory;
+            }
+            return llama_persona_move::done;
+        }
+    }
+    return llama_persona_move::no_free_cell;
+}
+
+void llama_memory_recurrent::persona_commit_share_rows(llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
+    const auto & rs = head.rs;
+    if (!rs.has_state) {
+        return;
+    }
+    const int32_t cell_id = slot.cell;
+    const uint32_t n_groups = persona_groups();
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    for (size_t i = 0; i < own.size(); ++i) {
+        ggml_tensor * dst = own[i];
+        if (dst == nullptr || rs.rows[i].empty()) {
+            continue;
+        }
+        const size_t row = ggml_row_size(dst->type, dst->ne[0]);
+        for (uint32_t g = 0; g < n_groups; ++g) {
+            ggml_backend_tensor_set(dst, rs.rows[i].data() + g * row, (size_t) (g * size + cell_id) * dst->nb[1], row);
+        }
+    }
+    auto & cell = cells[cell_id];
+    cell.pos     = rs.pos;
+    cell.src     = cell_id;
+    cell.src0    = cell_id;
+    cell.rs_pend = rs.rs_pend;
+    cell.rs_max  = rs.rs_max;
+    cell.rs_rep  = 0;
+    cell.seq_id.insert(std::move(slot.node));
+    cells[her].tail = cell_id;
+    rs_idx[her] = rs.rs_idx;
+    used += 1;
+}
+
+llama_persona_move llama_memory_hybrid::persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
+    const llama_persona_move attn = mem_attn->persona_check_share(donor, her, head, slot);
+    return attn != llama_persona_move::done ? attn : mem_recr->persona_check_share_rows(her, head, slot);
+}
+
+void llama_memory_hybrid::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
+    mem_attn->persona_commit_share(donor, her, head, slot);
+    mem_recr->persona_commit_share_rows(her, head, slot);
+}
+
+llama_persona_move llama_memory_hybrid_idx::persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
+    (void) donor; (void) her; (void) head; (void) slot;
+    return llama_persona_move::unsupported;
+}
+
+llama_persona_move llama_context::persona_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head) {
+    if (!memory) {
+        return llama_persona_move::unsupported;
+    }
+    fences.before_cpu(donor, llama_device_access::reads); // the donor's queued work lands before her cells are read as another's
+    fences.before_cpu(her, llama_device_access::writes);
+    llama_persona_slot slot;
+    const llama_persona_move checked = memory->persona_check_share(donor, her, head, slot);
+    if (checked != llama_persona_move::done) {
+        return checked; // refused before anything is written
+    }
+    memory->persona_commit_share(donor, her, head, slot);
+    persona_moved();
+    return llama_persona_move::done;
+}
+
+int32_t llama_persona_share(llama_context * ctx, llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint * head) {
+    return (int32_t) ctx->persona_share(donor, her, head->blocks);
+}

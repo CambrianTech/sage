@@ -6,6 +6,9 @@
 // next steps differ from a mind that prefilled head and tail alone), a donor's page-out that takes the shared cells with her (the other mind's next steps
 // must equal never having shared), a donor who returns changed (her steps after her page-in equal never having left),
 // and a mind's append writing into a shared cell (the donor's steps after the other appended equal her reference).
+// A second pool shares late: the donor is TAIL + STEPS tokens past the head when the other mind takes it
+// (llama_persona_share with the checkpoint the donor took at the head), which catches a head whose recurrent state is
+// the donor's present one, and a share that changes either mind.
 
 #include "arg.h"
 #include "common.h"
@@ -182,6 +185,38 @@ int main(int argc, char ** argv) {
     require(same[HER] == (size_t) STEPS && same[DONOR] == (size_t) STEPS, "both minds' steps equal never having shared");
     require(alone == (size_t) STEPS, "her steps with the donor paged out equal never having shared");
     require(back == (size_t) STEPS, "the donor's steps after her page-in equal never having left");
+
+    // the donor has moved on: she is far past the head when another mind arrives (llama_persona_share). The head's
+    // recurrent state is the checkpoint the donor took as she passed it, never where the donor stands now.
+    {
+        pool late(model);
+        late.append(DONOR, SEED_HEAD, HEAD);
+        llama_persona_checkpoint head;
+        llama_persona_checkpoint never;
+        require_move((int32_t) late.ctx->persona_checkpoint(DONOR, head.blocks, who), llama_persona_move::done, "the donor's checkpoint at the head");
+        const bool donor_on = identical(late.append(DONOR, SEED_DONOR, TAIL), ref_tail[DONOR]);
+        size_t before = 0;
+        for (int s = 0; s < STEPS; ++s) {
+            before += identical(late.step(DONOR), ref_steps[DONOR][s]);
+        }
+        require_move(llama_persona_share(late.ctx, DONOR, HER, &never), llama_persona_move::no_checkpoint, "a checkpoint never taken shares nothing");
+        require_move(llama_persona_share(late.ctx, DONOR, DONOR, &head), llama_persona_move::invalid_seq, "a mind does not share with herself");
+        require_move(llama_persona_share(late.ctx, DONOR, HER, &head), llama_persona_move::done, "she takes the head the donor passed");
+        require_move(llama_persona_share(late.ctx, DONOR, HER, &head), llama_persona_move::seq_holds_state, "a sequence that holds state takes no head");
+        late.pos[HER] = HEAD;
+        const bool late_tail = identical(late.append(HER, SEED_HER, TAIL), ref_tail[HER]);
+        size_t hers = 0, donors = 0;
+        for (int s = 0; s < STEPS; ++s) {
+            hers   += identical(late.step(HER), ref_steps[HER][s]);
+            donors += identical(late.step(DONOR), ref_steps[DONOR][STEPS + s]);
+        }
+        fprintf(stderr, "test-persona-pool-shared: the donor %d tokens past the head when she arrives: her tail byte-identical=%d, "
+                "her steps=%zu of %d, the donor's before=%zu and after=%zu of %d\n", TAIL + STEPS, (int) late_tail, hers, STEPS, before, donors, STEPS);
+        require(donor_on && before == (size_t) STEPS, "the donor past her checkpoint equals her reference");
+        require(late_tail, "her tail after a head the donor had passed equals prefilling the head herself");
+        require(hers == (size_t) STEPS, "her steps after a late share equal never having shared");
+        require(donors == (size_t) STEPS, "the donor's steps after a late share equal never having shared");
+    }
 
     llama_model_free(model);
     fprintf(stderr, "test-persona-pool-shared: ok\n");
