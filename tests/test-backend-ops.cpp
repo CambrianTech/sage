@@ -14113,6 +14113,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 300, 37, GGML_TYPE_F16, 300 - 37));
     test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_Q8_0, 203));
     test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 128, 9, GGML_TYPE_F16, 100));
+    // One labelled query after a frozen cache. The last stripe is ragged.
+    test_cases.emplace_back(new test_flash_attn_back(256, 24, 4, 8193, 1, GGML_TYPE_Q8_0, 8192));
+    test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 513, 1, GGML_TYPE_F16, 512));
     test_cases.emplace_back(new test_cross_entropy_loss_index());
     test_cases.emplace_back(new test_cross_entropy_loss_index({30000, 2, 1, 1})); // a vocabulary's width; few rows keep the finite difference above f32 rounding
     test_cases.emplace_back(new test_cross_entropy_loss_index({10, 5, 4, 3}, true));
