@@ -28,6 +28,19 @@ bool llama_kv_cache::persona_pool_set_rows(uint32_t rows) {
     return true;
 }
 
+// The widest row list the worst-case graph is reserved for. A slice attends one mind's rows, so in a pool that is a
+// mind's rows (padded as get_n_kv_rows pads), not every mind's cells together: reserved at the pool's width the
+// compute buffers grew with the roster (Fable, the M5, 2026-12-10: Metal +9,441 MiB at 4 x 262,144 on the 0.8B). A
+// batch that needs more than was reserved is re-reserved by the scheduler when it meets it, as for any graph. Before
+// its owner has said a mind's rows the pool holds no mind, and the reserve is the smallest list (one pad): the
+// owner's first word retakes it, so a context is never built at the pool's width to be cut down after.
+uint32_t llama_kv_cache::persona_pool_reserve_rows(uint32_t full) const {
+    if (!persona_pool() || full == 0) {
+        return full;
+    }
+    return std::min(full, (uint32_t) GGML_PAD(std::max(persona_rows, n_kv_pad), n_kv_pad));
+}
+
 namespace {
 // her cells in the pool in the order she attends to them: (position, cell), her sorted index. Positions repeat (an
 // image's cells share one position under M-RoPE), so an order by position alone would let a page reorder them and

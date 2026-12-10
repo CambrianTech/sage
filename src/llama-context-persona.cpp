@@ -311,8 +311,21 @@ uint32_t llama_persona_pool_free_cells(const llama_context * ctx) {
 }
 
 bool llama_persona_pool_set_rows(llama_context * ctx, uint32_t rows) {
-    const llama_memory_t memory = llama_get_memory(ctx);
-    return memory ? memory->persona_pool_set_rows(rows) : false;
+    return ctx->persona_pool_set_rows(rows);
+}
+
+// The worst-case graph is reserved at a mind's rows (llama_kv_cache::persona_pool_reserve_rows), so more rows than
+// it was last reserved for retakes it at the next decode; fewer needs nothing (the reserve is an upper bound).
+bool llama_context::persona_pool_set_rows(uint32_t rows) {
+    if (!memory) {
+        return false;
+    }
+    const uint32_t before = memory->persona_pool_rows();
+    if (!memory->persona_pool_set_rows(rows)) {
+        return false;
+    }
+    sched_need_reserve = sched_need_reserve || rows > before;
+    return true;
 }
 
 uint32_t llama_persona_pool_rows(const llama_context * ctx) {

@@ -3217,6 +3217,7 @@ llama_kv_cache_context::llama_kv_cache_context(
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = single_stream || kv->get_n_stream() == 1 ? n_kv : 0; // Continuum: a single-stream context (one mind) reads one stream
     reserve_rows = rows ? rows : n_kv; // Continuum: a lesson priced here ends at its own rows (get_lesson_view_end)
+    n_kv_rows = kv->persona_pool_reserve_rows(n_kv_rows); // Continuum (llama-kv-cache-pool.cpp): a mind's rows, not the pool's
 
     const uint32_t n_stream = single_stream ? 1 : kv->get_n_stream();
 
