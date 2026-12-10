@@ -364,6 +364,81 @@ static void paged_image_equals_resident(llama_model * model) {
     require(same == (size_t) AFTER, "a mind with an image in her context pages out and in unchanged");
 }
 
+// Tiles: a mind's oldest rows leave the pool while her newer rows stay, the others write into the cells she freed, a
+// step of hers is then a fault that names the range it needs, and with her rows back her next steps equal never having
+// left. Twice: her oldest half in one move; and in two tiles, the newer of them brought back first.
+static void oldest_rows_out_and_back(llama_model * model) {
+    constexpr int A = 0, B = 1, C = 2, WARM = 30, AFTER = 50, OTHERS = 30;
+    std::vector<logits_t> ref;
+    {
+        minds r(model, true);
+        for (int i = 0; i < MINDS; ++i) {
+            r.prefill(i);
+        }
+        for (int s = 0; s < WARM; ++s) {
+            r.step(s % MINDS);
+        }
+        for (int s = 0; s < AFTER; ++s) {
+            ref.push_back(r.step(A));
+        }
+    }
+    for (const bool two_tiles : { false, true }) {
+        minds m(model, true);
+        require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives a mind her window");
+        for (int i = 0; i < MINDS; ++i) {
+            m.prefill(i);
+        }
+        for (int s = 0; s < WARM; ++s) {
+            m.step(s % MINDS);
+        }
+        llama_persona_blocks a;
+        require_move((int32_t) m.ctx->persona_prepare(a), llama_persona_move::done, "prepare A (tiles)");
+        const size_t storage = llama_persona_storage_bytes(m.ctx);
+        const size_t page = 1u << 16;
+        std::vector<uint8_t> mem_a(storage + 2 * page);
+        void * base = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(mem_a.data()) + page - 1) & ~(uintptr_t) (page - 1));
+        require_move((int32_t) llama_get_memory(m.ctx)->persona_attach_storage(a, base, storage + page), llama_persona_move::done, "her storage attached (tiles)");
+
+        const llama_pos half = (m.pos[A] / 2) & ~(llama_pos) 3, quarter = (half / 2) & ~(llama_pos) 3; // whole indexer pools
+        const uint32_t free_before = llama_persona_pool_free_cells(m.ctx);
+        llama_pos p0 = -1, p1 = -1;
+        require(!llama_persona_pool_fault(m.ctx, A, &p0, &p1), "all of her is in: no fault");
+        if (two_tiles) {
+            require_move((int32_t) m.ctx->persona_pool_save_below(A, quarter, a), llama_persona_move::done, "her oldest tile out");
+        }
+        require_move((int32_t) m.ctx->persona_pool_save_below(A, half, a), llama_persona_move::done, "her rows below half out");
+        const uint32_t freed = llama_persona_pool_free_cells(m.ctx) - free_before;
+        require(freed == (uint32_t) half, "her oldest rows freed their cells");
+        require(llama_memory_seq_pos_max(llama_get_memory(m.ctx), A) == m.pos[A] - 1, "her newest rows stayed in the pool");
+        llama_persona_blocks whole;
+        require_move((int32_t) m.ctx->persona_prepare(whole), llama_persona_move::done, "prepare (whole save while rows are out)");
+        require_move((int32_t) m.ctx->persona_save(A, whole, { 0xA, 9 }), llama_persona_move::stream_not_empty, "a whole save waits for her rows out by range");
+        for (int s = 0; s < OTHERS; ++s) {
+            m.step(s % 2 == 0 ? B : C); // into the cells she freed
+        }
+        // a step of hers is a fault naming the range, and nothing is written
+        llama_batch_ext_clear(m.batch);
+        m.add(A, m.next[A], true);
+        require(llama_process(m.ctx, LLAMA_PROCESS_TYPE_DECODE, m.batch) != 0, "a step that needs rows out of the pool faults");
+        --m.pos[A];
+        require(llama_persona_pool_fault(m.ctx, A, &p0, &p1) && p0 == 0 && p1 == half, "the fault names the range her step needs");
+        if (two_tiles) {
+            require_move((int32_t) m.ctx->persona_pool_load_from(A, quarter, a), llama_persona_move::done, "the newer of her tiles out comes back first");
+            require(llama_persona_pool_fault(m.ctx, A, &p0, &p1) && p0 == 0 && p1 == quarter, "the fault narrows to what is still out");
+        }
+        require_move((int32_t) m.ctx->persona_pool_load_from(A, 0, a), llama_persona_move::done, "her oldest rows come back");
+        require(!llama_persona_pool_fault(m.ctx, A, &p0, &p1), "all of her is in again");
+        size_t same = 0;
+        for (int s = 0; s < AFTER; ++s) {
+            same += identical(ref[s], m.step(A));
+        }
+        fprintf(stderr, "test-persona-pool: tiles (%s): her rows below %d of %d out, %u cells freed, a step faulted on [0, %d); "
+                "back in, her next %d steps byte-identical=%zu of %d\n", two_tiles ? "two, newer back first" : "her oldest half",
+                (int) half, (int) m.pos[A] - AFTER, freed, (int) half, AFTER, same, AFTER);
+        require(same == (size_t) AFTER, "her steps after her oldest rows went out and came back equal never having left");
+    }
+}
+
 // The worst-case graph is reserved at a mind's rows, one pad of them until the pool's owner says more. A mind who
 // grows past what was reserved is still served (the scheduler retakes the reserve when it meets the wider graph), and
 // when the owner gives her window the reserve is retaken once. What she computes is the same whenever the owner spoke:
@@ -523,6 +598,7 @@ int main(int argc, char ** argv) {
     paged_image_equals_resident(model);
     pressure_and_repeated_pages(model);
     grows_past_the_reserve(model);
+    oldest_rows_out_and_back(model);
 
     llama_model_free(model);
     fprintf(stderr, "test-persona-pool: ok\n");

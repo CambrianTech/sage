@@ -348,6 +348,45 @@ public:
         return res;
     }
 
+    // Continuum (card f3f7b030, tiles): `head`'s rows, then sequence `seq_id`'s cells `idxs` here after them: a mind's
+    // older rows leaving a pool behind those already out. Allocates.
+    llama_kv_cells gather_after(const llama_kv_cells & head, uint32_t n_head, const std::vector<uint32_t> & idxs, llama_seq_id seq_id) const {
+        llama_kv_cells res;
+        res.resize(n_head + idxs.size());
+        for (uint32_t j = 0; j < n_head; ++j) {
+            res.pos[j] = head.pos[j];
+            res.ext[j] = head.ext[j];
+            res.seq[j].set(seq_id);
+            res.used.insert(j);
+            res.seq_pos_add(j);
+        }
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+            assert(shift[idx] == 0 && seq[idx].test(seq_id));
+            res.pos[n_head + j] = pos[idx];
+            res.ext[n_head + j] = ext[idx];
+            res.seq[n_head + j].set(seq_id);
+            res.used.insert(n_head + j);
+            res.seq_pos_add(n_head + j);
+        }
+        res.settle_all();
+        return res;
+    }
+
+    // Continuum (tiles): rows [first, first + idxs.size()) of `from` into the empty cells `idxs` here, as `seq_id`
+    void scatter_rows(const std::vector<uint32_t> & idxs, const llama_kv_cells & from, uint32_t first, llama_seq_id seq_id) {
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+            assert(pos[idx] == -1 && from.shift[first + j] == 0);
+            pos[idx] = from.pos[first + j];
+            ext[idx] = from.ext[first + j];
+            seq[idx].reset();
+            seq[idx].set(seq_id);
+            used.insert(idx);
+            seq_pos_add(idx);
+        }
+    }
+
     // Continuum (card f3f7b030): `from`'s rows [0, n) into the empty cells `idxs` here, as sequence `seq_id`: a mind
     // paging into a unified pool, her positions and tokens as they were
     void scatter(const std::vector<uint32_t> & idxs, const llama_kv_cells & from, llama_seq_id seq_id) {

@@ -368,17 +368,76 @@ uint32_t llama_context::persona_pool_reserve_seqs() const {
 // A batch carrying more minds than its owner said step together is the caller's defect, answered before anything
 // is computed: served, it would retake the reserve at a width nobody budgeted.
 bool llama_context::persona_pool_refuses(const llama_batch_ext & batch) const {
-    if (persona_pool_minds == 0) {
-        return false;
-    }
     std::unordered_set<llama_seq_id> minds;
     for (const auto & token : batch.tokens) {
         minds.insert(token.seq_ids.begin(), token.seq_ids.end());
     }
-    if (minds.size() <= persona_pool_minds) {
+    // a page fault: rows of hers this step attends to are out of the pool. Her owner reads the range
+    // (llama_persona_pool_fault), brings it in and asks again; nothing was computed or written.
+    for (const llama_seq_id seq_id : minds) {
+        const llama_pos below = memory ? memory->persona_pool_out_below(seq_id) : 0;
+        if (below > 0) {
+            LLAMA_LOG_ERROR("%s: sequence %d has rows out of the pool below position %d\n", __func__, seq_id, below);
+            return true;
+        }
+    }
+    if (persona_pool_minds == 0 || minds.size() <= persona_pool_minds) {
         return false;
     }
     LLAMA_LOG_ERROR("%s: the batch carries %zu minds; the pool's owner said %u step together\n", __func__, minds.size(), persona_pool_minds);
+    return true;
+}
+
+// Range moves take the same care as a whole save and load: her queued copies land before the CPU touches her rows,
+// and the graphs built over the pool's cells are dropped after.
+llama_persona_move llama_context::persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) {
+    if (!memory) {
+        return llama_persona_move::unsupported;
+    }
+    persona_copies_ready();
+    fences.before_cpu(seq_id, memory->persona_save_access(seq_id, out));
+    out.pending.settle();
+    out.moved = {};
+    out.moved.move = ++out.moves;
+    out.pending.begin(out.moved.move, true);
+    const llama_persona_move moved = memory->persona_pool_save_below(seq_id, pos, out);
+    out.pending.seal();
+    persona_moved();
+    return moved;
+}
+
+llama_persona_move llama_context::persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) {
+    if (!memory) {
+        return llama_persona_move::unsupported;
+    }
+    persona_copies_ready();
+    fences.before_cpu_all(memory->persona_load_access(in));
+    in.pending.settle();
+    in.moved = {};
+    in.moved.move = ++in.moves;
+    in.pending.begin(in.moved.move, false);
+    const llama_persona_move moved = memory->persona_pool_load_from(seq_id, pos, in);
+    in.pending.seal();
+    persona_moved();
+    return moved;
+}
+
+int32_t llama_persona_pool_save_below(llama_context * ctx, llama_seq_id seq_id, llama_pos pos, llama_persona * persona) {
+    return (int32_t) ctx->persona_pool_save_below(seq_id, pos, persona->blocks);
+}
+
+int32_t llama_persona_pool_load_from(llama_context * ctx, llama_seq_id seq_id, llama_pos pos, llama_persona * persona) {
+    return (int32_t) ctx->persona_pool_load_from(seq_id, pos, persona->blocks);
+}
+
+bool llama_persona_pool_fault(const llama_context * ctx, llama_seq_id seq_id, llama_pos * p0, llama_pos * p1) {
+    const llama_memory_t memory = llama_get_memory(ctx);
+    const llama_pos below = memory ? memory->persona_pool_out_below(seq_id) : 0;
+    if (below <= 0 || p0 == nullptr || p1 == nullptr) {
+        return false;
+    }
+    *p0 = 0; // dense attention reads every row: all of hers below `below`. A sparse memory narrows this later.
+    *p1 = below;
     return true;
 }
 

@@ -93,6 +93,8 @@ public:
     // her own they have no place in it yet and she moves by copy (storage of 0 bytes): llama-persona-hybrid-idx.cpp
     size_t persona_storage_bytes() const override;
     bool persona_pool_set_rows(uint32_t rows) override;
+    llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) override;
+    llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) override;
     bool persona_storage_viewable() const override { return false; }
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
 

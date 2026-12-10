@@ -102,6 +102,10 @@ public:
     bool persona_pool_set_rows(uint32_t rows) override { return mem_attn->persona_pool_set_rows(rows); }
     uint32_t persona_pool_rows() const override { return mem_attn->persona_pool_rows(); }
     bool persona_pooled() const override { return mem_attn->persona_pooled(); }
+    // her recurrent state is one cell, needed at every step: it stays; only her attention rows are paged by range
+    llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) override { return mem_attn->persona_pool_save_below(seq_id, pos, out); }
+    llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) override { return mem_attn->persona_pool_load_from(seq_id, pos, in); }
+    llama_pos persona_pool_out_below(llama_seq_id seq_id) const override { return mem_attn->persona_pool_out_below(seq_id); }
     bool persona_storage_viewable() const override;
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
     llama_persona_move persona_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,
