@@ -9,7 +9,7 @@
 // cache head and is reused when the head moves. Qwen3.5 dense and MoE build their recurrent state through one
 // build_conv_state/build_rs path (qwen35.cpp, qwen35moe.cpp); other families keep upstream's view at the head.
 inline bool llama_persona_rs_writes_by_row(llm_arch arch) {
-    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE;
+    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP;
 }
 
 // Whether a graph may be reused whatever sequences its ubatch holds. A unified cache has one stream, and a step's
