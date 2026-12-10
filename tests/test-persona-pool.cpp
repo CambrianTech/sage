@@ -129,6 +129,11 @@ struct minds {
 // the pool against a stream each: every step's logits, 200 rotating and one batched step of all three
 static void pool_equals_streams(llama_model * model) {
     std::vector<logits_t> by[2];
+    // the pool run decodes the tokens the streams run chose: where the two layouts' kernels are not bitwise equal
+    // (CUDA: ~2e-6 on the tiny Qwen4, 2026-12-10), one flipped near-tie would otherwise send the runs down different
+    // tokens and every later step would compare unrelated logits
+    std::vector<llama_token> chose;
+    size_t forced = 0;
     int reused[2] = { 0, 0 };
     double step_ms[2] = { 0, 0 };
     bool kv_rows = false;
@@ -138,12 +143,21 @@ static void pool_equals_streams(llama_model * model) {
             kv_rows = m.ctx->get_cparams().fused_kv_rows;
             require(kv_rows, "the kv_rows probe failed on this backend: the pool would attend every mind's cells");
         }
+        auto follow = [&](int mind) {
+            if (pool == 0) {
+                chose.push_back(m.next[mind]);
+            } else {
+                m.next[mind] = chose[forced++];
+            }
+        };
         for (int i = 0; i < MINDS; ++i) {
             by[pool].push_back(m.prefill(i));
+            follow(i);
         }
         const int64_t t0 = ggml_time_us();
         for (int s = 0; s < STEPS; ++s) {
             by[pool].push_back(m.step(s % MINDS));
+            follow(s % MINDS);
         }
         step_ms[pool] = (ggml_time_us() - t0) / 1000.0 / STEPS;
         llama_batch_ext_clear(m.batch); // every mind in one step (the lane's batched decode)
@@ -159,21 +173,42 @@ static void pool_equals_streams(llama_model * model) {
     }
     size_t same = 0, same_token = 0;
     float  max_diff = 0.0f;
+    // by kind of step: the prefills, the rotating single steps, the one batched step
+    const char * const kinds[3] = { "prefill", "rotating", "batched" };
+    float  kind_diff[3] = { 0.0f, 0.0f, 0.0f };
+    long   first = -1;
     for (size_t i = 0; i < by[0].size(); ++i) {
-        same       += identical(by[0][i], by[1][i]);
+        const int kind = i < (size_t) MINDS ? 0 : i < (size_t) (MINDS + STEPS) ? 1 : 2;
+        const bool bytes = identical(by[0][i], by[1][i]);
+        same       += bytes;
         same_token += greedy(by[0][i]) == greedy(by[1][i]);
+        float diff = 0.0f;
         for (size_t j = 0; j < by[0][i].size(); ++j) {
-            max_diff = std::max(max_diff, std::fabs(by[0][i][j] - by[1][i][j]));
+            diff = std::max(diff, std::fabs(by[0][i][j] - by[1][i][j]));
         }
+        if (!bytes && first < 0) {
+            first = (long) i;
+            fprintf(stderr, "test-persona-pool: first mismatch at step %zu (%s): max|diff|=%g\n", i, kinds[kind], diff);
+        }
+        kind_diff[kind] = std::max(kind_diff[kind], diff);
+        max_diff        = std::max(max_diff, diff);
     }
+    fprintf(stderr, "test-persona-pool: max|diff| by kind: prefill %g, rotating %g, batched %g\n", kind_diff[0], kind_diff[1], kind_diff[2]);
     const size_t n = by[1].size();
     fprintf(stderr, "test-persona-pool: kv_rows probe: pool=%s\n", kv_rows ? "enabled" : "not supported");
     fprintf(stderr, "test-persona-pool: %zu steps (%d prefills, %d rotating, %d in one batch): byte-identical=%zu same-token=%zu max|diff|=%g\n",
             n, MINDS, STEPS, MINDS, same, same_token, max_diff);
     fprintf(stderr, "test-persona-pool: graphs reused: pool=%d streams=%d; rotating step: pool %.3f ms, streams %.3f ms; bytes moved between minds: 0 (no bind)\n",
             reused[1], reused[0], step_ms[1], step_ms[0]);
-    require(same_token == n, "every step picks the same token in the pool as on her own stream");
-    require(same == n, "every step's logits byte-identical in the pool and on her own stream");
+    // POOL_LOGIT_TOLERANCE: for a backend whose pool and stream attention kernels sum in different orders. The gate
+    // is then every step's logits within it of her stream's (teacher-forced above, so the bound holds step by step);
+    // unset, the two are the same arithmetic and must be the same bytes
+    if (const char * tolerance = getenv("POOL_LOGIT_TOLERANCE")) {
+        require(max_diff <= (float) atof(tolerance), "every step's logits within POOL_LOGIT_TOLERANCE of her own stream's");
+    } else {
+        require(same_token == n, "every step picks the same token in the pool as on her own stream");
+        require(same == n, "every step's logits byte-identical in the pool and on her own stream");
+    }
     require(reused[1] > 0, "the pool reuses its graph across minds' steps");
 }
 
