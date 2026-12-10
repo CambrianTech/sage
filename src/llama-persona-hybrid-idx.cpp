@@ -6,6 +6,7 @@
 // (GGML_ASSERT(r >= 0) in kpool_build_state). Kept in its own file so upstream's memory merges without touching it.
 #include "llama-memory-hybrid-idx.h"
 #include "llama-kv-cache.h"
+#include "llama-persona-view.h"
 
 llama_persona_move llama_memory_hybrid_idx::persona_prepare(llama_persona_blocks & blocks) const {
     const llama_persona_move both = llama_memory_hybrid::persona_prepare(blocks);
@@ -65,9 +66,52 @@ void llama_memory_hybrid_idx::persona_commit_rewind(llama_seq_id seq_id, const l
     }
 }
 
+// Her storage in a pool: the hybrid's run (attention, then recurrent), then her indexer keys at a page boundary. The
+// indexer caches one cell a position as the attention does, so a mind's rows are the same number in both. On a stream
+// of her own this memory still has no storage (a stream viewing her indexer keys is not built), so she moves by copy.
+size_t llama_memory_hybrid_idx::persona_storage_bytes() const {
+    if (!persona_pooled()) {
+        return 0;
+    }
+    const size_t both = llama_memory_hybrid::persona_storage_bytes();
+    const size_t idx  = mem_idx == nullptr ? 0 : mem_idx->persona_storage_bytes();
+    return both == 0 || idx == 0 ? both : llama_persona_view::after(both) + idx;
+}
+
+bool llama_memory_hybrid_idx::persona_pool_set_rows(uint32_t rows) {
+    const uint32_t before = persona_pool_rows();
+    if (!llama_memory_hybrid::persona_pool_set_rows(rows)) {
+        return false;
+    }
+    if (mem_idx != nullptr && !mem_idx->persona_pool_set_rows(rows)) {
+        if (before > 0) {
+            llama_memory_hybrid::persona_pool_set_rows(before); // both or neither: her two parts hold the same rows
+        }
+        return false;
+    }
+    return true;
+}
+
 llama_persona_move llama_memory_hybrid_idx::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
-    (void) blocks;
-    (void) base;
-    (void) bytes;
-    return llama_persona_move::unsupported;
+    if (!persona_pooled()) {
+        return llama_persona_move::unsupported;
+    }
+    const size_t both = llama_memory_hybrid::persona_storage_bytes();
+    const size_t idx  = mem_idx == nullptr ? 0 : mem_idx->persona_storage_bytes();
+    if (idx == 0) {
+        return llama_memory_hybrid::persona_attach_storage(blocks, base, bytes);
+    }
+    const size_t at = llama_persona_view::after(both);
+    if (base == nullptr || bytes < at + idx) {
+        return base == nullptr ? llama_persona_move::unsupported : llama_persona_move::layout_mismatch;
+    }
+    const llama_persona_move attached = llama_memory_hybrid::persona_attach_storage(blocks, base, at);
+    if (attached != llama_persona_move::done) {
+        return attached;
+    }
+    const llama_persona_move keys = mem_idx->persona_attach_storage(blocks, static_cast<char *>(base) + at, bytes - at);
+    if (keys != llama_persona_move::done) {
+        blocks.kv.storage = llama_kv_storage {}; // none of it or all of it
+    }
+    return keys;
 }
