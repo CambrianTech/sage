@@ -232,6 +232,7 @@ struct llama_memory_i {
     // node's memory and changed whenever it decides; false for a memory that is not a pool, or rows outside it
     virtual bool persona_pool_set_rows(uint32_t rows) { (void) rows; return false; }
     virtual uint32_t persona_pool_rows() const { return 0; }
+    virtual bool persona_pooled() const { return false; } // every sequence a row list of one stream
     virtual bool persona_storage_viewable() const { return false; }
     virtual llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
         (void) blocks; (void) base; (void) bytes;
