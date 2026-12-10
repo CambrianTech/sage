@@ -450,6 +450,74 @@ static void oldest_rows_out_and_back(llama_model * model) {
     }
 }
 
+// Tiles under a shared head: B holds A's first rows by reference. A's oldest rows going out free only the cells she
+// alone holds (a shared cell frees nothing and stays, so B loses nothing and A's return is never a second copy): B's
+// steps while A is partly out, and A's after her rows are back, equal the same run with nobody paged, and the pool
+// holds exactly the cells it held before.
+static void oldest_rows_out_under_a_shared_head(llama_model * model) {
+    constexpr int A = 0, B = 1, PAST = 20, BELOW = 10, EACH = 20;
+    auto run = [&](bool paged, bool & shares) {
+        std::vector<logits_t> out;
+        minds m(model, true);
+        require(llama_persona_pool_set_rows(m.ctx, WINDOW), "the owner gives a mind her window");
+        m.prefill(A);
+        llama_persona_checkpoint * head = llama_persona_checkpoint_init();
+        require_move(llama_persona_checkpoint_take(m.ctx, A, 0xA, 1, head), llama_persona_move::done, "A's checkpoint at the head");
+        const llama_pos head_end = m.pos[A];
+        for (int s = 0; s < PAST; ++s) {
+            m.step(A);
+        }
+        const int32_t shared = llama_persona_share(m.ctx, A, B, head);
+        llama_persona_checkpoint_free(head);
+        shares = shared == (int32_t) llama_persona_move::done;
+        if (!shares) {
+            return out; // this memory does not share a head (an indexer beside the KV): nothing to check here
+        }
+        m.pos[B]  = head_end;
+        m.next[B] = 17;
+        const uint32_t used = (uint32_t) (WINDOW * MINDS) - llama_persona_pool_free_cells(m.ctx);
+        llama_persona_blocks a;
+        std::vector<uint8_t> mem_a;
+        if (paged) {
+            require_move((int32_t) m.ctx->persona_prepare(a), llama_persona_move::done, "prepare A (shared head)");
+            const size_t storage = llama_persona_storage_bytes(m.ctx);
+            const size_t page = 1u << 16;
+            mem_a.resize(storage + 2 * page);
+            void * base = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(mem_a.data()) + page - 1) & ~(uintptr_t) (page - 1));
+            require_move((int32_t) llama_get_memory(m.ctx)->persona_attach_storage(a, base, storage + page), llama_persona_move::done, "her storage attached (shared head)");
+            require_move((int32_t) m.ctx->persona_pool_save_below(A, head_end + BELOW, a), llama_persona_move::done, "A's rows below past the head out");
+            const uint32_t now = (uint32_t) (WINDOW * MINDS) - llama_persona_pool_free_cells(m.ctx);
+            require(used - now == (uint32_t) BELOW, "only the cells she alone holds were freed: the shared head stayed");
+        }
+        for (int s = 0; s < EACH; ++s) {
+            out.push_back(m.step(B)); // B attends to the head while A is partly out
+        }
+        if (paged) {
+            require_move((int32_t) m.ctx->persona_pool_load_from(A, 0, a), llama_persona_move::done, "A's rows come back");
+            const uint32_t now = (uint32_t) (WINDOW * MINDS) - llama_persona_pool_free_cells(m.ctx);
+            require(now == used + (uint32_t) EACH, "the pool holds what it held, and B's new rows: no second copy of the head");
+        }
+        for (int s = 0; s < EACH; ++s) {
+            out.push_back(m.step(A));
+        }
+        return out;
+    };
+    bool shares = false;
+    const auto ref = run(false, shares);
+    if (!shares) {
+        fprintf(stderr, "test-persona-pool: tiles under a shared head: this memory shares no head\n");
+        return;
+    }
+    const auto got = run(true, shares);
+    size_t same = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        same += identical(ref[i], got[i]);
+    }
+    fprintf(stderr, "test-persona-pool: tiles under a shared head: %d of A's own rows out, the head stayed; B's %d steps meanwhile and "
+            "A's %d after byte-identical=%zu of %zu\n", BELOW, EACH, EACH, same, ref.size());
+    require(same == ref.size(), "B's steps while A was partly out and A's after equal nobody having been paged");
+}
+
 // The worst-case graph is reserved at a mind's rows, one pad of them until the pool's owner says more. A mind who
 // grows past what was reserved is still served (the scheduler retakes the reserve when it meets the wider graph), and
 // when the owner gives her window the reserve is retaken once. What she computes is the same whenever the owner spoke:
@@ -610,6 +678,7 @@ int main(int argc, char ** argv) {
     pressure_and_repeated_pages(model);
     grows_past_the_reserve(model);
     oldest_rows_out_and_back(model);
+    oldest_rows_out_under_a_shared_head(model);
 
     llama_model_free(model);
     fprintf(stderr, "test-persona-pool: ok\n");
