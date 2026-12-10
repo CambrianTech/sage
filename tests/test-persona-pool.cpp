@@ -335,6 +335,77 @@ static void paged_image_equals_resident(llama_model * model) {
     require(same == (size_t) AFTER, "a mind with an image in her context pages out and in unchanged");
 }
 
+// the pool under pressure and a mind paged many times: (1) a page-in into a pool with fewer free cells than her rows is
+// refused (no_free_cell) and changes nothing; once another mind's cells are cut she pages in; (2) she pages out and
+// back in before each of her next steps. Her steps equal never having left: she attends only to her own cells, so her
+// outputs are a function of her own history alone.
+static void pressure_and_repeated_pages(llama_model * model) {
+    constexpr int A = 0, B = 1, C = 2, STEPS_A = 40;
+    const llama_persona_identity who_a { 0xA, 3 };
+
+    std::vector<logits_t> ref;
+    {
+        minds r(model, true);
+        r.prefill(A);
+        for (int s = 0; s < STEPS_A; ++s) {
+            ref.push_back(r.step(A));
+        }
+    }
+
+    minds m(model, true);
+    m.prefill(A);
+    m.prefill(B);
+    m.prefill(C);
+    std::vector<logits_t> got;
+    got.push_back(m.step(A));
+    llama_memory_t mem = llama_get_memory(m.ctx);
+
+    // (1) A out; C fills the pool until fewer cells are free than A's rows
+    llama_persona_blocks a;
+    require_move((int32_t) m.ctx->persona_prepare(a), llama_persona_move::done, "prepare A (pressure)");
+    require_move((int32_t) m.ctx->persona_save(A, a, who_a), llama_persona_move::done, "A out before the pool fills");
+    // with A out, the pool holds B and C: their cells are their positions (none shared)
+    const uint32_t a_rows = (uint32_t) m.pos[A];
+    const uint32_t size   = llama_n_ctx(m.ctx);
+    auto used = [&] { return (uint32_t) (m.pos[B] + m.pos[C]); };
+    while (size - used() >= a_rows) {
+        const uint32_t room = size - used() - a_rows + 1; // just past what she needs
+        llama_batch_ext_clear(m.batch);
+        for (uint32_t i = 0; i < std::min<uint32_t>(room, WINDOW); ++i) {
+            m.add(C, 11 + (i % 97), false);
+        }
+        m.decode("C fills the pool");
+    }
+    const uint32_t used_full = used();
+    require(llama_memory_seq_pos_max(mem, C) + 1 == m.pos[C], "C holds every position she decoded");
+    require_move((int32_t) m.ctx->persona_load(A, 0, a, who_a), llama_persona_move::no_free_cell,
+                 "a page-in into a pool without room is refused");
+    require(llama_memory_seq_pos_max(mem, A) < 0 && llama_memory_seq_pos_max(mem, C) + 1 == m.pos[C],
+            "a refused page-in changes nothing");
+    // C leaves the pool (retired): room for A
+    require(llama_memory_seq_rm(mem, C, -1, -1), "C leaves the pool");
+    m.pos[C] = 0;
+    require_move((int32_t) m.ctx->persona_load(A, 0, a, who_a), llama_persona_move::done, "A pages in once there is room");
+
+    // (2) out and in before each of her next steps
+    int pages = 0;
+    while ((int) got.size() < STEPS_A) {
+        require_move((int32_t) m.ctx->persona_save(A, a, who_a), llama_persona_move::done, "A out (repeated)");
+        m.step(B);
+        require_move((int32_t) m.ctx->persona_load(A, 0, a, who_a), llama_persona_move::done, "A in (repeated)");
+        ++pages;
+        got.push_back(m.step(A));
+    }
+    size_t same = 0;
+    for (int s = 0; s < STEPS_A; ++s) {
+        same += identical(ref[s], got[s]);
+    }
+    fprintf(stderr, "test-persona-pool: pressure: pool %u cells, %u used when full, A %u rows: no_free_cell then done; "
+            "%d pages between her steps; her %d steps byte-identical=%zu of %d\n",
+            size, used_full, a_rows, pages + 1, STEPS_A, same, STEPS_A);
+    require(same == (size_t) STEPS_A, "her steps equal never having left, under pressure and paged before each step");
+}
+
 int main(int argc, char ** argv) {
     common_params params;
     common_init();
@@ -351,6 +422,7 @@ int main(int argc, char ** argv) {
     pool_equals_streams(model);
     paged_equals_resident(model);
     paged_image_equals_resident(model);
+    pressure_and_repeated_pages(model);
 
     llama_model_free(model);
     fprintf(stderr, "test-persona-pool: ok\n");
