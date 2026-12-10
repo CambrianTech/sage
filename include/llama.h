@@ -1100,6 +1100,7 @@ extern "C" {
         uint64_t kept_rows;
         uint64_t waited;
         uint64_t move; // which of her moves (counted from 1): what a later device-time receipt names
+        uint64_t blocked_us; // the lane's wait on the staging ring during the move: what it cost serving beyond queueing
     };
     LLAMA_API struct llama_persona_traffic_receipt llama_persona_last_move(const struct llama_persona * persona);
     // The bytes her lived routing holds while she is not bound (llama-routing-rows.h): hers, charged to her owner; 0 while
@@ -1125,6 +1126,17 @@ extern "C" {
     // Wait until her last move's queued copies have landed (nothing when they have, or when it queued none): the
     // completion a receipt's time is measured to, apart from the enqueue. Returns whether it had to wait.
     LLAMA_API bool llama_persona_settle(const struct llama_persona * persona);
+    // The pinned staging ring a discrete device's mind moves go through (llama-persona-staging.h): `bytes` of the device's
+    // pinned host memory, which the caller has already claimed on its memory authority, cut into slots of `slot_bytes`.
+    // A save then queues her rows into slots behind her last step and a host worker copies them into her ordinary host
+    // rows, so the caller waits only when every slot is still draining (llama_persona_traffic_receipt.blocked_us); a load
+    // copies her rows into slots and queues them on the device before any later decode. Without it (0 bytes, or never
+    // set) her copies are synchronous. Every move through a previous ring lands before it is freed. Returns false, the
+    // previous ring kept, where no device offers pinned host memory (CPU; Metal, whose minds move by pointer) or the
+    // allocation fails.
+    LLAMA_API bool   llama_persona_staging_set(struct llama_context * ctx, size_t bytes, size_t slot_bytes);
+    // The bytes the ring holds (0: none): what the caller's claim must cover.
+    LLAMA_API size_t llama_persona_staging_bytes(const struct llama_context * ctx);
     // Device time of her moves whose copies have landed, oldest first, read without waiting and removed (up to `cap`);
     // returns how many. Each names its move and direction; `device_us` is the longest of its backends' copy time
     // (backends overlap, so never a sum); `timed` is false where a backend queued her copies but cannot time them. A move
@@ -1137,6 +1149,7 @@ extern "C" {
         uint64_t device_us;
         uint32_t legs;
         bool     timed;
+        uint64_t host_us; // a save's host copies out of the staging ring into her rows (the worker's time, not the lane's)
     };
     LLAMA_API size_t llama_persona_take_move_times(const struct llama_persona * persona, struct llama_persona_move_time_receipt * out, size_t cap);
 

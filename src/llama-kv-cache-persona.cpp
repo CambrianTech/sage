@@ -143,12 +143,11 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
         return llama_persona_move::done;
     }
     // reserve: every byte the commit copies, so the commit never allocates; her rows already saved stay where they are,
-    // in the device's pinned host memory where it has one (the caller settled her queued copies before this)
-    ggml_backend_buffer_type_t rows_type = persona_copier ? persona_copier->rows_type() : nullptr;
+    // in ordinary host memory (the caller settled her queued copies, the staging ring's host copies included, before this)
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & layer = layers[i];
-        out.kv.k[i].resize(ggml_row_size(layer.k->type, layer.k->ne[0]) * n_rows, rows_type);
-        out.kv.v[i].resize(layer.v ? ggml_row_size(layer.v->type, layer.v->ne[0]) * n_rows : 0, rows_type);
+        out.kv.k[i].resize(ggml_row_size(layer.k->type, layer.k->ne[0]) * n_rows);
+        out.kv.v[i].resize(layer.v ? ggml_row_size(layer.v->type, layer.v->ne[0]) * n_rows : 0);
     }
     out.kv.n_rows = n_rows;
     return llama_persona_move::done;
