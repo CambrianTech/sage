@@ -354,6 +354,29 @@ static void run_manual(bool abandon_first_chunk = false) {
     ggml_backend_free(cpu);
 }
 
+// what this catches: the CPU backend refusing the learn graph's loss. The loss labels each row by index (I32), with
+// per-row weights; upstream's supports_op takes only F32 inputs for it (#33190), so on a node whose learn graph runs
+// on the CPU no backend took the node and the scheduler aborted (IntelMac, 2026-12-10, continuum card c03134d0).
+static void run_cpu_takes_the_indexed_loss() {
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    CHECK(cpu != nullptr);
+    ggml_init_params cp = { 32 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(cp);
+    ggml_tensor * logits  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 3);
+    ggml_tensor * one_hot = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, 3);
+    ggml_tensor * indexed = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+    ggml_tensor * weights = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+    ggml_tensor * grad    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    CHECK(ggml_backend_supports_op(cpu, ggml_cross_entropy_loss(ctx, logits, one_hot)));
+    CHECK(ggml_backend_supports_op(cpu, ggml_cross_entropy_loss(ctx, logits, indexed)));
+    CHECK(ggml_backend_supports_op(cpu, ggml_cross_entropy_loss_weighted(ctx, logits, indexed, weights)));
+    CHECK(ggml_backend_supports_op(cpu, ggml_cross_entropy_loss_back(ctx, grad, logits, one_hot)));
+    CHECK(ggml_backend_supports_op(cpu, ggml_cross_entropy_loss_back(ctx, grad, logits, indexed)));
+    ggml_free(ctx);
+    ggml_backend_free(cpu);
+    printf("PASS the CPU backend takes the loss labelled by index, weighted or not, and its backward\n");
+}
+
 static void run_out_prod_broadcast(ggml_type type, bool transpose) {
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     CHECK(cpu != nullptr);
@@ -836,6 +859,7 @@ int main() {
         printf("PASS CUDA staged measurement matches both backend allocations\n");
         printf("PASS CUDA optimizer continuation commits once across periods 1/2/3\n");
     }
+    run_cpu_takes_the_indexed_loss();
     run(1);
     run(2);
     run(1, true);
