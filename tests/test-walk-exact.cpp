@@ -1300,6 +1300,13 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
         llama_synchronize(ctx); // the device's writes land before her block is read, as before any demotion
         GGML_ASSERT(llama_opt_shadow_steps(ctx, adapter) == 2 && block.steps() == 2);
         GGML_ASSERT(block.moments() != kept); // the step wrote into her block: it is the optimizer's live storage
+        // what this catches: her block reported as a buffer the optimizer owns. Nobody is asked to admit a block the
+        // caller gave, so an owner reconciling the visit against its admissions finds bytes never admitted
+        size_t owned_static = 0;
+        llama_opt_visit_memory(ctx, [](const llama_adapter_lora *, const char *, const char *, const char * kind, size_t bytes, bool, void * data) {
+            if (std::string(kind) == "optimizer_static") { *static_cast<size_t *>(data) += bytes; }
+        }, &owned_static);
+        GGML_ASSERT(owned_static == 0);
         llama_opt_batch_free(batch);
         llama_free(ctx);
         llama_adapter_lora_free(adapter);

@@ -1102,7 +1102,11 @@ int64_t ggml_opt_committed_steps(ggml_opt_context_t opt_ctx) {
 
 void ggml_opt_visit_owned_buffers(ggml_opt_context_t opt_ctx, ggml_opt_buffer_callback callback, void * user_data) {
     if (!opt_ctx || !callback) { return; }
-    if (opt_ctx->buf_static) { callback(opt_ctx->buf_static, "optimizer_static", user_data); }
+    // Continuum: static state in the caller's block (ggml_opt_set_static_storage) is the caller's memory, counted by
+    // whoever owns the block and never asked of the static allocation callback: reported here as owned, the caller's
+    // accounting read it as bytes nobody admitted and refused every later lesson on the context (the M5, 12 times in
+    // 2026-12-10/11, one reply lesson learned in two days)
+    if (opt_ctx->buf_static && !opt_ctx->static_storage) { callback(opt_ctx->buf_static, "optimizer_static", user_data); }
     if (opt_ctx->buf_cpu && opt_ctx->buf_cpu != opt_ctx->buf_static) {
         callback(opt_ctx->buf_cpu, "optimizer_host", user_data);
     }
