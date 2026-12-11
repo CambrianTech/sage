@@ -161,6 +161,36 @@ int main(int argc, char ** argv) {
             prompt_distinct, all_distinct, n_expert, routed_layers);
 
     // 2. decode reads served from a cache of N experts, warm from her prompt (order: position, then layer)
+    // The routing as the expert pager's trace (EXPERT-PAGING-CONTROL-LAW.md section 3: 12 bytes little-endian,
+    // tkey = FNV-1a of blk.{layer}.ffn_gate_exps.weight, then the expert), so its learner is replayed on a node
+    // whose backend does not write GGML_MOE_TRACE_FILE. One key per layer: a token ends where its key reappears.
+    if (const char * trace_path = getenv("ROUTING_TRACE_OUT")) {
+        FILE * trace = fopen(trace_path, "wb");
+        if (trace == nullptr) {
+            fprintf(stderr, "test-routing-reuse: FAILED: cannot write %s\n", trace_path);
+            return 1;
+        }
+        size_t records = 0;
+        for (int pos = 0; pos < n_pos; ++pos) {
+            for (int il = 0; il < n_layer; ++il) {
+                const uint8_t * ids = ids_at(pos, il);
+                if (ids == nullptr) { continue; }
+                char name[64];
+                snprintf(name, sizeof(name), "blk.%d.ffn_gate_exps.weight", il);
+                uint64_t tkey = 1469598103934665603ull;
+                for (const char * c = name; *c != 0; ++c) { tkey ^= (uint8_t) *c; tkey *= 1099511628211ull; }
+                for (int k = 0; k < n_used; ++k) {
+                    const uint32_t e = ids[k];
+                    fwrite(&tkey, 8, 1, trace);
+                    fwrite(&e, 4, 1, trace);
+                    ++records;
+                }
+            }
+        }
+        fclose(trace);
+        printf("  trace: %zu records to %s (%d positions; the first %d are the prompt)\n", records, trace_path, n_pos, n_prompt);
+    }
+
     // A hot tier (card df00c474): the H most used experts of each layer, chosen from the prompt's routing alone,
     // and the share of the decode's routings (text the choice never saw) that land on them.
     printf("  hot set of H experts per layer, chosen by use over the prompt: share of routings on it\n");
