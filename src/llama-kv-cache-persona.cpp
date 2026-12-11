@@ -101,8 +101,10 @@ llama_persona_move llama_kv_cache::persona_prepare(llama_persona_blocks & blocks
     auto & kv = llama_kv_part_of(blocks, persona_part);
     kv.layout      = persona_layout();
     kv.rows_layout = persona_rows_id;
-    if (!persona_pool()) {
-        kv.cells.resize(get_size()); // once per persona, at her creation; in a pool her page-out gathers hers
+    if (persona_pool()) {
+        kv.pool_most = get_size(); // her page-out gathers her cells; a file read is bounded by the pool
+    } else {
+        kv.cells.resize(get_size()); // once per persona, at her creation
     }
     kv.k.resize(layers.size());
     kv.v.resize(layers.size());

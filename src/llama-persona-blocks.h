@@ -58,6 +58,10 @@ struct llama_kv_stream_blocks {
     std::vector<size_t>               k_row; // per KV layer: bytes of one K row
     std::vector<size_t>               v_row; // per KV layer: bytes of one V row (0 for a layer without V)
     uint32_t                          n_rows = 0;
+    // a unified pool: the pool's cells, the most she may hold. Her cells out of a pool are COMPACT (exactly her rows of
+    // them, llama_kv_cells::gather), so `cells` below is empty until she is saved and says nothing of what fits: a file
+    // read bounds her record by this and sizes her cells from her rows. 0: a stream of her own, bounded by `cells`.
+    uint32_t                          pool_most = 0;
     // the Core (one stream): her KV in her own storage (k and v below stay empty), viewed or copied through
     llama_kv_storage                  storage;
     // no storage of her own (a memory of several streams): her rows copied out into host memory of the fork's

@@ -432,11 +432,20 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     } else {
         w.rows(b.rs.rows);
     }
-    // her indexer stream (format 5): its rows always in this record (it has no storage of hers), empty without one
+    // her indexer stream (format 5), empty without one: its rows where her attention's are. In a pool her indexer
+    // keys live in her storage beside her attention rows (llama-persona-storage.cpp); the writer assumed they were
+    // always here and wrote none, so no Qwen4 mind's record read back (test-persona-pool, survives_a_restart)
     w.put<uint64_t>(b.idx.rows_layout);
     w.put<uint32_t>(b.idx.n_rows);
-    w.rows(b.idx.k);
-    w.rows(b.idx.v);
+    if (attached > 0 && b.idx.storage.held()) {
+        // nothing: her indexer rows are her storage
+    } else if (b.idx.storage.held()) {
+        w.rows_of(b.idx.storage.k, b.idx.k_row, b.idx.n_rows);
+        w.rows_of(b.idx.storage.v, b.idx.v_row, b.idx.n_rows);
+    } else {
+        w.rows(b.idx.k);
+        w.rows(b.idx.v);
+    }
     write_cells(w, b.idx.cells, b.seq);
     // her lived routing: its flags (positions x layers), then ids per flag, each one transfer
     const auto & routing = persona->routing;
@@ -495,11 +504,12 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
             return mismatch;
         }
     }
-    const uint32_t stream_cells = b.kv.cells.size();
     const uint32_t n_rows = r.get<uint32_t>();
-    if (r.ok && n_rows > stream_cells) {
-        return mismatch; // she holds more than this stream: it never fits her
+    if (r.ok && n_rows > (b.kv.pool_most ? b.kv.pool_most : b.kv.cells.size())) {
+        return mismatch; // she holds more than this stream, or this pool: it never fits her
     }
+    // out of a pool her cells are exactly her rows (llama_kv_stream_blocks::pool_most); of a stream, the stream's
+    const uint32_t stream_cells = b.kv.pool_most ? n_rows : b.kv.cells.size();
     // every length the file may hold, from this memory's geometry (persona_prepare), before anything is read into memory
     const auto & g = b.geometry;
     const std::vector<size_t> k_bytes = times(b.kv.k_row, n_rows), v_bytes = times(b.kv.v_row, n_rows);
@@ -533,20 +543,31 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     }
     // her indexer stream (format 5), checked against this memory's indexer exactly as her attention is; a record before
     // format 5 is read only for a memory without one
-    const uint32_t idx_cells = b.idx.cells.size();
+    uint32_t idx_cells = b.idx.cells.size();
     llama_kv_cells idx_restored;
     std::vector<llama_persona_rows> idx_k, idx_v;
     uint32_t idx_rows = 0;
+    std::vector<size_t> idx_k_bytes, idx_v_bytes;
+    std::vector<std::fpos_t> idx_k_at, idx_v_at;
+    bool idx_to_storage = false;
     if (version >= 5) {
         const uint64_t idx_layout = r.get<uint64_t>();
         idx_rows = r.get<uint32_t>();
         if (!r.ok) {
             return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
-        if (idx_layout != b.idx.rows_layout || idx_rows > idx_cells) {
+        if (idx_layout != b.idx.rows_layout || idx_rows > (b.idx.pool_most ? b.idx.pool_most : idx_cells)) {
             return mismatch;
         }
-        if (!r.rows(idx_k, times(b.idx.k_row, idx_rows)) || !r.rows(idx_v, times(b.idx.v_row, idx_rows))) {
+        idx_cells = b.idx.pool_most ? idx_rows : idx_cells;
+        // where her attention's are: in her storage already, landing there at the commit, or read here
+        idx_k_bytes = times(b.idx.k_row, idx_rows);
+        idx_v_bytes = times(b.idx.v_row, idx_rows);
+        idx_to_storage = rows_here && b.idx.storage.held();
+        const bool idx_here = rows_here && !idx_to_storage;
+        if ((idx_to_storage && (!r.skip_rows(idx_k_at, idx_k_bytes) || !r.skip_rows(idx_v_at, idx_v_bytes)))
+                || (idx_here && (!r.rows(idx_k, idx_k_bytes) || !r.rows(idx_v, idx_v_bytes)))
+                || (!rows_here && !b.idx.storage.held() && (!r.rows(idx_k, idx_k_bytes) || !r.rows(idx_v, idx_v_bytes)))) {
             return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
         if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored); got != cells_read::done) {
@@ -594,8 +615,17 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     b.kv.cells.swap(restored);
     b.idx.n_rows = idx_rows;
     b.idx.rows_id = 0;
-    b.idx.k.swap(idx_k);
-    b.idx.v.swap(idx_v);
+    if (idx_to_storage) {
+        if (!r.land_rows(idx_k_at, idx_k_bytes, b.idx.storage.k) || !r.land_rows(idx_v_at, idx_v_bytes, b.idx.storage.v)) {
+            b.kv.n_rows = 0;
+            b.idx.n_rows = 0;
+            b.owned = false;
+            return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        }
+    } else if (!b.idx.storage.held()) {
+        b.idx.k.swap(idx_k);
+        b.idx.v.swap(idx_v);
+    }
     b.idx.cells.swap(idx_restored);
     b.rs.has_state = has_state;
     b.rs.pos = rs_pos;

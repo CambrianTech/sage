@@ -555,6 +555,63 @@ static void oldest_rows_out_under_a_shared_head(llama_model * model) {
     require(same == ref.size(), "B's steps while A was partly out and A's after equal nobody having been paged");
 }
 
+// A restart in a pool: her rows saved into her attached storage and her record written, the context gone, a new pool
+// context, her storage attached again, her record read, she binds and continues as if nothing happened. `rows_then`
+// and `rows_now`: the rows the owner gave a mind before and after the restart.
+static void survives_a_restart(llama_model * model, uint32_t rows_then, uint32_t rows_now) {
+    constexpr int A = 0, WARM = 30, AFTER = 20;
+    std::vector<logits_t> ref;
+    {
+        minds r(model, true);
+        for (int i = 0; i < MINDS; ++i) { r.prefill(i); }
+        for (int s = 0; s < WARM; ++s) { r.step(s % MINDS); }
+        for (int s = 0; s < AFTER; ++s) { ref.push_back(r.step(A)); }
+    }
+    const std::string path = "test-persona-pool-restart.cpb";
+    const size_t page = 1u << 16;
+    std::vector<uint8_t> mem;
+    void * base = nullptr;
+    size_t stored = 0;
+    llama_pos pos_a = 0;
+    llama_token next_a = 0;
+    {
+        minds m(model, true);
+        require(llama_persona_pool_set_rows(m.ctx, rows_then), "the owner gives a mind her rows");
+        for (int i = 0; i < MINDS; ++i) { m.prefill(i); }
+        for (int s = 0; s < WARM; ++s) { m.step(s % MINDS); }
+        stored = llama_persona_storage_bytes(m.ctx);
+        mem.resize(8 * stored + 2 * page); // room for the storage a later context may ask for
+        base = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(mem.data()) + page - 1) & ~(uintptr_t) (page - 1));
+        llama_persona * a = llama_persona_init(m.ctx, 0xA, 1);
+        require(a != nullptr, "her persona");
+        require_move(llama_persona_storage_attach(m.ctx, a, base, stored + page), llama_persona_move::done, "her storage attached");
+        require_move(llama_persona_save(m.ctx, A, a), llama_persona_move::done, "her save before the stop");
+        require_move(llama_persona_write_file(a, path.c_str(), 5), llama_persona_move::done, "her record written");
+        llama_persona_free(a);
+        pos_a = m.pos[A];
+        next_a = m.next[A];
+    }
+    minds m(model, true);
+    require(llama_persona_pool_set_rows(m.ctx, rows_now), "the owner gives a mind her rows after the restart");
+    const size_t now = llama_persona_storage_bytes(m.ctx);
+    llama_persona * back = llama_persona_init(m.ctx, 0xA, 1);
+    require(back != nullptr, "her persona after the restart");
+    require_move(llama_persona_storage_attach(m.ctx, back, base, now + page), llama_persona_move::done, "her storage attached again");
+    const int32_t read = llama_persona_read_file(back, path.c_str(), 5);
+    fprintf(stderr, "test-persona-pool: restart, rows %u then %u: storage %zu then %zu bytes, her record reads: %s\n",
+            rows_then, rows_now, stored, now, llama_persona_status_name(read));
+    require_move(read, llama_persona_move::done, "her record reads after a restart");
+    require_move(llama_persona_bind(m.ctx, A, back), llama_persona_move::done, "she binds after a restart");
+    m.pos[A] = pos_a;
+    m.next[A] = next_a;
+    size_t same = 0;
+    for (int s = 0; s < AFTER; ++s) { same += identical(ref[s], m.step(A)); }
+    fprintf(stderr, "test-persona-pool: restart, rows %u then %u: her next %d steps byte-identical=%zu of %d\n", rows_then, rows_now, AFTER, same, AFTER);
+    require(same == (size_t) AFTER, "her steps after a restart equal never having stopped");
+    llama_persona_free(back);
+    std::remove(path.c_str());
+}
+
 // The worst-case graph is reserved at a mind's rows, one pad of them until the pool's owner says more. A mind who
 // grows past what was reserved is still served (the scheduler retakes the reserve when it meets the wider graph), and
 // when the owner gives her window the reserve is retaken once. What she computes is the same whenever the owner spoke:
@@ -718,6 +775,7 @@ int main(int argc, char ** argv) {
     paged_image_equals_resident(model);
     pressure_and_repeated_pages(model);
     grows_past_the_reserve(model);
+    survives_a_restart(model, WINDOW, WINDOW);
     oldest_rows_out_and_back(model);
     oldest_rows_out_under_a_shared_head(model);
 
