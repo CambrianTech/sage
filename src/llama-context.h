@@ -81,6 +81,7 @@ struct llama_context {
     // minds each at her rows, and a batch carrying more is refused before anything is computed.
     bool     persona_pool_set_minds(uint32_t minds);
     uint32_t persona_pool_reserve_seqs() const;
+    static uint32_t persona_pool_minds_at_creation(uint32_t n_seq_step, uint32_t n_seq_max);
     bool     persona_pool_refuses(const llama_batch_ext & batch) const;
     // Continuum (llama-context-persona.cpp, tiles): a mind's oldest rows out of the pool and back by position
     llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out);

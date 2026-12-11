@@ -241,6 +241,8 @@ llama_context::llama_context(
 
     cparams.ctx_other = nullptr;
 
+    persona_pool_minds = persona_pool_minds_at_creation(params.n_seq_step, cparams.n_seq_max); // Continuum (llama-context-persona.cpp)
+
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
@@ -4344,6 +4346,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.n_seq_step                  =*/ 0,
     };
 
     return result;

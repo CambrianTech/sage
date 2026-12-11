@@ -362,6 +362,15 @@ bool llama_context::persona_pool_set_minds(uint32_t minds) {
     return true;
 }
 
+// The minds a step carries, said at creation (llama_context_params.n_seq_step), so the context's first reserve is
+// taken at that width. Said only after, the creation reserve covered every sequence at her full rows, and a model whose
+// attention scales with them could not be made at all: Qwen4 at a 1,048,576-cell pool with 20 sequences planned
+// 75,156 MiB of Metal compute against 7,974 at one (llama-fit-params, the M5, 2026-12-11 22:0xZ); creation asked
+// 78,803,302,016 bytes and was refused (21:23:29Z).
+uint32_t llama_context::persona_pool_minds_at_creation(uint32_t n_seq_step, uint32_t n_seq_max) {
+    return n_seq_step == 0 ? 0 : std::min(n_seq_step, n_seq_max);
+}
+
 uint32_t llama_context::persona_pool_reserve_seqs() const {
     return persona_pool_minds == 0 ? cparams.n_seq_max : std::min(persona_pool_minds, cparams.n_seq_max);
 }
