@@ -33,7 +33,8 @@ static std::vector<float> run(bool listed, int64_t kv0) {
     std::vector<float> kk((size_t) (D*M*HKV)), vv((size_t) (D*M*HKV));
     for (auto & x : kk) { x = u(rng); }
     for (auto & x : vv) { x = u(rng); }
-    auto at = [&](int64_t j) { return listed ? (j*7 + 3) % POOL : j; };
+    // unsorted and interleaved, as a pool leaves her cells: 97 is coprime with POOL, and the walk wraps it several times
+    auto at = [&](int64_t j) { return listed ? (j*97 + 3) % POOL : j; };
     if (listed) {
         fill(k); // other minds' rows: anything, never read
         fill(v);
