@@ -302,8 +302,15 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
                     max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     }
 
-    LLAMA_LOG_INFO("%s: the attention backward is %s\n", __func__,
-            cparams.fa_back_native ? "one op (ggml_flash_attn_back): no score is kept" : "composed from tiles (a device has no ggml_flash_attn_back kernel)");
+    // a fast-path miss is said where it is read: composed, a lesson's graph grows with every row its attention's view
+    // holds (the M5 served Q4_0, Metal's kernel took F32/F16/Q8_0, and its lessons were refused at 13 to 58 GiB for
+    // weeks behind an info line no log kept)
+    if (cparams.fa_back_native) {
+        LLAMA_LOG_INFO("%s: the attention backward is one op (ggml_flash_attn_back): no score is kept\n", __func__);
+    } else if (cparams.flash_attn) {
+        LLAMA_LOG_WARN("%s: the attention backward is COMPOSED FROM TILES: a device has no ggml_flash_attn_back kernel for this model's attention at this cache's types; "
+                "a lesson's graph grows with the whole view its attention reads\n", __func__);
+    }
 
     // one target token per row: no one-hot tensor as wide as the vocabulary beside the logits
     ggml_opt_params opt_params = opt_params_for(lopt_params);
