@@ -14,8 +14,17 @@
 // then holds the cells [top, top + n_tokens) above every used cell of her stream, or stays short when the cells above
 // her top cannot hold them (no slot: the decode refuses, as a full cache does). false: not a lesson, the search
 // places the rows as it always has.
+void llama_kv_cache::lesson_listed(bool listed) {
+    lesson_list = listed;
+}
+
+// Where her lesson's backward reads her row list (the pool, llm_graph_pool_walks), the list is her cells in position
+// order and her lesson's rows, the newest positions, are its last entries wherever they sit (lesson_list_end checks
+// it): the search places them in free cells as any step's rows. Kept on top there, every lesson was refused once any
+// mind held the pool's last cell, however many cells were free (the M5, 2026-12-11 20:25-20:34Z: "a lesson of 2 rows
+// does not fit above her top cell 1048575 of 1048576" 214 times, Aris refused at one position for 43 s, ~600k free).
 bool llama_kv_cache::lesson_on_top(const llama_ubatch & ubatch, uint32_t s, uint32_t n_tokens, const llama_kv_cells & cells, std::vector<uint32_t> & idxs) const {
-    if (ubatch.label == nullptr) {
+    if (ubatch.label == nullptr || lesson_list) {
         return false;
     }
     bool lesson = false;

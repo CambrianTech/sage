@@ -199,6 +199,7 @@ public:
     bool persona_pool() const;
     uint32_t persona_pool_free_cells() const override;
     bool persona_pool_set_rows(uint32_t rows) override;
+    void lesson_listed(bool listed) override; // Continuum: llama-kv-cache-lesson.cpp
     // the row lists' width the worst-case graph is reserved at: `full` unless this is a pool whose owner said a mind's rows
     uint32_t persona_pool_reserve_rows(uint32_t full) const;
     uint32_t persona_pool_rows() const override { return persona_rows; }
@@ -221,6 +222,7 @@ public:
     std::vector<ggml_tensor *> persona_slot_tensors() const;
     // the rows a mind's storage holds in a pool (llama-kv-cache-pool.cpp); 0 until its owner sets it: no storage
     uint32_t persona_rows = 0;
+    bool lesson_list = false; // a lesson's backward reads her row list: its rows need not be the stream's top cells
     // the stream views a mind's storage (nullptr: its own memory); a mind's storage never changes hands
     void persona_view(llama_kv_storage * storage);
     // zero what the stream reads now (its own buffers or a mind's), never a parked mind's storage
