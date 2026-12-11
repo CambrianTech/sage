@@ -558,12 +558,15 @@ static void oldest_rows_out_under_a_shared_head(llama_model * model) {
 // A restart in a pool: her rows saved into her attached storage and her record written, the context gone, a new pool
 // context, her storage attached again, her record read, she binds and continues as if nothing happened. `rows_then`
 // and `rows_now`: the rows the owner gave a mind before and after the restart.
-static void survives_a_restart(llama_model * model, uint32_t rows_then, uint32_t rows_now) {
+// `gap`: positions she passes over before her steps, so she lived to a position past the rows her record holds
+static void survives_a_restart(llama_model * model, uint32_t rows_then, uint32_t rows_now, int gap = 0) {
     constexpr int A = 0, WARM = 30, AFTER = 20;
     std::vector<logits_t> ref;
     {
         minds r(model, true);
+        if (gap > 0) { llama_set_routing_capture(r.ctx, true); } // her routing is kept by position (a dense model keeps none)
         for (int i = 0; i < MINDS; ++i) { r.prefill(i); }
+        r.pos[A] += gap;
         for (int s = 0; s < WARM; ++s) { r.step(s % MINDS); }
         for (int s = 0; s < AFTER; ++s) { ref.push_back(r.step(A)); }
     }
@@ -577,7 +580,9 @@ static void survives_a_restart(llama_model * model, uint32_t rows_then, uint32_t
     {
         minds m(model, true);
         require(llama_persona_pool_set_rows(m.ctx, rows_then), "the owner gives a mind her rows");
+        if (gap > 0) { llama_set_routing_capture(m.ctx, true); } // her routing is kept by position (a dense model keeps none)
         for (int i = 0; i < MINDS; ++i) { m.prefill(i); }
+        m.pos[A] += gap;
         for (int s = 0; s < WARM; ++s) { m.step(s % MINDS); }
         stored = llama_persona_storage_bytes(m.ctx);
         mem.resize(8 * stored + 2 * page); // room for the storage a later context may ask for
@@ -592,6 +597,7 @@ static void survives_a_restart(llama_model * model, uint32_t rows_then, uint32_t
         next_a = m.next[A];
     }
     minds m(model, true);
+    if (gap > 0) { llama_set_routing_capture(m.ctx, true); }
     require(llama_persona_pool_set_rows(m.ctx, rows_now), "the owner gives a mind her rows after the restart");
     const size_t now = llama_persona_storage_bytes(m.ctx);
     llama_persona * back = llama_persona_init(m.ctx, 0xA, 1);
@@ -776,6 +782,8 @@ int main(int argc, char ** argv) {
     pressure_and_repeated_pages(model);
     grows_past_the_reserve(model);
     survives_a_restart(model, WINDOW, WINDOW);
+    // regression for the M5 2026-12-11 (6c50a2f1 cold at three restarts): what this catches: a record bounded by the rows she holds, refusing a mind who lived more positions
+    survives_a_restart(model, WINDOW, WINDOW, 64);
     oldest_rows_out_and_back(model);
     oldest_rows_out_under_a_shared_head(model);
 

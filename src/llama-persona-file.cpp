@@ -584,14 +584,17 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     } else {
         idx_restored.resize(idx_cells);
     }
-    // her lived routing (format 3), bounded by this stream before anything is allocated: at most a flag per cell and layer,
+    // her lived routing (format 3), bounded before anything is allocated: at most a flag per POSITION and layer. It is
+    // keyed by position (llama_lived_routing::write), and she lived more positions than the rows she holds once any row
+    // of hers was removed, so the bound is the positions this stream or pool gives a mind, never her rows now (bounded
+    // by her rows in a pool, 6c50a2f1 was refused at three M5 restarts on 2026-12-11 while six beside her resumed),
     // and ids per flag at most MAX_USED, exactly the flags times what each row used
     llama_routing_rows routing;
     if (version >= 3) {
         const uint32_t n_used = r.get<uint32_t>();
         const uint64_t n_flags = r.get<uint64_t>();
         // every layer is an attention or a recurrent one (a hybrid has both), so their counts bound the layers routed
-        const uint64_t most = (uint64_t) stream_cells * (uint64_t) (b.kv.k_row.size() + g.rs_bytes.size() / PARTS);
+        const uint64_t most = (uint64_t) (b.kv.pool_most ? b.kv.pool_most : b.kv.cells.size()) * (uint64_t) (b.kv.k_row.size() + g.rs_bytes.size() / PARTS);
         if (!r.ok || n_used > MAX_USED || n_flags > most || (n_flags > 0 && n_used == 0)) {
             return r.ok ? refuse("the record's lived routing is larger than her rows allow") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
