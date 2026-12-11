@@ -4721,7 +4721,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_FLASH_ATTN_BACK:
-            return ggml_cuda_flash_attn_back_supported(op);
+            // through a row list (GGML_FA_BACK_SRC_KV_ROWS) fa-back.cu does not read yet: the graph keeps the dense back mask here
+            return op->src[GGML_FA_BACK_SRC_KV_ROWS] == nullptr && ggml_cuda_flash_attn_back_supported(op);
         // Continuum fork: index labels (I32) beside per-row weights, outside upstream's all-F32 training group
         case GGML_OP_CROSS_ENTROPY_LOSS:
             return op->src[2] == nullptr || op->src[1]->type == GGML_TYPE_I32;

@@ -25,6 +25,7 @@ struct llama_cparams {
     // the attention backward is one op (ggml_flash_attn_back) on every device that would run it
     // (llama_context::opt_init probes them), else the composed tiles
     bool     fa_back_native = false;
+    bool     fa_back_rows   = false; // the one op also reads K/V through a row list (ggml_flash_attn_back's kv_rows)
     bool     walk_exact     = false;
     bool     walk_active    = false;
     uint32_t walk_grad_from = 0;

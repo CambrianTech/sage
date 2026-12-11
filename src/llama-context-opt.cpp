@@ -44,7 +44,7 @@ static bool llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
 
 // whether every GPU this context computes on has a kernel for ggml_flash_attn_back, at this
 // model's attention shape and this context's cache types (the CPU has one)
-bool llama_context::opt_fa_back_native() const {
+bool llama_context::opt_fa_back_native(bool rows) const {
     const llama_hparams & hp = model.hparams;
     uint32_t il = 0;
     while (il < hp.n_layer() && hp.is_recr(il)) {
@@ -61,7 +61,7 @@ bool llama_context::opt_fa_back_native() const {
     if (kv == nullptr) {
         return false;
     }
-    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true };
+    ggml_init_params ip = { 9*ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true };
     ggml_context_ptr ctx(ggml_init(ip));
     const int64_t H = hp.n_head(il), Hkv = hp.n_head_kv(il), D = hp.n_embd_head_k(il), Dv = hp.n_embd_head_v(il);
     ggml_tensor * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, D,  8,  H);
@@ -69,7 +69,9 @@ bool llama_context::opt_fa_back_native() const {
     ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), kv->type_v(), Dv, 64, Hkv);
     ggml_tensor * m = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 8);
     ggml_tensor * d = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, Dv, H, 8);
-    ggml_tensor * op = ggml_flash_attn_back(ctx.get(), q, k, v, m, d, 1.0f, 0);
+    // through a row list: a lesson in a cache several minds share then costs her rows, never the cache's
+    ggml_tensor * r = rows ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 64) : nullptr;
+    ggml_tensor * op = ggml_flash_attn_back(ctx.get(), q, k, v, r, m, d, 1.0f, 0);
     for (const auto & backend : backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
         const auto type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
@@ -170,7 +172,8 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory
     opt_shadow = params.adapter;
     opt_n_ctx_train = n_ctx();
     cparams.training = true;
-    cparams.fa_back_native = opt_fa_back_native();
+    cparams.fa_back_native = opt_fa_back_native(false);
+    cparams.fa_back_rows   = cparams.fa_back_native && opt_fa_back_native(true);
     size_t max_nodes = graph_max_nodes();
     if (cparams.flash_attn && !cparams.fa_back_native) {
         max_nodes += (size_t) model.hparams.n_layer() * ggml_flash_attn_ext_back_n_nodes(opt_n_ctx_train, 0);
@@ -291,7 +294,8 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     // attention layer's tiled backward adds for this window (one count, owned by ggml).
     // the attention backward: one op where every GPU has the kernel, else composed tiles whose node
     // count grows with the window (decided first: it sizes the graph)
-    cparams.fa_back_native = opt_fa_back_native();
+    cparams.fa_back_native = opt_fa_back_native(false);
+    cparams.fa_back_rows   = cparams.fa_back_native && opt_fa_back_native(true);
     {
         size_t max_nodes = graph_max_nodes();
         if (cparams.flash_attn && !cparams.fa_back_native) {
@@ -307,6 +311,10 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     // weeks behind an info line no log kept)
     if (cparams.fa_back_native) {
         LLAMA_LOG_INFO("%s: the attention backward is one op (ggml_flash_attn_back): no score is kept\n", __func__);
+        if (!cparams.fa_back_rows) {
+            LLAMA_LOG_WARN("%s: the attention backward does NOT read K/V through a row list on a device here: a lesson riding a decode "
+                    "reads the whole cache view by a dense mask, every mind's cells in a pool\n", __func__);
+        }
     } else if (cparams.flash_attn) {
         LLAMA_LOG_WARN("%s: the attention backward is COMPOSED FROM TILES: a device has no ggml_flash_attn_back kernel for this model's attention at this cache's types; "
                 "a lesson's graph grows with the whole view its attention reads\n", __func__);

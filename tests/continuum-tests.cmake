@@ -68,6 +68,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-tokens-range.cpp)
     target_include_directories(test-server-tokens-range PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     target_link_libraries(test-server-tokens-range PRIVATE server-context)
+    # the attention backward through a row list equals it over those rows gathered (sage card 84822e51), CPU reference
+    llama_build_and_test(test-fa-back-rows.cpp)
     # a persona's state moved raw between the memory and host memory is byte-identical, and a refused move changes
     # nothing (CONTINUUM-ENGINE 4.14): on a plain KV model, on the generated hybrid (qwen35moe: attention + recurrent),
     # and on the hybrid with the rollback groups serving's draft-mtp configuration creates

@@ -2398,11 +2398,16 @@ extern "C" {
     // dK and dV cover the key rows [kv0, M) only (row j at j - kv0): keys before kv0 are constants
     // whose gradient nobody reads (a frozen served prefix), so it is neither computed nor stored.
     // dQ always sums over every key.
+    // kv_rows (I32 [M], or NULL): the keys are the M rows of k and v the list names, key j at row kv_rows[j], as the
+    // forward's ggml_flash_attn_ext_rows reads them. M, the mask's key axis, kv0 and dK/dV are then the LIST's: a mind
+    // whose cells lie among others' in one cache costs her own rows, never the cache's
+    // (ggml_flash_attn_back_n_keys). NULL: the keys are k's rows in order.
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,
            struct ggml_tensor  * q,
            struct ggml_tensor  * k,
            struct ggml_tensor  * v,
+           struct ggml_tensor  * kv_rows,
            struct ggml_tensor  * mask,
            struct ggml_tensor  * d,
            float                 scale,
@@ -2414,6 +2419,9 @@ extern "C" {
     // (the Metal kernel computes the same rule, kernel_flash_attn_back_scale)
     GGML_API float ggml_flash_attn_back_scale(float max_abs_do);
     GGML_API size_t ggml_flash_attn_back_offset(const struct ggml_tensor * back, int part);
+    // the keys a ggml_flash_attn_back reads: its list's length, or k's rows without one
+    GGML_API int64_t ggml_flash_attn_back_n_keys(const struct ggml_tensor * back);
+    #define GGML_FA_BACK_SRC_KV_ROWS 5
 
     // FLASH_ATTN_EXT's sources past its own five (q, k, v, mask, sinks), each in its own slot, read by name and
     // never by number: two features once shared src[5], so the CPU and CUDA kernels read the exact walk's F32 K tap

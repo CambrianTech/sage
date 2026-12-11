@@ -3562,8 +3562,11 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch, cparams.training && !cparams.walk_active);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
-        // Continuum: a lesson riding a decode attends through serving's kv_rows; its backward reads the dense mask
-        if (cparams.training && !cparams.walk_active && inp->self_attn_mask.rows != nullptr) {
+        // Continuum: a lesson riding a decode attends through serving's kv_rows. Its backward reads the same list where
+        // every device has that op (cparams.fa_back_rows, one slice): no mask the size of the cache view exists.
+        // Elsewhere (CUDA until fa-back.cu reads a list; several slices in one ubatch) it reads the dense mask.
+        if (cparams.training && !cparams.walk_active && inp->self_attn_mask.rows != nullptr
+                && !(cparams.fa_back_rows && inp->self_attn_mask.rows->ne[1] == 1)) {
             inp->self_attn_mask_back.n_kv = mctx_cur->get_n_kv();
             inp->self_attn_mask_back.raw  = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
             ggml_set_name(inp->self_attn_mask_back.raw, "attn_inp_kq_mask_back");

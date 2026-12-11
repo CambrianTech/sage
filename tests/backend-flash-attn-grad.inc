@@ -60,23 +60,26 @@ struct test_flash_attn_back : public test_case {
     const int64_t   hs, nh, nhkv, kv, nb;
     const ggml_type type_kv;
     const int64_t   kv0; // the first key row with a dK/dV (a frozen prefix before it)
+    const int64_t   pool; // > 0: k and v hold `pool` rows and the keys are `kv` of them through a row list, scattered
 
     std::string vars() override {
-        return VARS_TO_STR7(hs, nh, nhkv, kv, nb, type_kv, kv0);
+        return VARS_TO_STR8(hs, nh, nhkv, kv, nb, type_kv, kv0, pool);
     }
 
     test_flash_attn_back(int64_t hs = 128, int64_t nh = 8, int64_t nhkv = 2, int64_t kv = 512, int64_t nb = 64, ggml_type type_kv = GGML_TYPE_F16,
-            int64_t kv0 = 0)
-        : hs(hs), nh(nh), nhkv(nhkv), kv(kv), nb(nb), type_kv(type_kv), kv0(kv0) {}
+            int64_t kv0 = 0, int64_t pool = 0)
+        : hs(hs), nh(nh), nhkv(nhkv), kv(kv), nb(nb), type_kv(type_kv), kv0(kv0), pool(pool) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, nb, nh);
-        ggml_tensor * k = ggml_new_tensor_3d(ctx, type_kv, hs, kv, nhkv);
-        ggml_tensor * v = ggml_new_tensor_3d(ctx, type_kv, hs, kv, nhkv);
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, type_kv, hs, pool > 0 ? pool : kv, nhkv);
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, type_kv, hs, pool > 0 ? pool : kv, nhkv);
+        ggml_tensor * r = pool > 0 ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv) : nullptr;
+        if (r) { ggml_set_name(r, "rows"); }
         ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, nb);
         ggml_tensor * d = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, nh, nb);
         ggml_set_name(q, "q"); ggml_set_name(k, "k"); ggml_set_name(v, "v"); ggml_set_name(m, "m"); ggml_set_name(d, "d");
-        ggml_tensor * out = ggml_flash_attn_back(ctx, q, k, v, m, d, 1.0f/sqrtf((float) hs), kv0);
+        ggml_tensor * out = ggml_flash_attn_back(ctx, q, k, v, r, m, d, 1.0f/sqrtf((float) hs), kv0);
         ggml_set_name(out, "out");
         return out;
     }
@@ -85,6 +88,11 @@ struct test_flash_attn_back : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "rows") == 0) {
+                // her cells among others': key j at row (j*7 + 3) % pool, distinct while 7 and pool are coprime
+                std::vector<int32_t> ids((size_t) kv);
+                for (int64_t j = 0; j < kv; ++j) { ids[(size_t) j] = (int32_t) ((j*7 + 3) % pool); }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size()*sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
             }

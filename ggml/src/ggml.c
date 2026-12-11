@@ -5837,15 +5837,21 @@ float ggml_flash_attn_back_scale(float max_abs_do) {
     return ldexpf(1.0f, k < -24 ? -24 : (k > 40 ? 40 : k));
 }
 
+int64_t ggml_flash_attn_back_n_keys(const struct ggml_tensor * back) {
+    const struct ggml_tensor * rows = back->src[GGML_FA_BACK_SRC_KV_ROWS];
+    return rows ? rows->ne[0] : back->src[1]->ne[1];
+}
+
 size_t ggml_flash_attn_back_offset(const struct ggml_tensor * back, int part) {
     const struct ggml_tensor * q = back->src[0];
     const struct ggml_tensor * k = back->src[1];
     const struct ggml_tensor * v = back->src[2];
-    const int64_t kv0 = ggml_get_op_params_i32(back, 1); // dK/dV hold the key rows [kv0, M)
+    const int64_t kv0 = ggml_get_op_params_i32(back, 1); // dK/dV hold the keys [kv0, M)
+    const int64_t M   = ggml_flash_attn_back_n_keys(back);
     const size_t sizes[3] = {
         GGML_PAD((size_t) q->ne[0]*q->ne[1]*q->ne[2]*sizeof(float), GGML_MEM_ALIGN),
-        GGML_PAD((size_t) k->ne[0]*(k->ne[1] - kv0)*k->ne[2]*sizeof(float), GGML_MEM_ALIGN),
-        GGML_PAD((size_t) v->ne[0]*(v->ne[1] - kv0)*v->ne[2]*sizeof(float), GGML_MEM_ALIGN),
+        GGML_PAD((size_t) k->ne[0]*(M - kv0)*k->ne[2]*sizeof(float), GGML_MEM_ALIGN),
+        GGML_PAD((size_t) v->ne[0]*(M - kv0)*v->ne[2]*sizeof(float), GGML_MEM_ALIGN),
     };
     size_t offs = 0;
     for (int i = 0; i < part; ++i) {
@@ -5859,22 +5865,25 @@ struct ggml_tensor * ggml_flash_attn_back(
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
         struct ggml_tensor  * v,
+        struct ggml_tensor  * kv_rows,
         struct ggml_tensor  * mask,
         struct ggml_tensor  * d,
         float                 scale,
         int64_t               kv0) {
-    // q [D, N, H, 1], k [D, M, Hkv, 1], v [Dv, M, Hkv, 1], d [Dv, H, N, 1], mask [M', N', 1|H, 1]
-    GGML_ASSERT(kv0 >= 0 && kv0 < k->ne[1] && kv0 <= INT32_MAX);
+    // q [D, N, H, 1], k [D, M, Hkv, 1], v [Dv, M, Hkv, 1], d [Dv, H, N, 1], mask [M', N', 1|H, 1]; with kv_rows M is the list's
+    GGML_ASSERT(!kv_rows || (kv_rows->type == GGML_TYPE_I32 && kv_rows->ne[1] == 1 && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1 && "one list: one query slice"));
+    const int64_t M = kv_rows ? kv_rows->ne[0] : k->ne[1];
+    GGML_ASSERT(kv0 >= 0 && kv0 < M && kv0 <= INT32_MAX);
     GGML_ASSERT(q->type == GGML_TYPE_F32 && d->type == GGML_TYPE_F32);
     GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && "one sequence stream");
     GGML_ASSERT(k->ne[0] == q->ne[0] && v->ne[1] == k->ne[1] && v->ne[2] == k->ne[2]);
     GGML_ASSERT(q->ne[2] % k->ne[2] == 0);
     GGML_ASSERT(d->ne[0] == v->ne[0] && d->ne[1] == q->ne[2] && d->ne[2] == q->ne[1]);
-    GGML_ASSERT(!mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= k->ne[1] && mask->ne[1] >= q->ne[1]));
+    GGML_ASSERT(!mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= M && mask->ne[1] >= q->ne[1]));
 
     const size_t rows  = (size_t) q->ne[1]*q->ne[2];
     struct ggml_tensor tmp = { 0 };
-    tmp.src[0] = q; tmp.src[1] = k; tmp.src[2] = v;
+    tmp.src[0] = q; tmp.src[1] = k; tmp.src[2] = v; tmp.src[GGML_FA_BACK_SRC_KV_ROWS] = kv_rows;
     ggml_set_op_params_i32(&tmp, 1, (int32_t) kv0);
     const size_t bytes = ggml_flash_attn_back_offset(&tmp, 3) + (2*rows + 1)*sizeof(float); // lse, D, the dO scale
 
@@ -5888,6 +5897,7 @@ struct ggml_tensor * ggml_flash_attn_back(
     result->src[2] = v;
     result->src[3] = mask;
     result->src[4] = d;
+    result->src[GGML_FA_BACK_SRC_KV_ROWS] = kv_rows;
 
     return result;
 }
@@ -7304,8 +7314,14 @@ static void ggml_flash_attn_ext_backward(
 
     // through kv_rows the backward reads K/V whole, every query slice as one stream, by the dense back mask
     // (ggml_flash_attn_ext_set_back_mask): the forward stays serving's kernel, the gradient is the same attention's
-    if (tensor->src[GGML_FA_SRC_KV_ROWS] != NULL) {
-        GGML_ASSERT(tensor->src[GGML_FA_SRC_BACK_MASK] != NULL && "flash_attn_ext backward through kv_rows: set its back mask");
+    // Without a back mask the backward reads K/V through the forward's own list and mask (ggml_flash_attn_back's
+    // kv_rows): the keys, kv0, the tail and dK/dV are then the LIST's, so the step costs her rows and never the cache's.
+    struct ggml_tensor * rows = NULL;
+    if (tensor->src[GGML_FA_SRC_KV_ROWS] != NULL && tensor->src[GGML_FA_SRC_BACK_MASK] == NULL) {
+        rows = tensor->src[GGML_FA_SRC_KV_ROWS];
+        GGML_ASSERT(ggml_get_op_params_i32(tensor, 5) == GGML_FA_BACK_NATIVE && "flash_attn_ext backward through kv_rows without a back mask is the one op");
+        GGML_ASSERT(rows->ne[1] == 1 && q->ne[3] == 1 && "flash_attn_ext backward through kv_rows without a back mask: one query slice");
+    } else if (tensor->src[GGML_FA_SRC_KV_ROWS] != NULL) {
         mask = tensor->src[GGML_FA_SRC_BACK_MASK];
         if (q->ne[3] > 1) {
             const int64_t n = q->ne[1]*q->ne[3];
@@ -7338,7 +7354,8 @@ static void ggml_flash_attn_ext_backward(
     // the sinks' rows (ggml_flash_attn_ext_set_grad_tail) is computed with them and routed to no one
     const bool sunk = tensor->src[GGML_FA_SRC_K_CUR] != NULL;
     const int64_t tail = sunk ? ggml_get_op_params_i32(tensor, 6) : 0;
-    int64_t kv0 = sunk ? k->ne[1] - tail - tensor->src[GGML_FA_SRC_K_CUR]->ne[2] - (tensor->src[GGML_FA_SRC_K_TAP] ? tensor->src[GGML_FA_SRC_K_TAP]->ne[2] : 0) : 0;
+    const int64_t n_keys = rows ? rows->ne[0] : k->ne[1];
+    int64_t kv0 = sunk ? n_keys - tail - tensor->src[GGML_FA_SRC_K_CUR]->ne[2] - (tensor->src[GGML_FA_SRC_K_TAP] ? tensor->src[GGML_FA_SRC_K_TAP]->ne[2] : 0) : 0;
     if (sunk) {
         size_t is = 0;
         dk_needed = ggml_backward_needs_grad(cgraph, grads_needed, tensor->src[GGML_FA_SRC_K_TAP], &is) || ggml_backward_needs_grad(cgraph, grads_needed, tensor->src[GGML_FA_SRC_K_CUR], &is);
@@ -7351,11 +7368,13 @@ static void ggml_flash_attn_ext_backward(
         // gradient, so the K/V gradient is one row, never the window: dQ alone still reads every cached row, as the forward
         // does (one labelled row at 32k cached: 103 ms of FLASH_ATTN_BACK writing dK/dV for all 32k rows, the M5 0.8B)
         if (!sunk && !dk_needed && !dv_needed) {
-            kv0 = k->ne[1] - 1;
+            kv0 = n_keys - 1;
         }
-        struct ggml_tensor * b = ggml_flash_attn_back(ctx, q, k, v, mask, grad, scale, kv0);
-        // views of the packed result: dQ shaped like q, dK/dV like k/v from row kv0
-        const int64_t L = k->ne[1] - kv0;
+        // a cache read through a list is a constant to the step: only sinks (the list's last rows) take a K/V gradient
+        GGML_ASSERT((rows == NULL || sunk || (!dk_needed && !dv_needed)) && "flash_attn_ext backward through kv_rows: K/V gradients go to grad sinks");
+        struct ggml_tensor * b = ggml_flash_attn_back(ctx, q, k, v, rows, mask, grad, scale, kv0);
+        // views of the packed result: dQ shaped like q, dK/dV like k/v from key kv0
+        const int64_t L = n_keys - kv0;
         struct ggml_tensor * dq = ggml_view_3d(ctx, b, q->ne[0], q->ne[1], q->ne[2], q->ne[0]*sizeof(float), q->ne[0]*q->ne[1]*sizeof(float),
                 ggml_flash_attn_back_offset(b, 0));
         struct ggml_tensor * dk = ggml_view_3d(ctx, b, k->ne[0], L, k->ne[2], k->ne[0]*sizeof(float), k->ne[0]*L*sizeof(float),

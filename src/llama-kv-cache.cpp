@@ -2006,6 +2006,12 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// Continuum: the one fill of a ubatch's kv_rows lists ([n_rows, n_slices], -1 after each slice's cells): the graph's
+// input, and what a lesson's list end is read from (llama-kv-cache-lesson.cpp)
+void llama_kv_cache::fill_kv_rows(const llama_ubatch & ubatch, int32_t * data, int64_t n_rows, int64_t n_slices) const {
+    v_cells[0].get_seq_cells(get_kv_rows_slices(ubatch, (uint32_t) n_slices, n_swa, swa_type), data, n_rows);
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -2015,10 +2021,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const int64_t n_rows   = attn_mask.rows->ne[0];
         const int64_t n_slices = attn_mask.rows->ne[1];
 
-        const auto & cells = v_cells[0];
-        int32_t * data = (int32_t *) attn_mask.rows->data;
-
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        fill_kv_rows(*ubatch, (int32_t *) attn_mask.rows->data, n_rows, n_slices);
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending

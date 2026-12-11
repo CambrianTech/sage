@@ -57,3 +57,31 @@ uint32_t llama_kv_cache_context::get_lesson_view_end() const {
     }
     return kv->lesson_view_end(sinfos[i_cur]);
 }
+
+// The end of the LIST a lesson's attention reads (kv_rows, one slice of `n_rows` entries): the entries before its pad,
+// the last of them the lesson's own rows. Filled exactly as the graph's input is (llama_kv_cells::get_seq_cells), so
+// the sinks the backward takes from the list's end are the cells the forward read there.
+uint32_t llama_kv_cache::lesson_list_end(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t n_rows) const {
+    GGML_ASSERT(sinfo.n_stream() == 1 && sinfo.strm[0] == 0 && "a lesson's view is one stream, the one kv_rows lists");
+    std::vector<int32_t> list(n_rows);
+    fill_kv_rows(ubatch, list.data(), n_rows, 1);
+    uint32_t end = 0;
+    while (end < n_rows && list[end] >= 0) {
+        ++end;
+    }
+    // rows listed anywhere but last would put the gradient on cells the lesson did not write: refused here, loudly
+    const auto & idxs = sinfo.idxs[0];
+    GGML_ASSERT(end >= idxs.size() && "a lesson's rows are in her list");
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        GGML_ASSERT((uint32_t) list[end - idxs.size() + i] == idxs[i] && "a lesson's rows are the last of her list");
+    }
+    return end;
+}
+
+uint32_t llama_kv_cache_context::get_lesson_list_end(const llama_ubatch & ubatch, uint32_t n_rows) const {
+    // a measure prices a lesson ending at its own rows (get_lesson_view_end)
+    if (reserve_rows > 0) {
+        return std::min<uint32_t>(reserve_rows, n_rows);
+    }
+    return kv->lesson_list_end(sinfos[i_cur], ubatch, n_rows);
+}

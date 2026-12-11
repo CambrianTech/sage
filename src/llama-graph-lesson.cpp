@@ -28,14 +28,25 @@ static bool carries_a_lesson(const llama_ubatch & ubatch) {
 }
 
 void llm_graph_context::train_lesson_sinks(const llama_kv_cache_context * mctx_cur, ggml_tensor * k_cur, ggml_tensor * v_cur,
-        bool flash, const ggml_tensor * k, const llm_attn_mask & back) const {
+        bool flash, const ggml_tensor * k, const llm_attn_mask & attn, const llm_attn_mask & back) const {
     // the sinks are flash attention's (the explicit path's backward reads K/V whole), and a lesson's view is one stream:
     // a ubatch of two streams (a neighbour beside her, a cache per mind) trains no lesson (the backward is one stream)
     if (!flash || !carries_a_lesson(ubatch) || k->ne[3] != 1) {
         return;
     }
-    const int64_t end      = mctx_cur->get_lesson_view_end();
     const int64_t n_tokens = k_cur->ne[2];
+    if (attn.rows != nullptr && back.raw == nullptr) {
+        // THROUGH HER LIST (cparams.fa_back_rows): the backward reads the keys serving's forward reads, her cells in the
+        // list's order, by the forward's own mask. Her lesson's rows are the list's last entries before its pad, so the
+        // sinks and the tail are the list's, and the step's cost follows her rows: in a pool the dense mask spanned
+        // every mind's cells (the M5, 2026-12-11: one labelled row, 10 steps, 15.3 s).
+        const int64_t listed = mctx_cur->get_lesson_list_end(ubatch, (uint32_t) attn.rows->ne[0]);
+        GGML_ASSERT(listed >= n_tokens && listed <= attn.rows->ne[0] && "a lesson's rows end her list");
+        walk_grad_tail  = (int32_t) (attn.rows->ne[0] - listed);
+        walk_grad_sinks = { nullptr, k_cur, nullptr, v_cur };
+        return;
+    }
+    const int64_t end      = mctx_cur->get_lesson_view_end();
     GGML_ASSERT(end >= n_tokens && end <= k->ne[2] && "a lesson's rows end her stream's cells");
     // the forward is serving's: a backend picks its attention kernels by the keys it reads (CUDA by n_kv % 256, fattn.cu),
     // so the lesson reads the view padded as serving pads it, and her gathered cells (kv_rows) where serving gathers

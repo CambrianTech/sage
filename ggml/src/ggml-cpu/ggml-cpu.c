@@ -3176,7 +3176,7 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         // per thread: the blocked kernel's scratch (ops.h)
                         const int64_t D  = node->src[0]->ne[0];
-                        const int64_t M  = node->src[1]->ne[1];
+                        const int64_t M  = ggml_flash_attn_back_n_keys(node);
                         const int64_t Dv = node->src[2]->ne[0];
                         cur = sizeof(float)*ggml_flash_attn_back_cpu_wsize(D, Dv, M)*n_tasks;
                     } break;

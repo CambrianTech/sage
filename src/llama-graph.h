@@ -1707,7 +1707,7 @@ struct llm_graph_context {
     // a lesson read through its own write (its view `k`, serving's): its K/V gradient sunk into its own rows
     // (llama-graph-lesson.cpp)
     void train_lesson_sinks(const llama_kv_cache_context * mctx_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, bool flash,
-            const ggml_tensor * k, const llm_attn_mask & back) const;
+            const ggml_tensor * k, const llm_attn_mask & attn, const llm_attn_mask & back) const;
 
     // THE ONE RULE for how many recurrent states a graph keeps per sequence, read by every family's
     // state write (delta-net, mamba, lfm2, bailing) and by the ops that produce snapshots. Serving with

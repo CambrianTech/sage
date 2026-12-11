@@ -9802,8 +9802,12 @@ static void ggml_compute_forward_flash_attn_back_f32(
     const int64_t D   = q->ne[0];
     const int64_t N   = q->ne[1];
     const int64_t H   = q->ne[2];
-    const int64_t M   = k->ne[1];
+    const int64_t M   = ggml_flash_attn_back_n_keys(dst); // her list's keys, or k's rows
     const int64_t L   = M - kv0;
+    // key j is row at(j) of k and v: the list's row, or j itself. A list is padded with -1 (llama_kv_cells::get_seq_cells),
+    // keys the mask hides from every query: read at row 0, their p is 0 and nothing of row 0 reaches a result
+    const int32_t * rows = dst->src[GGML_FA_BACK_SRC_KV_ROWS] ? (const int32_t *) dst->src[GGML_FA_BACK_SRC_KV_ROWS]->data : nullptr;
+    auto at = [rows](int64_t j) { return rows ? (int64_t) std::max(rows[j], 0) : j; };
     const int64_t Hkv = k->ne[2];
     const int64_t Dv  = v->ne[0];
     const int64_t G   = H / Hkv; // query head h reads KV head h / G
@@ -9828,11 +9832,11 @@ static void ggml_compute_forward_flash_attn_back_f32(
     const ggml_to_float_t k_to_float = ggml_get_type_traits(k->type)->to_float;
     const ggml_to_float_t v_to_float = ggml_get_type_traits(v->type)->to_float;
     auto k_row = [&](int64_t j, int64_t hk, float * out) {
-        const char * r = (const char *) k->data + j*k->nb[1] + hk*k->nb[2];
+        const char * r = (const char *) k->data + at(j)*k->nb[1] + hk*k->nb[2];
         if (k->type == GGML_TYPE_F32) { memcpy(out, r, D*sizeof(float)); } else { k_to_float(r, out, D); }
     };
     auto v_row = [&](int64_t j, int64_t hk, float * out) {
-        const char * r = (const char *) v->data + j*v->nb[1] + hk*v->nb[2];
+        const char * r = (const char *) v->data + at(j)*v->nb[1] + hk*v->nb[2];
         if (v->type == GGML_TYPE_F32) { memcpy(out, r, Dv*sizeof(float)); } else { v_to_float(r, out, Dv); }
     };
     auto q_row = [&](int64_t i, int64_t h, float * out) {

@@ -1012,7 +1012,7 @@ typedef struct {
     int32_t  has_weights; // a per-row F32 weight follows the labels (I32 targets only)
 } ggml_metal_kargs_cross_entropy_loss;
 
-// FLASH_ATTN_BACK (ggml_flash_attn_back): q [D, N, H], k [D, M, Hkv], v [Dv, M, Hkv], d [Dv, H, N],
+// FLASH_ATTN_BACK (ggml_flash_attn_back): q [D, N, H], k [D, M, Hkv], v [Dv, M, Hkv], d [Dv, H, N], rows I32 [M] or absent,
 // mask [M', N', ne32] F16; the result's parts at byte offsets offs_dk / offs_dv / offs_lse
 typedef struct {
     int32_t  D;
@@ -1038,6 +1038,7 @@ typedef struct {
     uint64_t offs_dv;
     uint64_t offs_lse;
     int32_t  kv0;     // dK/dV cover the key rows [kv0, M), row j at j - kv0
+    int32_t  has_rows; // key j is row rows[j] of k and v (ggml_flash_attn_back's kv_rows); M is the list's length
 } ggml_metal_kargs_flash_attn_back;
 
 // a per-row backward with one scalar parameter (eps for RMS_NORM_BACK, scale for SOFT_MAX_BACK)

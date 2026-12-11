@@ -5188,13 +5188,14 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * v    = op->src[2];
     const ggml_tensor * mask = op->src[3];
     const ggml_tensor * d    = op->src[4];
+    const ggml_tensor * rows = op->src[GGML_FA_BACK_SRC_KV_ROWS]; // her list: key j is row rows[j] of k and v
 
     ggml_metal_kargs_flash_attn_back args = {
         /*.D        =*/ (int32_t) q->ne[0],
         /*.Dv       =*/ (int32_t) v->ne[0],
         /*.N        =*/ (int32_t) q->ne[1],
         /*.H        =*/ (int32_t) q->ne[2],
-        /*.M        =*/ (int32_t) k->ne[1],
+        /*.M        =*/ (int32_t) ggml_flash_attn_back_n_keys(op),
         /*.Hkv      =*/ (int32_t) k->ne[2],
         /*.nbq1     =*/ q->nb[1],
         /*.nbq2     =*/ q->nb[2],
@@ -5213,6 +5214,7 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
         /*.offs_dv  =*/ ggml_flash_attn_back_offset(op, 2),
         /*.offs_lse =*/ ggml_flash_attn_back_offset(op, 3),
         /*.kv0      =*/ ggml_get_op_params_i32(op, 1),
+        /*.has_rows =*/ rows ? 1 : 0,
     };
     const int L = args.M - args.kv0; // the key rows a dK/dV is computed for
 
@@ -5226,6 +5228,7 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, mask ? ggml_metal_get_buffer_id(mask) : ggml_metal_get_buffer_id(q), 4);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(d), 5);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 6);
+        ggml_metal_encoder_set_buffer  (enc, rows ? ggml_metal_get_buffer_id(rows) : ggml_metal_get_buffer_id(q), 7);
         if (shmem > 0) {
             ggml_metal_encoder_set_threadgroup_memory_size(enc, shmem, 0);
         }

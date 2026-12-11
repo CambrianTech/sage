@@ -28,6 +28,12 @@ template <> inline float fa_back_elem<block_q4_0>(device const char * row, int c
     return (float) b->d * (float) (q - 8);
 }
 
+// key j's row of k and v: her list's (ggml_flash_attn_back's kv_rows), or j itself; a list's -1 pad, masked to every
+// query, reads row 0 (its p is 0)
+static inline int fa_back_key(constant ggml_metal_kargs_flash_attn_back & args, device const int * rows, int j) {
+    return args.has_rows ? max(rows[j], 0) : j;
+}
+
 static inline float fa_back_mask(constant ggml_metal_kargs_flash_attn_back & args, device const char * mask, int j, int i, int h) {
     if (!args.has_mask) {
         return 0.0f;
@@ -44,6 +50,7 @@ kernel void kernel_flash_attn_back_q(
         device const char * mask,
         device const char * d,
         device       char * dst,
+        device const int  * rows,
         uint  tgpig[[threadgroup_position_in_grid]],
         GGML_VSIMD_ARGS_T(ushort)) {
     const ggml_vlane tiisg = GGML_VLANE;
@@ -73,7 +80,7 @@ kernel void kernel_flash_attn_back_q(
         if (mj == -INFINITY) {
             continue;
         }
-        device const char * kr = k + j*args.nbk1 + hk*args.nbk2;
+        device const char * kr = k + fa_back_key(args, rows, j)*args.nbk1 + hk*args.nbk2;
         float s = 0.0f;
         for (int c = 0; c < nq; ++c) {
             s += qr[c]*fa_back_elem<T>(kr, tiisg + 32*c);
@@ -93,8 +100,9 @@ kernel void kernel_flash_attn_back_q(
             if (mj == -INFINITY) {
                 continue;
             }
-            device const char * kr = k + j*args.nbk1 + hk*args.nbk2;
-            device const char * vr = v + j*args.nbv1 + hk*args.nbv2;
+            const int jr = fa_back_key(args, rows, j);
+            device const char * kr = k + jr*args.nbk1 + hk*args.nbk2;
+            device const char * vr = v + jr*args.nbv1 + hk*args.nbv2;
             float s = 0.0f;
             for (int c = 0; c < nq; ++c) {
                 s += qr[c]*fa_back_elem<T>(kr, tiisg + 32*c);
@@ -134,6 +142,7 @@ kernel void kernel_flash_attn_back_kv(
         device const char * mask,
         device const char * d,
         device       char * dst,
+        device const int  * rows,
         uint  tgpig[[threadgroup_position_in_grid]],
         GGML_VSIMD_ARGS_T(ushort)) {
     const ggml_vlane tiisg = GGML_VLANE;
@@ -147,8 +156,9 @@ kernel void kernel_flash_attn_back_kv(
     const int nq = args.D  / 32;
     const int nv = args.Dv / 32;
     float kr[FA_BACK_MAX_D/32], vr[FA_BACK_MAX_D/32], gk[FA_BACK_MAX_D/32], gv[FA_BACK_MAX_D/32];
-    device const char * kp = k + j*args.nbk1 + hk*args.nbk2;
-    device const char * vp = v + j*args.nbv1 + hk*args.nbv2;
+    const int jr = fa_back_key(args, rows, j);
+    device const char * kp = k + jr*args.nbk1 + hk*args.nbk2;
+    device const char * vp = v + jr*args.nbv1 + hk*args.nbv2;
     for (int c = 0; c < nq; ++c) {
         kr[c] = fa_back_elem<T>(kp, tiisg + 32*c);
         gk[c] = 0.0f;
@@ -221,6 +231,7 @@ kernel void kernel_flash_attn_back_scale(
         device const char * mask,
         device const char * d,
         device       char * dst,
+        device const int  * rows,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -259,11 +270,11 @@ kernel void kernel_flash_attn_back_scale(
 // rows [r0, r0 + FAB_BR|FAB_BC) of a head into threadgroup half, zeros past `n` rows
 // (rows outer, threads across a row's columns: no division per element)
 template <typename T>
-static inline void fab_stage_kv(threadgroup half * dst, device const char * base, uint64_t nb_row, int r0, int rows, int n, int Dx,
-        ushort tid) {
+static inline void fab_stage_kv(constant ggml_metal_kargs_flash_attn_back & args, device const int * list,
+        threadgroup half * dst, device const char * base, uint64_t nb_row, int r0, int rows, int n, int Dx, ushort tid) {
     for (int r = 0; r < rows; ++r) {
-        device const char * row = base + (r0 + r)*nb_row;
         const bool in = r0 + r < n;
+        device const char * row = base + (in ? fa_back_key(args, list, r0 + r) : 0)*nb_row;
         for (int c = tid; c < Dx; c += FAB_NSG*32) {
             dst[r*Dx + c] = in ? (half) fa_back_elem<T>(row, c) : (half) 0.0f;
         }
@@ -307,6 +318,7 @@ kernel void kernel_flash_attn_back_stats(
         device const char * mask,
         device const char * d,
         device       char * dst,
+        device const int  * rows,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -333,8 +345,8 @@ kernel void kernel_flash_attn_back_stats(
     float m = -INFINITY, l = 0.0f, a = 0.0f; // thread r < FAB_BR owns row i0 + r
     for (int j0 = 0; j0 < args.M; j0 += FAB_BC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fab_stage_kv<T>(sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
-        fab_stage_kv<T>(sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -389,6 +401,7 @@ kernel void kernel_flash_attn_back_dkv(
         device const char * mask,
         device const char * d,
         device       char * dst,
+        device const int  * rows,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -414,8 +427,8 @@ kernel void kernel_flash_attn_back_dkv(
     threadgroup half  * sp   = (threadgroup half *) (slse + 2*FAB_BR);
     threadgroup half  * sds  = sp + FAB_BR*FAB_BC;
 
-    fab_stage_kv<T>(sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
-    fab_stage_kv<T>(sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
+    fab_stage_kv<T>(args, rows, sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
+    fab_stage_kv<T>(args, rows, sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
 
     simdgroup_float8x8 gk[2][FA_BACK_MAX_D/8/FAB_NSG];
     simdgroup_float8x8 gv[2][FA_BACK_MAX_D/8/FAB_NSG];
@@ -484,6 +497,7 @@ kernel void kernel_flash_attn_back_dq(
         device const char * mask,
         device const char * d,
         device       char * dst,
+        device const int  * rows,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -524,8 +538,8 @@ kernel void kernel_flash_attn_back_dq(
     }
     for (int j0 = 0; j0 < args.M; j0 += FAB_BC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fab_stage_kv<T>(sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
-        fab_stage_kv<T>(sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
