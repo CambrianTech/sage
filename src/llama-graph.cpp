@@ -433,8 +433,17 @@ bool llm_graph_input_moe_ids::can_reuse(const llm_graph_params & params) {
 }
 
 uint32_t llm_graph_n_kv_rows(const llama_cparams & cparams, const llama_kv_cache_context * mctx) {
-    // Continuum: the walk attends over its window's plain mask; a lesson riding a decode attends through serving's rows
-    return cparams.fused_kv_rows && !(cparams.training && cparams.walk_active) ? mctx->get_n_kv_rows() : 0;
+    // Continuum: in her own stream the walk attends over its window's plain mask; in a pool it attends through her rows,
+    // as a lesson riding a decode does (serving's rows)
+    return cparams.fused_kv_rows && (!(cparams.training && cparams.walk_active) || llm_graph_walk_listed(cparams)) ? mctx->get_n_kv_rows() : 0;
+}
+
+bool llm_graph_walk_listed(const llama_cparams & cparams) {
+    return cparams.training && cparams.walk_active && llm_graph_pool_walks(cparams);
+}
+
+bool llm_graph_pool_walks(const llama_cparams & cparams) {
+    return cparams.fused_kv_rows && cparams.fa_back_rows && cparams.kv_unified && cparams.n_seq_max > 1;
 }
 
 bool llm_graph_pools_spans(const llama_cparams & cparams) {
@@ -3670,7 +3679,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
     // Continuum: the walk attends through its trimmed window mask, without upstream's per-sequence rows; a lesson
     // riding a decode attends through serving's rows and mask (its forward is serving's kernel)
-    ggml_tensor * cur = build_attn_mha(q, k, v, cparams.training ? kq_mask_train : kq_mask, walk_keeps_f32() ? nullptr : kv_rows,
+    ggml_tensor * cur = build_attn_mha(q, k, v, cparams.training ? kq_mask_train : kq_mask, walk_keeps_f32() && !llm_graph_walk_listed(cparams) ? nullptr : kv_rows,
             kq_b, nullptr, sinks, v_mla, 0, kq_scale, il, mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 

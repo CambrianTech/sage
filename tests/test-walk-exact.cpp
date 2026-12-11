@@ -2045,24 +2045,35 @@ int main(int argc, char ** argv) {
         }
         const llama_pos r0 = WINDOW / 2 + 36; // the first labelled position
         const auto want_f32 = step_delta(params, model, init, tokens, reply, WINDOW, true);
-        g_cache_type = GGML_TYPE_F16;
+        // WALK_LIVE_KV_TYPE=q4_0|q8_0: the flash layouts keep a quantized cache, as serving does (the M5: Q4_0); the
+        // exact step they are held to is the walk's on the same cache type
+        const char * kv_env = getenv("WALK_LIVE_KV_TYPE");
+        const ggml_type live_kv = kv_env == nullptr ? GGML_TYPE_F16 : strcmp(kv_env, "q4_0") == 0 ? GGML_TYPE_Q4_0 : strcmp(kv_env, "q8_0") == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_COUNT;
+        GGML_ASSERT(live_kv != GGML_TYPE_COUNT && "WALK_LIVE_KV_TYPE is q4_0 or q8_0");
+        g_cache_type = live_kv;
         const auto want_f16 = step_delta(params, model, init, tokens, reply, WINDOW, true);
         g_cache_type = GGML_TYPE_F32;
 
-      for (const bool streams : { false, true }) {
-        if (getenv("WALK_LIVE_STREAMS_ONLY") && !streams) { continue; } // the Core's layout alone: each mind's KV its own stream
+      // layout 2 (sage 84822e51): a POOL, one unified cache the minds share with flash attention through per-mind row
+      // lists. Her cells lie among the neighbour's, and everything asserted of a stream per mind holds of it: tiles are
+      // accepted, the step is the walk's exact step, her cache a stable decode, the neighbour untouched.
+      for (const int layout : { 0, 1, 2 }) {
+        const bool pool    = layout == 2;
+        const bool streams = layout != 0; // her KV read as her own: a stream, or her list in a pool
+        if (getenv("WALK_LIVE_STREAMS_ONLY") && layout != 1) { continue; } // the Core's layout alone: each mind's KV its own stream
+        if (getenv("WALK_LIVE_POOL_ONLY") && !pool) { continue; }
         // unified F32 cache with explicit attention, then a stream per slot with an f16 cache and
         // flash attention: how a serving lane runs (each slot attends over its own stream)
-        printf("  live sequence, %s:\n", streams ? "a stream per slot, f16 cache, flash attention" : "one unified F32 cache, explicit attention");
+        printf("  live sequence, %s:\n", pool ? "a pool: one unified f16 cache, flash attention through row lists" : streams ? "a stream per slot, f16 cache, flash attention" : "one unified F32 cache, explicit attention");
         size_t graph_segments = 0;
         auto two_seq_ctx = [&]() {
             auto cp = common_context_params_to_llama(params);
-            cp.n_ctx = 2*WINDOW; cp.n_batch = WINDOW; cp.n_ubatch = WINDOW; cp.n_seq_max = 2; cp.kv_unified = !streams;
+            cp.n_ctx = 2*WINDOW; cp.n_batch = WINDOW; cp.n_ubatch = WINDOW; cp.n_seq_max = 2; cp.kv_unified = !streams || pool;
             if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS")) { cp.n_ctx = 3*WINDOW; cp.n_seq_max = 3; }
             if (getenv("WALK_LIVE_GRAPH_SMALL_UBATCH")) { cp.n_ubatch = WINDOW / 8; }
             if (getenv("WALK_LIVE_SMALL_RESTORE_BATCH")) { cp.n_batch = cp.n_ubatch = WINDOW / 8; }
             cp.flash_attn_type = streams ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-            cp.type_k = streams ? GGML_TYPE_F16 : GGML_TYPE_F32; cp.type_v = cp.type_k;
+            cp.type_k = streams ? live_kv : GGML_TYPE_F32; cp.type_v = cp.type_k;
             // Graph segmentation preserves the full token graph and its gradient.
             // This tests existing scheduler views only, NOT resumable serving yields.
             if (getenv("WALK_LIVE_GRAPH_SEGMENTS")) {
@@ -2073,6 +2084,8 @@ int main(int argc, char ** argv) {
                 cp.cb_eval_user_data = &graph_segments;
             }
             llama_context * c = llama_init_from_model(model, cp);
+            // her rows, said as a pool's owner says them: the lists a graph reads are sized by a mind, not the pool
+            if (pool) { GGML_ASSERT(llama_persona_pool_set_rows(c, cp.n_ctx)); } // a mind may fill the context, as serving says it
             if (getenv("WALK_LIVE_PINNED")) { // serving records her routing; her lesson replays it
                 GGML_ASSERT(llama_set_routing_capture(c, true) == LLAMA_ROUTING_CAPTURE_RECORDING);
             }
@@ -2137,7 +2150,7 @@ int main(int argc, char ** argv) {
             served_routing.ids.resize((size_t) served_routing.n_layer * WINDOW * served_routing.n_used);
             GGML_ASSERT(llama_get_lived_routing(ctl, 0, 0, (int32_t) WINDOW, served_routing.ids.data()));
             const ggml_type kept = g_cache_type;
-            g_cache_type = streams ? GGML_TYPE_F16 : GGML_TYPE_F32; // the cache the live context keeps
+            g_cache_type = streams ? live_kv : GGML_TYPE_F32; // the cache the live context keeps
             g_pinned     = &served_routing;
             want_pinned  = step_delta(params, model, init, tokens, reply, WINDOW, true);
             g_pinned     = nullptr;

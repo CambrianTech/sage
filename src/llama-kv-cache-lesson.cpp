@@ -85,3 +85,29 @@ uint32_t llama_kv_cache_context::get_lesson_list_end(const llama_ubatch & ubatch
     }
     return kv->lesson_list_end(sinfos[i_cur], ubatch, n_rows);
 }
+
+// The end of the list the WALK's attention reads (sage 84822e51): her cells in position order, entry i her position i,
+// so the walk's positions (its taps, its accumulator, its surrogate) index the list as they index a stream's cells.
+// The entries before the pad; 0 when some entry is not her position of that index (a hole, or a list from another
+// position), which the caller refuses.
+uint32_t llama_kv_cache::walk_list_end(const llama_ubatch & ubatch, uint32_t n_rows) const {
+    std::vector<int32_t> list(n_rows);
+    fill_kv_rows(ubatch, list.data(), n_rows, 1);
+    const auto & cells = v_cells[0];
+    uint32_t end = 0;
+    while (end < n_rows && list[end] >= 0) {
+        if (cells.pos_get((uint32_t) list[end]) != (llama_pos) end) {
+            return 0;
+        }
+        ++end;
+    }
+    return end;
+}
+
+uint32_t llama_kv_cache_context::get_walk_list_end(const llama_ubatch & ubatch, uint32_t n_rows) const {
+    // a measure prices the walk's window: its cells are not in the cache
+    if (reserve_rows > 0) {
+        return (uint32_t) (ubatch.pos[0] + (llama_pos) ubatch.n_tokens);
+    }
+    return kv->walk_list_end(ubatch, n_rows);
+}

@@ -310,6 +310,7 @@ public:
     bool lesson_on_top(const llama_ubatch & ubatch, uint32_t s, uint32_t n_tokens, const llama_kv_cells & cells, std::vector<uint32_t> & idxs) const;
     uint32_t lesson_view_end(const slot_info & sinfo) const;
     uint32_t lesson_list_end(const slot_info & sinfo, const llama_ubatch & ubatch, uint32_t n_rows) const;
+    uint32_t walk_list_end(const llama_ubatch & ubatch, uint32_t n_rows) const;
     void     fill_kv_rows(const llama_ubatch & ubatch, int32_t * data, int64_t n_rows, int64_t n_slices) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
@@ -524,6 +525,7 @@ public:
     llama_kv_row_map kv_row_map(const llama_ubatch & ubatch) const; // Continuum fork (card 745d1ea3): of the ubatch being set
     uint32_t get_lesson_view_end() const; // Continuum: llama-kv-cache-lesson.cpp
     uint32_t get_lesson_list_end(const llama_ubatch & ubatch, uint32_t n_rows) const;
+    uint32_t get_walk_list_end(const llama_ubatch & ubatch, uint32_t n_rows) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

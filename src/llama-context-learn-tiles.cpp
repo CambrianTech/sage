@@ -106,12 +106,10 @@ bool llama_context::opt_learn_tiled(uint32_t tile, std::vector<uint32_t> edges) 
         opt_fail("llama_opt_learn_tile: a tile of zero rows");
         return false;
     }
-    if (cparams.kv_unified && cparams.n_seq_max > 1) {
-        // the walk's contract, stated where it starts (llama-graph-train.cpp reads her window as the cells
-        // [0, n_win) of one stream): her positions are her stream's slots. A cache shared by several sequences
-        // puts her cells after others', and the walk would read theirs. The Core keeps each mind's KV in her own
-        // stream; a context that does not is never here for tiles, said before anything runs.
-        opt_fail("llama_opt_learn_tile: tiles walk her own stream; this context shares one cache among sequences");
+    if (cparams.kv_unified && cparams.n_seq_max > 1 && !llm_graph_pool_walks(cparams)) {
+        // In a cache several minds share her cells lie among theirs: the walk attends through her row list
+        // (llm_graph_walk_listed), which needs the backward that reads one on every device here.
+        opt_fail("llama_opt_learn_tile: in a cache shared among sequences tiles walk her row list; this context has no flash attention through row lists, forward and back, on every device");
         return false;
     }
     if (!opt_walk_exact) {
@@ -170,16 +168,16 @@ bool llama_context::opt_learn_tiled(uint32_t tile, std::vector<uint32_t> edges) 
 }
 
 // At begin: a reply whose labelled rows reach past one ubatch can only learn as an exact tile walk, so the context
-// must be able to run one: the exact walk configured, and her own stream (a cache shared among sequences puts her
-// cells after others'). A context that cannot is the caller's contract broken, refused before anything moves.
+// must be able to run one: the exact walk configured, and in a cache shared among sequences a backward that reads her
+// row list (llm_graph_walk_listed). A context that cannot is the caller's contract broken, refused before anything moves.
 bool llama_context::opt_tiles_admit(const llama_token * labels, int32_t n) {
     int32_t n_train = n;
     while (n_train > 0 && labels[n_train - 1] < 0) { --n_train; }
     if (n_train <= (int32_t) n_ubatch()) {
         return true;
     }
-    if (cparams.kv_unified && cparams.n_seq_max > 1) {
-        opt_fail("llama_opt_learn: a reply past one ubatch walks in tiles over her own stream; this context shares one cache among sequences");
+    if (cparams.kv_unified && cparams.n_seq_max > 1 && !llm_graph_pool_walks(cparams)) {
+        opt_fail("llama_opt_learn: a reply past one ubatch walks in tiles; in a cache shared among sequences that needs flash attention through row lists, forward and back, on every device");
         return false;
     }
     if (!opt_walk_exact) {
