@@ -11,6 +11,7 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache.h"
+#include "llama-graph.h"
 #include "llama-model.h"
 #include "llama.h"
 
@@ -174,6 +175,9 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory
     cparams.training = true;
     cparams.fa_back_native = opt_fa_back_native(false);
     cparams.fa_back_rows   = cparams.fa_back_native && opt_fa_back_native(true);
+    if (memory) {
+        memory->lesson_listed(llm_graph_pool_walks(cparams)); // a lesson read through her list sits in any free cells
+    }
     size_t max_nodes = graph_max_nodes();
     if (cparams.flash_attn && !cparams.fa_back_native) {
         max_nodes += (size_t) model.hparams.n_layer() * ggml_flash_attn_ext_back_n_nodes(opt_n_ctx_train, 0);
@@ -296,6 +300,9 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     // count grows with the window (decided first: it sizes the graph)
     cparams.fa_back_native = opt_fa_back_native(false);
     cparams.fa_back_rows   = cparams.fa_back_native && opt_fa_back_native(true);
+    if (memory) {
+        memory->lesson_listed(llm_graph_pool_walks(cparams)); // a lesson read through her list sits in any free cells
+    }
     {
         size_t max_nodes = graph_max_nodes();
         if (cparams.flash_attn && !cparams.fa_back_native) {

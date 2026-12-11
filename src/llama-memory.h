@@ -233,6 +233,8 @@ struct llama_memory_i {
     virtual bool persona_pool_set_rows(uint32_t rows) { (void) rows; return false; }
     virtual uint32_t persona_pool_rows() const { return 0; }
     virtual bool persona_pooled() const { return false; } // every sequence a row list of one stream
+    // Continuum: a lesson's backward reads her row list, so its rows go in any free cells (llama-kv-cache-lesson.cpp)
+    virtual void lesson_listed(bool listed) { (void) listed; }
     // Continuum fork (card f3f7b030, tiles): a mind's oldest rows out of a pool and back, while her newer rows stay
     // (llama-kv-cache-pool.cpp). `out_below`: the position below which rows of hers are out, 0 when all are in.
     virtual llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) {
