@@ -1120,6 +1120,14 @@ void ggml_opt_reset(ggml_opt_context_t opt_ctx, bool optimizer) {
     const bool allocated = opt_ctx->allocated_graph != nullptr;
     if (optimizer) {
         if (allocated) { ggml_graph_reset(opt_ctx->gb_opt); }
+        // her moments belong to her parameters (param_m, param_v), never to a step's graph: with no graph allocated
+        // (a refused step) the count below returned to 1 over moments left standing, so the next update corrected
+        // the bias of old moments as if they were new
+        for (auto * moments : { &opt_ctx->param_m, &opt_ctx->param_v }) {
+            for (auto & entry : *moments) {
+                if (entry.second->buffer != nullptr || entry.second->data != nullptr) { ggml_set_zero(entry.second); }
+            }
+        }
         opt_ctx->iter = 1;
         if (opt_ctx->static_steps) { *opt_ctx->static_steps = 0; }
     } else if (allocated) {
