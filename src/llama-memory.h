@@ -137,6 +137,10 @@ struct llama_memory_i {
 
     // Read-only admission for a validated batch; nullptr means admitted.
     virtual const char * training_error(const llama_batch & batch, bool flash_attn) const = 0;
+    // Continuum: cut a sequence's attention cells back to p0 and leave a recurrent state where it is: what a live
+    // reply does before it learns (llama-memory-train.cpp). A memory with parts cuts every part that follows the
+    // attention cells (an indexer), so no part is left describing cells the others dropped.
+    virtual bool seq_rm_attention(llama_seq_id seq_id, llama_pos p0, llama_pos p1) { return seq_rm(seq_id, p0, p1); }
 
     // split the input batch into a set of ubatches and verify that they can fit into the cache
     // return a context object containing the ubatches and memory state required to process them

@@ -994,28 +994,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     const auto * mctx_cur = inp->mctx;
 
-    // store to KV cache
-    {
+    ggml_tensor * q = q_cur;
+    ggml_tensor * k;
+    ggml_tensor * v;
+
+    // Continuum (llama-graph-train.cpp): a lesson reads her cache as the dense path's lesson does, the selection its mask
+    const bool lesson = build_attn_train(mctx_cur, inp, k_cur, v_cur, nullptr, nullptr, nullptr, il, sel, k, v);
+    if (!lesson) {
+        GGML_ASSERT(!cparams.training && "a QSA layer trains through the walk");
+        // store to KV cache
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
-    }
 
-    ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+        k = mctx_cur->get_k(ctx0, il);
+        v = mctx_cur->get_v(ctx0, il);
+    }
 
     // the selection replaces the kq_mask: split it into the streams of the K view, or the slices of her kv_rows
     // Continuum fork (card 745d1ea3): where the dense path gathers her rows, QSA does too; the selection came in row space
-    ggml_tensor * kv_rows = inp->self_attn_mask.rows;
+    // (a stream's walk attends its trimmed window without rows, as build_attn's does)
+    ggml_tensor * kv_rows = walk_keeps_f32() && !llm_graph_walk_listed(cparams) ? nullptr : inp->self_attn_mask.rows;
     const int64_t n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
     GGML_ASSERT(sel->ne[0] == (kv_rows ? kv_rows->ne[0] : k->ne[2]) && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, kv_rows, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    // a lesson's backward covers the masked kernel: the selection is its mask, the row-count hint is serving's
+    ggml_tensor * cur = build_attn_mha(q, k, v, sel, kv_rows, nullptr, nullptr, nullptr, nullptr, lesson ? 0 : n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output

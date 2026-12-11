@@ -49,6 +49,7 @@ public:
     //
 
     const char * training_error(const llama_batch & batch, bool flash_attn) const override;
+    bool seq_rm_attention(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override; // Continuum (llama-memory-train.cpp)
 
     llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,

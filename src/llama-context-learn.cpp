@@ -87,7 +87,7 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
             return false;
         }
     }
-    if (attn != nullptr && !attn->seq_rm(seq, n_cached, -1)) {
+    if (attn != nullptr && !memory->seq_rm_attention(seq, n_cached, -1)) {
         opt_fail("llama_opt_learn: could not drop sequence " + std::to_string(seq) + "'s cells past " + std::to_string(n_cached));
         clear_pin();
         return false;
@@ -100,7 +100,7 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
     state->labels.assign(labels, labels + n);
     state->snapshot = std::move(snap);
     state->recurrent = recr;
-    state->attention = attn;
+    state->attention = attn != nullptr ? memory.get() : nullptr;
     state->chunk_tokens = n_batch();
     state->batch = llama_batch_init_impl(std::max<int32_t>(n_batch(), n), 0, 1);
     state->result = result;
@@ -206,7 +206,7 @@ llama_opt_learn_status llama_context::opt_learn_step() {
     if (!s.restoring && s.cursor >= s.n_train) {
         s.restoring = true;
         s.cursor = 0;
-        bool restored = s.attention == nullptr || s.attention->seq_rm(s.seq, s.prefix, -1);
+        bool restored = s.attention == nullptr || s.attention->seq_rm_attention(s.seq, s.prefix, -1);
         if (s.recurrent != nullptr) {
             synchronize();
             restored = restored && state_seq_set_data(s.seq, s.snapshot.data(), s.snapshot.size(),

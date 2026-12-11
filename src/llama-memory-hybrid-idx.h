@@ -100,6 +100,7 @@ public:
 
     // Continuum: what this memory refuses to carry in a training batch (llama-memory-train.cpp)
     const char * training_error(const llama_batch & batch, bool flash_attn) const override;
+    bool seq_rm_attention(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override;
 
     //
     // llama_memory_hybrid_idx specific API
