@@ -20,6 +20,13 @@ template <> inline float fa_back_elem<block_q8_0>(device const char * row, int c
     device const block_q8_0 * b = (device const block_q8_0 *) row + c/QK8_0;
     return (float) b->d * (float) b->qs[c%QK8_0];
 }
+// a block's first 16 elements are its bytes' low nibbles, its last 16 their high nibbles, each less 8 (ggml-quants.c)
+template <> inline float fa_back_elem<block_q4_0>(device const char * row, int c) {
+    device const block_q4_0 * b = (device const block_q4_0 *) row + c/QK4_0;
+    const int j = c%QK4_0;
+    const int q = j < QK4_0/2 ? (b->qs[j] & 0x0F) : (b->qs[j - QK4_0/2] >> 4);
+    return (float) b->d * (float) (q - 8);
+}
 
 static inline float fa_back_mask(constant ggml_metal_kargs_flash_attn_back & args, device const char * mask, int j, int i, int h) {
     if (!args.has_mask) {
@@ -553,12 +560,15 @@ typedef decltype(kernel_flash_attn_back_stats<float>) kernel_flash_attn_back_til
 template [[host_name("kernel_flash_attn_back_stats_f32")]]  kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_stats<float>;
 template [[host_name("kernel_flash_attn_back_stats_f16")]]  kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_stats<half>;
 template [[host_name("kernel_flash_attn_back_stats_q8_0")]] kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_stats<block_q8_0>;
+template [[host_name("kernel_flash_attn_back_stats_q4_0")]] kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_stats<block_q4_0>;
 template [[host_name("kernel_flash_attn_back_dkv_f32")]]    kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_dkv<float>;
 template [[host_name("kernel_flash_attn_back_dkv_f16")]]    kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_dkv<half>;
 template [[host_name("kernel_flash_attn_back_dkv_q8_0")]]   kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_dkv<block_q8_0>;
+template [[host_name("kernel_flash_attn_back_dkv_q4_0")]]   kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_dkv<block_q4_0>;
 template [[host_name("kernel_flash_attn_back_dq_f32")]]     kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_dq<float>;
 template [[host_name("kernel_flash_attn_back_dq_f16")]]     kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_dq<half>;
 template [[host_name("kernel_flash_attn_back_dq_q8_0")]]    kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_dq<block_q8_0>;
+template [[host_name("kernel_flash_attn_back_dq_q4_0")]]    kernel kernel_flash_attn_back_tiled_t kernel_flash_attn_back_dq<block_q4_0>;
 
 typedef decltype(kernel_flash_attn_back_q<float>)  kernel_flash_attn_back_q_t;
 typedef decltype(kernel_flash_attn_back_kv<float>) kernel_flash_attn_back_kv_t;
@@ -566,6 +576,8 @@ typedef decltype(kernel_flash_attn_back_kv<float>) kernel_flash_attn_back_kv_t;
 template [[host_name("kernel_flash_attn_back_q_f32")]]   kernel kernel_flash_attn_back_q_t  kernel_flash_attn_back_q<float>;
 template [[host_name("kernel_flash_attn_back_q_f16")]]   kernel kernel_flash_attn_back_q_t  kernel_flash_attn_back_q<half>;
 template [[host_name("kernel_flash_attn_back_q_q8_0")]]  kernel kernel_flash_attn_back_q_t  kernel_flash_attn_back_q<block_q8_0>;
+template [[host_name("kernel_flash_attn_back_q_q4_0")]]  kernel kernel_flash_attn_back_q_t  kernel_flash_attn_back_q<block_q4_0>;
 template [[host_name("kernel_flash_attn_back_kv_f32")]]  kernel kernel_flash_attn_back_kv_t kernel_flash_attn_back_kv<float>;
 template [[host_name("kernel_flash_attn_back_kv_f16")]]  kernel kernel_flash_attn_back_kv_t kernel_flash_attn_back_kv<half>;
 template [[host_name("kernel_flash_attn_back_kv_q8_0")]] kernel kernel_flash_attn_back_kv_t kernel_flash_attn_back_kv<block_q8_0>;
+template [[host_name("kernel_flash_attn_back_kv_q4_0")]] kernel kernel_flash_attn_back_kv_t kernel_flash_attn_back_kv<block_q4_0>;

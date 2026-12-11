@@ -1741,7 +1741,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             // one simdgroup per row: head sizes a multiple of 32, at most 512 (FA_BACK_MAX_D)
             return op->src[0]->type == GGML_TYPE_F32 && op->src[4]->type == GGML_TYPE_F32 &&
                    op->src[1]->type == op->src[2]->type &&
-                   (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_Q8_0) &&
+                   (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_Q8_0 ||
+                    op->src[1]->type == GGML_TYPE_Q4_0) &&
                    op->src[0]->ne[0] % 32 == 0 && op->src[2]->ne[0] % 32 == 0 &&
                    op->src[0]->ne[0] <= 512 && op->src[2]->ne[0] <= 512 &&
                    op->src[0]->nb[0] == sizeof(float) && op->src[4]->nb[0] == sizeof(float) &&
