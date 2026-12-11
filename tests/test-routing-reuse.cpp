@@ -161,6 +161,34 @@ int main(int argc, char ** argv) {
             prompt_distinct, all_distinct, n_expert, routed_layers);
 
     // 2. decode reads served from a cache of N experts, warm from her prompt (order: position, then layer)
+    // A hot tier (card df00c474): the H most used experts of each layer, chosen from the prompt's routing alone,
+    // and the share of the decode's routings (text the choice never saw) that land on them.
+    printf("  hot set of H experts per layer, chosen by use over the prompt: share of routings on it\n");
+    for (const int hot : { 8, 16, 32, 64, 128 }) {
+        size_t in_prompt = 0, n_prompt_reads = 0, in_decode = 0, n_decode_reads = 0;
+        for (int il = 0; il < n_layer; ++il) {
+            std::vector<uint32_t> uses(n_expert, 0);
+            for (int pos = 0; pos < n_prompt; ++pos) {
+                const uint8_t * ids = ids_at(pos, il);
+                for (int k = 0; ids != nullptr && k < n_used; ++k) { uses[ids[k]]++; }
+            }
+            std::vector<int> order(n_expert);
+            for (int e = 0; e < n_expert; ++e) { order[e] = e; }
+            std::sort(order.begin(), order.end(), [&](int x, int y) { return uses[x] > uses[y]; });
+            std::vector<bool> is_hot(n_expert, false);
+            for (int h = 0; h < hot; ++h) { is_hot[order[h]] = true; }
+            for (int pos = 0; pos < n_pos; ++pos) {
+                const uint8_t * ids = ids_at(pos, il);
+                for (int k = 0; ids != nullptr && k < n_used; ++k) {
+                    (pos < n_prompt ? n_prompt_reads : n_decode_reads)++;
+                    if (is_hot[ids[k]]) { (pos < n_prompt ? in_prompt : in_decode)++; }
+                }
+            }
+        }
+        printf("    H %3d (%4.1f%% of her experts): prompt %.1f%%, decode %.1f%%\n", hot, 100.0 * hot / n_expert,
+                n_prompt_reads ? 100.0 * in_prompt / n_prompt_reads : 0.0, n_decode_reads ? 100.0 * in_decode / n_decode_reads : 0.0);
+    }
+
     printf("  cache of N experts, least recently used out, warm from the prompt: decode reads served without a flash read\n");
     for (const size_t capacity : { (size_t) 256, (size_t) 512, (size_t) 868, (size_t) 1024, (size_t) 2048, (size_t) 4096, (size_t) 10240 }) {
         lru cache(capacity);
