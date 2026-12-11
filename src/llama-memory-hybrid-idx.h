@@ -110,6 +110,8 @@ public:
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+    // the most pools the indexer cache can hold at once, over every sequence (llama-persona-hybrid-idx.cpp)
+    uint32_t kpool_count_max() const;
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }

@@ -144,3 +144,19 @@ llama_persona_move llama_memory_hybrid_idx::persona_pool_load_from(llama_seq_id 
     mem_idx_stale_set(seq_id, -1);
     return keys;
 }
+
+// The most pools the indexer cache can hold at once, over every sequence: what the selection's score list is reserved
+// for. A stream per sequence holds kv_size cells each, so n_seq_max streams of kv_size/kpool pools. One stream every
+// sequence shares (a unified cache, the persona pool) holds kv_size cells in all: kv_size/kpool whole pools, and each
+// sequence at most one partial pool beside them. Counted per sequence there, Qwen4 at a 1,048,576-cell pool of 20
+// minds reserved the list twenty times over: 89,662 MiB of Metal against 21,642 at one (pool_quote, the M5, 2026-12-11
+// 22:2xZ), and creation was refused asking 78,424,251,968 bytes of compute (22:11Z).
+uint32_t llama_memory_hybrid_idx::kpool_count_max() const {
+    const auto *   idx   = get_mem_idx();
+    const uint64_t whole = idx->get_size() / get_kpool();
+    const uint64_t max   = idx->get_n_stream() == 1
+        ? whole + idx->get_n_seq_max()
+        : whole * idx->get_n_seq_max();
+    GGML_ASSERT(max <= UINT32_MAX - 64);
+    return (uint32_t) max;
+}
