@@ -253,13 +253,18 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
         ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
         cb(qkvz, "linear_attn_qkvz", il);
 
-        const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;
+        const int64_t head_v_dim  = hparams.ssm_d_state;
+        const int64_t num_v_heads = hparams.ssm_dt_rank;
+        const int64_t n_z   = head_v_dim * num_v_heads;
         const int64_t n_qkv = qkvz->ne[0] - n_z;
 
         ggml_tensor * qkv_mixed = ggml_view_3d(ctx0, qkvz, n_qkv, n_seq_tokens, n_seqs, qkvz->nb[1], qkvz->nb[1] * n_seq_tokens, 0);
         cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
-        ggml_tensor * z = ggml_view_2d(ctx0, qkvz, n_z, n_seq_tokens * n_seqs, qkvz->nb[1], ggml_row_size(qkvz->type, n_qkv));
+        // z in heads, viewed from qkvz itself: a view of the z view would carry qkvz's strides into
+        // a gradient the size of z, and its backward writes past that gradient (CPU asserts in ACC).
+        ggml_tensor * z = ggml_view_4d(ctx0, qkvz, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                ggml_row_size(qkvz->type, head_v_dim), qkvz->nb[1], qkvz->nb[1] * n_seq_tokens, ggml_row_size(qkvz->type, n_qkv));
         cb(z, "z", il);
 
         return { qkv_mixed, z };
@@ -270,6 +275,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
+    z = ggml_reshape_4d(ctx0, z, hparams.ssm_d_state, hparams.ssm_dt_rank, n_seq_tokens, n_seqs);
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -476,12 +482,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
 
-    // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
-    ggml_tensor * z_2d = ggml_view_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
-            ggml_row_size(z->type, head_v_dim), z->nb[1], z->nb[1] * n_seq_tokens, 0);
-
-    // Apply gated normalization: self.norm(core_attn_out, z)
-    ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
+    // Apply gated normalization: self.norm(core_attn_out, z); z arrives in heads [head_dim, n_heads, n_tokens, n_seqs]
+    ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z, il);
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
