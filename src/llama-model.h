@@ -1036,6 +1036,11 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // Continuum (llama-model-api.cpp): the bytes of the contexts whose tensors are read on demand, noted as each
+    // context's buffers are made
+    uint64_t lazy_weight_bytes = 0;
+    void note_lazy_weights(bool lazy, struct ggml_context * ctx, ggml_backend_buffer_type_t buft);
+
     // total number of parameters in the model
     uint64_t n_elements() const;
 

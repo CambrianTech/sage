@@ -2,6 +2,7 @@
 // so upstream's model merges without touching it.
 #include "llama-model.h"
 
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 
 #include <utility>
@@ -46,6 +47,18 @@ llama_weight_allocation llama_model_weight_allocation(const llama_model * model)
         }
     }
     return allocation;
+}
+
+// One context holds the tensors read on demand (llama_model_loader::lazy_read); its size is the same sum the
+// breakdown charges for it, so the two agree by construction.
+void llama_model::note_lazy_weights(bool lazy, ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+    if (lazy) {
+        lazy_weight_bytes += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
+    }
+}
+
+uint64_t llama_model_lazy_weight_bytes(const llama_model * model) {
+    return model->lazy_weight_bytes;
 }
 
 const char * llama_model_weight_backend_name(const llama_model * model, size_t i) {

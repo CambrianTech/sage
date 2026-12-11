@@ -797,6 +797,12 @@ extern "C" {
     };
     LLAMA_API struct llama_weight_allocation llama_model_weight_allocation(const struct llama_model * model);
 
+    // Continuum: the weights the loader reads on demand from the file (llama_lazy_mode: mapped, their pages come
+    // and go with use, never resident as a whole). They are part of llama_model_weight_allocation().host, so a
+    // planner charging memory for a model subtracts them. On a no_alloc model: what a real load with the same
+    // params would map on demand.
+    LLAMA_API uint64_t llama_model_lazy_weight_bytes(const struct llama_model * model);
+
     // Get the default chat template. Returns nullptr if not available
     // If name is NULL, returns the default chat template
     LLAMA_API const char * llama_model_chat_template(const struct llama_model * model, const char * name);
