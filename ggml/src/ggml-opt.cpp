@@ -1728,6 +1728,43 @@ static void opt_disarm_evaluation(ggml_opt_context_t opt_ctx) {
 
 }
 
+// Where a step's graph puts its memory: its `top` largest tensors, nodes and the leaves it allocates (inputs, not views
+// or weights). Said for every refused graph (a refusal that names only a total cannot be fixed: the M5, 2026-12-10,
+// "needs 14111.7 MiB more" three times and no line saying which tensors), and for an allocated one on GGML_OPT_TOP=N.
+static void opt_log_largest(ggml_opt_context_t opt_ctx, size_t top) {
+    const ggml_cgraph * g = opt_ctx->allocated_graph_copy;
+    std::vector<std::pair<size_t, const ggml_tensor *>> rows;
+    for (int i = 0; i < g->n_nodes; ++i) {
+        if (g->nodes[i]->view_src == nullptr) {
+            rows.emplace_back(ggml_nbytes(g->nodes[i]), g->nodes[i]);
+        }
+    }
+    for (int i = 0; i < g->n_leafs; ++i) {
+        const ggml_tensor * l = g->leafs[i];
+        if (l->view_src == nullptr && (l->flags & GGML_TENSOR_FLAG_INPUT)) {
+            rows.emplace_back(ggml_nbytes(l), l);
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto & x, const auto & y) { return x.first > y.first; });
+    size_t sum = 0;
+    for (const auto & r : rows) {
+        sum += r.first;
+    }
+    GGML_LOG_ERROR("%s: graph of %d nodes, %d leafs: its tensors sum to %.1f MiB, the peak so far %.1f MiB\n", __func__,
+        g->n_nodes, g->n_leafs, sum/1048576.0, opt_ctx->peak_graph_bytes/1048576.0);
+    const size_t n = std::min(rows.size(), top);
+    for (size_t i = 0; i < n; ++i) {
+        const ggml_tensor * t = rows[i].second;
+        GGML_LOG_ERROR("%s: top %2zu: %8.1f MiB %-12s %-6s [%lld,%lld,%lld,%lld] %s <- %s %s [%lld,%lld] | %s %s [%lld,%lld]\n", __func__, i,
+            rows[i].first/1048576.0, ggml_op_desc(t), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1],
+            (long long) t->ne[2], (long long) t->ne[3], t->name,
+            t->src[0] ? ggml_op_desc(t->src[0]) : "-", t->src[0] ? t->src[0]->name : "", t->src[0] ? (long long) t->src[0]->ne[0] : 0LL,
+            t->src[0] ? (long long) t->src[0]->ne[1] : 0LL,
+            t->src[1] ? ggml_op_desc(t->src[1]) : "-", t->src[1] ? t->src[1]->name : "", t->src[1] ? (long long) t->src[1]->ne[0] : 0LL,
+            t->src[1] ? (long long) t->src[1]->ne[1] : 0LL);
+    }
+}
+
 // Continuum: a refused step holds no graph. The scheduler was reset before the refusal, so the step's graphs have no
 // memory behind their tensors; kept, the next gradient reset (a cancelled lesson) wrote zeros through them.
 // (The M5, 2026-12-10 20:13Z, 21:22Z, 22:19Z: a lesson's 14.1 GiB graph was refused, the decode failed, the lesson
@@ -1993,46 +2030,15 @@ static bool opt_alloc(ggml_opt_context_t opt_ctx, bool backward, bool build_only
         if (!ok) {
             ggml_backend_sched_reset(sched);
             opt_ctx->refusal = "optimizer workspace allocation was refused";
+            opt_log_largest(opt_ctx, 8);
             opt_refused_unallocated(opt_ctx);
             return false;
         }
     }
     opt_ctx->allocated_graph = graph;
 
-    // GGML_OPT_TOP=N: the graph's N largest tensors, nodes and the leaves it allocates (inputs, not
-    // views or weights), where its memory goes
     if (const char * top = getenv("GGML_OPT_TOP")) {
-        ggml_cgraph * g = opt_ctx->allocated_graph_copy;
-        std::vector<std::pair<size_t, const ggml_tensor *>> rows;
-        for (int i = 0; i < g->n_nodes; ++i) {
-            if (g->nodes[i]->view_src == nullptr) {
-                rows.emplace_back(ggml_nbytes(g->nodes[i]), g->nodes[i]);
-            }
-        }
-        for (int i = 0; i < g->n_leafs; ++i) {
-            const ggml_tensor * l = g->leafs[i];
-            if (l->view_src == nullptr && (l->flags & GGML_TENSOR_FLAG_INPUT)) {
-                rows.emplace_back(ggml_nbytes(l), l);
-            }
-        }
-        std::sort(rows.begin(), rows.end(), [](const auto & x, const auto & y) { return x.first > y.first; });
-        size_t sum = 0;
-        for (const auto & r : rows) {
-            sum += r.first;
-        }
-        GGML_LOG_INFO("%s: graph of %d nodes, %d leafs: its tensors sum to %.1f MiB, the peak so far %.1f MiB\n", __func__,
-            g->n_nodes, g->n_leafs, sum/1048576.0, opt_ctx->peak_graph_bytes/1048576.0);
-        const size_t n = std::min<size_t>(rows.size(), (size_t) atoi(top));
-        for (size_t i = 0; i < n; ++i) {
-            const ggml_tensor * t = rows[i].second;
-            GGML_LOG_INFO("%s: top %2zu: %8.1f MiB %-12s %-6s [%lld,%lld,%lld,%lld] %s <- %s %s [%lld,%lld] | %s %s [%lld,%lld]\n", __func__, i,
-                rows[i].first/1048576.0, ggml_op_desc(t), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1],
-                (long long) t->ne[2], (long long) t->ne[3], t->name,
-                t->src[0] ? ggml_op_desc(t->src[0]) : "-", t->src[0] ? t->src[0]->name : "", t->src[0] ? (long long) t->src[0]->ne[0] : 0LL,
-                t->src[0] ? (long long) t->src[0]->ne[1] : 0LL,
-                t->src[1] ? ggml_op_desc(t->src[1]) : "-", t->src[1] ? t->src[1]->name : "", t->src[1] ? (long long) t->src[1]->ne[0] : 0LL,
-                t->src[1] ? (long long) t->src[1]->ne[1] : 0LL);
-        }
+        opt_log_largest(opt_ctx, (size_t) atoi(top));
     }
 
     opt_ctx->eval_ready = true;
