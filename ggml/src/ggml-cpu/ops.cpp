@@ -5095,8 +5095,10 @@ void ggml_compute_forward_out_prod(
                 ggml_compute_forward_out_prod_converted_f32(params, dst);
             } break;
         case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
             {
-                // f16 converts through its to_float trait exactly as a quantized row dequantizes
+                // f16 and bf16 convert through their to_float trait exactly as a quantized row dequantizes
+                // (Continuum: Qwen4's output_hc_up/down are bf16, and a lesson's input grad through them is this op)
                 ggml_compute_forward_out_prod_converted_f32(params, dst);
             } break;
         case GGML_TYPE_F32:
