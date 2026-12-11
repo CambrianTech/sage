@@ -1161,6 +1161,9 @@ extern "C" {
         int32_t os_error;
     };
     LLAMA_API struct llama_persona_io_receipt llama_persona_last_io_failure(const struct llama_persona * persona);
+    // Continuum: which check refused her record when her last llama_persona_read_file answered file_mismatch; a
+    // static string, empty when it did not. The status alone names none of its causes.
+    LLAMA_API const char * llama_persona_last_file_refusal(const struct llama_persona * persona);
     // Wait until her last move's queued copies have landed (nothing when they have, or when it queued none): the
     // completion a receipt's time is measured to, apart from the enqueue. Returns whether it had to wait.
     LLAMA_API bool llama_persona_settle(const struct llama_persona * persona);

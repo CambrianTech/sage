@@ -374,6 +374,8 @@ int main(int argc, char ** argv) {
             llama_persona * bare = llama_persona_init(f.ctx, 0xD, 1);
             require(bare != nullptr, "a persona without storage");
             require_move(st(llama_persona_read_file(bare, path.c_str(), 11)), llama_persona_move::file_mismatch, "a record of rows in storage needs her storage attached");
+            // what this catches: a refused record that does not say which check refused it (the M5, 2026-12-10)
+            require(std::strstr(llama_persona_last_file_refusal(bare), "storage") != nullptr, "the refusal names her storage");
             llama_persona_free(bare);
             llama_persona * back = llama_persona_init(f.ctx, 0xD, 1);
             require(back != nullptr, "a fresh persona to read into");

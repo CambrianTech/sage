@@ -466,11 +466,17 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     }
     closes guard { f };
     reader r { f };
-    const auto mismatch = (int32_t) llama_persona_move::file_mismatch;
+    b.file_refused = nullptr;
+    // every refusal names its check (llama_persona_last_file_refusal): one status for fourteen causes cost the M5 a
+    // night (2026-12-10: 56 records refused, each "file_mismatch")
+    const auto refuse = [&b](const char * why) {
+        b.file_refused = why;
+        return (int32_t) llama_persona_move::file_mismatch;
+    };
     const uint32_t magic = r.get<uint32_t>();
     const uint32_t version = r.get<uint32_t>();
     if (!r.ok || magic != MAGIC || version < 1 || version > VERSION) {
-        return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        return r.ok ? refuse("not a persona record, or a format this build does not read") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     const uint64_t owner = r.get<uint64_t>();
     const uint64_t epoch = r.get<uint64_t>();
@@ -480,12 +486,12 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     }
     // hers only: the persona and epoch her token history names (the identity every move checks)
     if (owner != persona->tokens->persona() || epoch != persona->tokens->epoch()) {
-        return mismatch;
+        return refuse("the record is another persona's or another epoch's");
     }
     // this memory's rows only: the row format (layers, types, widths) and the recurrent layout her prepared blocks carry;
     // the stream size may differ, and she fits when her rows and every cell she occupies are inside this stream
     if (r.get<uint64_t>() != b.kv.rows_layout || r.get<uint64_t>() != b.rs_layout || !r.ok) {
-        return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        return r.ok ? refuse("the record's row format or recurrent layout is not this memory's") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // format 2: this stop's record only, and where her rows are. A record whose rows are in storage binds only to attached
     // storage of exactly the bytes it names (her own file, mapped by the caller); one whose rows are here fills any storage.
@@ -498,15 +504,15 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
             return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
         if (written_in != generation || rows_in > ROWS_IN_STORAGE) {
-            return mismatch;
+            return refuse("the record is another stop's (generation), or says its rows are somewhere unknown");
         }
         if (rows_in == ROWS_IN_STORAGE && (storage_bytes == 0 || storage_bytes != b.kv.storage.attached_bytes)) {
-            return mismatch;
+            return refuse("the record's rows are in storage of other bytes than the storage attached (none attached, or built for other rows)");
         }
     }
     const uint32_t n_rows = r.get<uint32_t>();
     if (r.ok && n_rows > (b.kv.pool_most ? b.kv.pool_most : b.kv.cells.size())) {
-        return mismatch; // she holds more than this stream, or this pool: it never fits her
+        return refuse("the record holds more rows than this stream or pool has cells"); // she holds more than this stream, or this pool: it never fits her
     }
     // out of a pool her cells are exactly her rows (llama_kv_stream_blocks::pool_most); of a stream, the stream's
     const uint32_t stream_cells = b.kv.pool_most ? n_rows : b.kv.cells.size();
@@ -520,12 +526,12 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     std::vector<std::fpos_t> k_at, v_at;
     if (!r.ok || (to_storage && (!r.skip_rows(k_at, k_bytes) || !r.skip_rows(v_at, v_bytes)))
               || (rows_here && !to_storage && (!r.rows(k, k_bytes) || !r.rows(v, v_bytes)))) {
-        return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        return r.ok ? refuse("the record's attention rows are not the lengths this memory's rows have") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // her cells, a fresh stream-sized object committed below only when every check passed
     llama_kv_cells restored;
     if (const cells_read got = read_cells(r, version, stream_cells, seq, restored); got != cells_read::done) {
-        return got == cells_read::mismatch ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        return got == cells_read::mismatch ? refuse("a cell in the record lies outside this stream, or it names more cells than fit") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     const bool has_state = r.get<uint8_t>() != 0;
     const llama_pos rs_pos = r.get<llama_pos>();
@@ -539,7 +545,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         rs_max  = r.get<uint32_t>();
     }
     if (!r.ok || (rs_here && !read_recurrent(r, version, has_state, g.rs_bytes, rs_rows, rs_pend, rs_max))) {
-        return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        return r.ok ? refuse("the record's recurrent rows are not this memory's") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // her indexer stream (format 5), checked against this memory's indexer exactly as her attention is; a record before
     // format 5 is read only for a memory without one
@@ -557,7 +563,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
             return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
         if (idx_layout != b.idx.rows_layout || idx_rows > (b.idx.pool_most ? b.idx.pool_most : idx_cells)) {
-            return mismatch;
+            return refuse("the record's indexer layout is not this memory's, or it holds more indexer rows than fit");
         }
         idx_cells = b.idx.pool_most ? idx_rows : idx_cells;
         // where her attention's are: in her storage already, landing there at the commit, or read here
@@ -568,13 +574,13 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         if ((idx_to_storage && (!r.skip_rows(idx_k_at, idx_k_bytes) || !r.skip_rows(idx_v_at, idx_v_bytes)))
                 || (idx_here && (!r.rows(idx_k, idx_k_bytes) || !r.rows(idx_v, idx_v_bytes)))
                 || (!rows_here && !b.idx.storage.held() && (!r.rows(idx_k, idx_k_bytes) || !r.rows(idx_v, idx_v_bytes)))) {
-            return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+            return r.ok ? refuse("the record's indexer rows are not the lengths this memory's have") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
         if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored); got != cells_read::done) {
-            return got == cells_read::mismatch ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+            return got == cells_read::mismatch ? refuse("an indexer cell in the record lies outside this stream") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
     } else if (b.idx.rows_layout != 0) {
-        return mismatch; // written before her indexer keys travelled: they are not in it
+        return refuse("the record was written before her indexer keys travelled"); // written before her indexer keys travelled: they are not in it
     } else {
         idx_restored.resize(idx_cells);
     }
@@ -587,7 +593,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         // every layer is an attention or a recurrent one (a hybrid has both), so their counts bound the layers routed
         const uint64_t most = (uint64_t) stream_cells * (uint64_t) (b.kv.k_row.size() + g.rs_bytes.size() / PARTS);
         if (!r.ok || n_used > MAX_USED || n_flags > most || (n_flags > 0 && n_used == 0)) {
-            return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+            return r.ok ? refuse("the record's lived routing is larger than her rows allow") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
         if (!r.raw(routing.lived, (size_t) n_flags) || !r.raw(routing.ids, (size_t) n_flags * n_used)) {
             return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
@@ -786,6 +792,10 @@ int32_t llama_persona_checkpoint_read_file(llama_persona * persona, const char *
         out->blocks.taken = false;
         return (int32_t) llama_persona_move::out_of_memory;
     }
+}
+
+const char * llama_persona_last_file_refusal(const llama_persona * persona) {
+    return persona != nullptr && persona->blocks.file_refused != nullptr ? persona->blocks.file_refused : "";
 }
 
 llama_persona_io_receipt llama_persona_last_io_failure(const llama_persona * persona) {

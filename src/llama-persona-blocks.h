@@ -160,6 +160,8 @@ struct llama_persona_blocks {
     llama_persona_pending  pending;
     // why her last file write or read failed (llama_persona_last_io_failure): written by those calls, which take her const
     mutable llama_persona_io_receipt io_failed { LLAMA_PERSONA_IO_NONE, 0 };
+    // which check of her last file read refused her record (llama_persona_last_file_refusal); a literal, or null
+    const char *           file_refused = nullptr;
     llama_seq_id           seq       = -1;
     // whose blocks these are: the owner of her token history when they were saved (persona + epoch), stamped by a
     // completed save and checked by every load, native or public, before anything is written; never retagged
