@@ -2112,6 +2112,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+        note_lazy_weights(ctx_key.lazy, ctx, buft); // Continuum: llama-model-api.cpp
 
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
