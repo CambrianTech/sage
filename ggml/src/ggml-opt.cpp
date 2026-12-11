@@ -1116,17 +1116,22 @@ void ggml_opt_reset(ggml_opt_context_t opt_ctx, bool optimizer) {
     // could not be saved.) An optimizer reset is no learned state.
     opt_ctx->checkpoint_committed = opt_ctx->checkpoint_committed && !optimizer;
     opt_ctx->checkpoint_ready = opt_ctx->checkpoint_committed && opt_ctx->checkpoint_trusted;
+    // a graph nothing allocated has no gradients to clear, and no memory to clear them in
+    const bool allocated = opt_ctx->allocated_graph != nullptr;
     if (optimizer) {
-        ggml_graph_reset(opt_ctx->gb_opt);
+        if (allocated) { ggml_graph_reset(opt_ctx->gb_opt); }
         opt_ctx->iter = 1;
         if (opt_ctx->static_steps) { *opt_ctx->static_steps = 0; }
-    } else {
+    } else if (allocated) {
         ggml_graph_reset(opt_ctx->gb_grad);
     }
     // Dynamic graphs do not own the persistent accumulator map. A revoked partial
     // manual period must not flow into the next reply; preserve Adam moments unless
     // optimizer reset was explicitly requested above.
-    for (auto & entry : opt_ctx->param_grad_acc) { ggml_set_zero(entry.second); }
+    // (an accumulator the first step has not allocated holds nothing yet)
+    for (auto & entry : opt_ctx->param_grad_acc) {
+        if (entry.second->buffer != nullptr || entry.second->data != nullptr) { ggml_set_zero(entry.second); }
+    }
     opt_ctx->period_fresh = true;
     opt_ctx->opt_i = 0;
 
@@ -1723,6 +1728,15 @@ static void opt_disarm_evaluation(ggml_opt_context_t opt_ctx) {
 
 }
 
+// Continuum: a refused step holds no graph. The scheduler was reset before the refusal, so the step's graphs have no
+// memory behind their tensors; kept, the next gradient reset (a cancelled lesson) wrote zeros through them.
+// (The M5, 2026-12-10 20:13Z, 21:22Z, 22:19Z: a lesson's 14.1 GiB graph was refused, the decode failed, the lesson
+// was cancelled, and ggml_opt_reset -> ggml_graph_reset took the serving core down with SIGSEGV each time.)
+static void opt_refused_unallocated(ggml_opt_context_t opt_ctx) {
+    opt_disarm_evaluation(opt_ctx);
+    opt_ctx->allocated_graph = nullptr; // static graphs stay built, and stay unallocated
+}
+
 void ggml_opt_eval_quarantine(ggml_opt_context_t opt_ctx) {
     ggml_backend_sched_graph_discard(opt_ctx->backend_sched);
     opt_ctx->checkpoint_trusted = false;
@@ -1921,6 +1935,7 @@ static bool opt_alloc(ggml_opt_context_t opt_ctx, bool backward, bool build_only
                         + (s0 ? std::string(" on '") + s0->name + "'" + (ggml_is_contiguous(s0) ? "" : " (a non-contiguous view)") : std::string())
                         + "; nothing was allocated and serving is unaffected";
                     GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
+                    opt_refused_unallocated(opt_ctx);
                     return false;
                 }
             }
@@ -1977,9 +1992,8 @@ static bool opt_alloc(ggml_opt_context_t opt_ctx, bool backward, bool build_only
         }
         if (!ok) {
             ggml_backend_sched_reset(sched);
-            opt_ctx->allocated_graph = nullptr;
-            opt_ctx->eval_ready      = false;
             opt_ctx->refusal = "optimizer workspace allocation was refused";
+            opt_refused_unallocated(opt_ctx);
             return false;
         }
     }

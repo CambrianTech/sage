@@ -162,6 +162,9 @@ static void run(int32_t opt_period, bool test_residency_gate = false, bool refus
                 *static_cast<size_t *>(data) += ggml_backend_buffer_get_size(b);
             }, &allocated);
             CHECK(allocated == 0);
+            // what this catches: a lesson cancelled after its graph was refused (the M5, 2026-12-10, three serving
+            // cores lost to SIGSEGV in ggml_graph_reset): the reset finds no graph to write zeros through
+            ggml_opt_reset(opt_ctx, false);
             gate.allow = true;
             ggml_free(ctx_compute);
             --i;
