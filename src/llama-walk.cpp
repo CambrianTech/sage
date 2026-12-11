@@ -120,7 +120,17 @@ size_t llama_walk_acc::state_bytes(const llama_memory_recurrent * recr) {
     return bytes;
 }
 
-bool llama_walk_acc::init(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, llama_cparams & cparams) {
+size_t llama_walk_acc::acc_bytes(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos) {
+    size_t bytes = kv_bytes(hparams, n_pos);
+    for (uint32_t il = 0; recr != nullptr && il < hparams.n_layer(); ++il) {
+        if (hparams.is_recr(il)) {
+            bytes += (size_t) (hparams.n_embd_r() + hparams.n_embd_s())*sizeof(float);
+        }
+    }
+    return bytes;
+}
+
+void llama_walk_acc::shape(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos) {
     const uint32_t n_layer = hparams.n_layer();
     k.assign(n_layer, nullptr);
     v.assign(n_layer, nullptr);
@@ -139,11 +149,38 @@ bool llama_walk_acc::init(const llama_hparams & hparams, const llama_memory_recu
         k[il] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_k_gqa(il), n_pos);
         v[il] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_v_gqa(il), n_pos);
     }
+}
+
+bool llama_walk_acc::init(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, llama_cparams & cparams) {
+    shape(hparams, recr, n_pos);
+    described = false;
     buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
     if (!buf) {
         return false;
     }
     ggml_backend_buffer_clear(buf.get(), 0);
+    bind(cparams);
+    return true;
+}
+
+bool llama_walk_acc::describe(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, uint32_t run_base, llama_cparams & cparams) {
+    shape(hparams, recr, n_pos);
+    described = true;
+    size_t largest = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        largest = std::max(largest, ggml_nbytes(t));
+    }
+    buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), largest));
+    if (!buf) {
+        return false;
+    }
+    void * at = ggml_backend_buffer_get_base(buf.get());
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        if (ggml_backend_tensor_alloc(buf.get(), t, at) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+    }
+    base = run_base;
     bind(cparams);
     return true;
 }
@@ -165,6 +202,7 @@ void llama_walk_acc::unbind() {
 }
 
 void llama_walk_acc::start_run(uint32_t run_base) {
+    GGML_ASSERT(!described && "a described accumulator prices a walk: it never runs one");
     ggml_backend_buffer_clear(buf.get(), 0);
     state_ready = false;
     base = run_base;

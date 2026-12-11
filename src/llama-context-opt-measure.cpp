@@ -85,15 +85,15 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         auto plan = llama_walk_plan::of(labels, lesson_rows, tile_rows);
         plan.mark_exact(opt_walk_horizon_req);
         const uint32_t n_pos = plan.longest_run();
-        const size_t kv = llama_walk_acc::kv_bytes(model.hparams, n_pos);
+        const size_t kv = llama_walk_acc::acc_bytes(model.hparams, recr, n_pos);
         const size_t state = llama_walk_acc::state_bytes(recr);
         walk_host = plan.host_bytes(plan.stride_for(opt_walk_host_budget, kv, state), kv, state);
-        if (!acc.init(model.hparams, recr, n_pos, cparams)) {
-            opt_failure = "the walk's gradient accumulator (host memory) could not be allocated to price a tile";
+        const uint32_t run = lesson_rows - reply_rows; // the reply's first row: the accumulator's row 0
+        // by shape only: a quote allocates one layer's untouched bytes, never her gradient memory (llama-walk.h)
+        if (!acc.describe(model.hparams, recr, n_pos, run, cparams)) {
+            opt_failure = "the walk's gradient accumulator could not be described to price a tile";
             return false;
         }
-        const uint32_t run = lesson_rows - reply_rows; // the reply's first row: the accumulator's row 0
-        acc.start_run(run);
         cparams.walk_exact           = true;
         cparams.walk_grad_from       = std::max(run, llama_walk_plan::grad_from(lesson_rows - tile_rows, opt_walk_horizon_req));
         cparams.walk_surrogate       = true;

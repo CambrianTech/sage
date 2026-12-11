@@ -147,7 +147,7 @@ bool llama_context::opt_learn_tiled(uint32_t tile, std::vector<uint32_t> edges) 
     opt_walk_horizon = opt_walk_horizon_req;
     walk.plan.mark_exact(opt_walk_horizon);
     const uint32_t n_pos = walk.plan.longest_run();
-    const size_t kv_bytes = llama_walk_acc::kv_bytes(model.hparams, n_pos);
+    const size_t kv_bytes = llama_walk_acc::acc_bytes(model.hparams, walk.recr, n_pos);
     const size_t state_bytes = llama_walk_acc::state_bytes(walk.recr);
     tiles->stride = walk.plan.stride_for(opt_walk_host_budget, kv_bytes, state_bytes);
     const size_t bytes = walk.plan.host_bytes(tiles->stride, kv_bytes, state_bytes);

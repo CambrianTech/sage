@@ -752,7 +752,7 @@ void llama_context::opt_walk::run_exact() {
 
     // THE HOST BUDGET (llama_walk_plan::stride_for): the K/V accumulators and the recurrent state
     // checkpoints are both known before anything runs
-    const size_t kv_bytes    = llama_walk_acc::kv_bytes(lctx.model.hparams, n_pos);
+    const size_t kv_bytes    = llama_walk_acc::acc_bytes(lctx.model.hparams, recr, n_pos);
     const size_t state_bytes = llama_walk_acc::state_bytes(recr);
     const size_t budget      = lctx.opt_walk_host_budget;
     const size_t stride      = plan.stride_for(budget, kv_bytes, state_bytes);

@@ -95,6 +95,12 @@ struct llama_walk_acc {
     // zeroed accumulators for n_pos positions, bound into cparams; false: the host memory
     // could not be allocated
     bool init(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, llama_cparams & cparams);
+    // For a PRICE only (the walk's quote, llama-context-opt-measure.cpp): the same tensors by shape, for the run
+    // starting at `base`, every one over ONE untouched buffer the size of the largest, bound into cparams. A quote
+    // builds and measures a graph and computes nothing, so nothing reads or writes them; allocating and clearing the
+    // real accumulators to quote cost the host her whole gradient memory, twice cleared (the 5090, 2026-12-11 00:09Z:
+    // 6,968,139,776 B peak RSS just quoting a 27B lesson). Never trained with: start_run on it aborts.
+    bool describe(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, uint32_t base, llama_cparams & cparams);
     // into `cparams` for one owner step, and out again: a walk that yields between steps (a live reply learning
     // in tiles) binds only while it runs, so a neighbour's decode between its steps never reads its accumulators
     void bind(llama_cparams & cparams);
@@ -102,14 +108,20 @@ struct llama_walk_acc {
     // zeroed again for the run starting at position base (row 0)
     void start_run(uint32_t base);
 
-    // what init allocates for the K/V of n_pos positions, and one sequence's recurrent state
+    // what init allocates: the K/V gradients of n_pos positions and, with a recurrent memory, one row of gradient
+    // for each recurrent layer's two states (they were allocated and not charged before); the walk's host price
+    static size_t acc_bytes(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos);
+    // the K/V part of it, and one sequence's recurrent state as a checkpoint holds it
     static size_t kv_bytes(const llama_hparams & hparams, uint32_t n_pos);
     static size_t state_bytes(const llama_memory_recurrent * recr);
 
 private:
     llama_cparams *         bound = nullptr;
     uint32_t                base  = 0;
+    bool                    described = false; // shapes over one shared buffer: a price, never a run
     ggml_context_ptr        ctx;
+    // the accumulators' tensors, unallocated; the bytes of all of them and of the largest
+    void shape(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos);
     ggml_backend_buffer_ptr buf;
 };
 
