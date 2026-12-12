@@ -92,13 +92,9 @@ llama_kv_storage split(llama_persona_tensors && built) {
 // Stream `s` views her storage (`nullptr`: its own memory again). Nothing changes hands: her storage is hers for life.
 void llama_kv_cache::persona_view(uint32_t s, llama_kv_storage * storage) {
     if (persona_paged()) {
-        // the parked mind's pages are the OS's to page out (every read of them fenced by the move), hers resident
-        if (persona_viewed[s] != nullptr && persona_viewed[s] != storage) {
-            persona_resident(*persona_viewed[s], false);
-        }
-        if (storage != nullptr) {
-            persona_resident(*storage, true);
-        }
+        // a swap rewrites table entries and nothing else: her pages stay resident when she parks, so binding her again
+        // moves no memory (ending and requesting residency at every swap re-wired 2-3.5 GB per bind, 23-29 ms p50 on
+        // the M5's large minds, 2026-12-12 15:32Z); whose memory leaves is the memory owner's decision, never the swap's
         persona_point_pages(s, storage);
     } else {
         GGML_ASSERT(s == 0);

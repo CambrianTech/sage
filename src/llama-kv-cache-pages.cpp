@@ -8,7 +8,7 @@
 // rows first reach that page (a write, or a bind that brings rows she already holds), because a device buffer over host
 // memory is made resident whole: wrapping her whole window at a bind faulted in and wrote all of it (the M5, 12-12:
 // 7.1 GB per bind at a 1,048,576-token window). A page she has not reached reads one zero page, which only masked rows
-// ever read. A parked mind's pages end their residency, so the OS may page them out to her file.
+// ever read. A parked mind's pages stay resident: a swap only rewrites table entries.
 //
 // Kept beside llama-kv-cache.cpp so upstream's cache merges without touching it.
 #include "llama-kv-cache.h"
@@ -218,15 +218,6 @@ void llama_kv_cache::persona_point_pages(uint32_t s, llama_kv_storage * storage)
                                              : page_entry(root, persona_pages.zero.get(), ggml_backend_buffer_get_base(persona_pages.zero.get()));
             }
             ggml_backend_tensor_set(table, entries.data(), size_t(s) * n * sizeof(int64_t), n * sizeof(int64_t));
-        }
-    }
-}
-
-// Her wrapped pages made resident (bound) or let go (parked), so a parked mind's memory is the OS's to page out.
-void llama_kv_cache::persona_resident(llama_kv_storage & storage, bool resident) {
-    for (auto & page : storage.pages) {
-        if (page != nullptr) {
-            ggml_backend_buffer_set_resident(page.get(), resident);
         }
     }
 }

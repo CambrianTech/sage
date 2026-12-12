@@ -233,7 +233,6 @@ public:
     void persona_point_pages(uint32_t s, llama_kv_storage * storage);
     void persona_reach(llama_kv_storage & storage, uint32_t from, uint32_t to);
     void persona_reach_written(const slot_info & sinfo);
-    void persona_resident(llama_kv_storage & storage, bool resident);
     void persona_clear_reached(llama_kv_storage & storage);
     // the memory stream `s` of layer `i` reads now (her storage, or the stream's own page), unpaged: for host copies,
     // state io and the K shift

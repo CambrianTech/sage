@@ -242,11 +242,6 @@ extern "C" {
     // GPU virtual address delta on Metal. False when `root`'s backend cannot address `buf` from `root`.
     GGML_API bool ggml_backend_page_offset(const struct ggml_tensor * root, ggml_backend_buffer_t buf, size_t off, int64_t * out);
 
-    // Continuum fork (UNIFIED-PAGING.md): a kept buffer whose memory nothing reads now ends its residency, so the OS may
-    // page it out; `true` makes it resident again before it is read. The caller fences every read before ending it. A
-    // backend whose memory is never pinned resident for its device (the CPU's) has nothing to change.
-    GGML_API void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident);
-
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
     // Set the number of threads for the backend
