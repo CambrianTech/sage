@@ -389,14 +389,13 @@ int main(int argc, char ** argv) {
             // device's working set was spent and a command buffer failed out of memory. The memory owner ends a parked
             // mind's residency (UNIFIED-PAGING.md "The pager"); her bind requests it again, and she reads as her control.
             switch_to(fresh, A, b, B, "the fresh mind parks, B in");
-            if (!fresh.kv.storage.pages.empty()) {
-                require(fresh.kv.storage.reached_bytes() > 0, "her reached pages are counted");
+            if (fresh.kv.storage.reached_bytes() > 0) { // her pages, or her whole storage's buffer, on the device
                 require(b.kv.storage.viewer != nullptr && fresh.kv.storage.viewer == nullptr, "B bound, she is parked");
                 require(fresh.kv.storage.set_resident(false), "her residency ends while she is parked");
                 require(!fresh.kv.storage.set_resident(false), "ending it again changes nothing");
-                fprintf(stderr, "core: her residency ended while parked: %.1f MB reached\n", fresh.kv.storage.reached_bytes() / 1e6);
+                fprintf(stderr, "core: her residency ended while parked: %.1f MB on the device (%s)\n", fresh.kv.storage.reached_bytes() / 1e6, fresh.kv.storage.pages.empty() ? "her whole storage" : "her reached pages");
             } else {
-                fprintf(stderr, "core: her storage is not paged on this device: no residency to end\n");
+                fprintf(stderr, "core: the device does not view her storage here: no residency to end\n");
             }
             switch_to(b, B, fresh, A, "B out, the fresh mind back");
             require(fresh.kv.storage.resident, "her bind requested her residency");

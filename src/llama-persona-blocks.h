@@ -27,7 +27,9 @@ struct llama_kv_storage {
     std::vector<ggml_tensor *> v; // per KV layer (nullptr for a layer without V)
     // where the cache pages (llama-kv-cache-pages.cpp), k and v above are host tensors over her memory (for the host's
     // reads and writes, touching only the rows they move), and the device reads her a page at a time: [tensor * pages
-    // per stream + page], each layer's K then V, wrapped on `dev` once her rows reach it (nullptr until then)
+    // per stream + page], each layer's K then V, wrapped on `dev` once her rows reach it (nullptr until then). Where
+    // the cache does not page, `bufs` is one device buffer over her whole storage on `dev`. `dev` is null where the
+    // device does not view her (her rows are copied).
     std::vector<ggml_backend_buffer_ptr> pages;
     ggml_backend_dev_t                   dev = nullptr;
     // the cache whose stream views this storage now, or nullptr: a storage dropped while viewed first
@@ -45,7 +47,19 @@ struct llama_kv_storage {
     // (UNIFIED-PAGING.md, "The pager"), never a swap's; a bind requests it again if the owner had not
     bool resident = true;
     bool held() const { return !k.empty(); }
-    // the bytes of her storage the device has wrapped (the pages her rows have reached): what her residency pins
+    // the device buffers over her storage: the pages her rows reached where the cache pages, else her whole storage's
+    // buffer where the device views it (none where her rows are copied)
+    template <typename Each> void each_device_buffer(Each && each) const {
+        if (dev == nullptr) {
+            return;
+        }
+        for (const auto & buf : pages.empty() ? bufs : pages) {
+            if (buf != nullptr) {
+                each(buf.get());
+            }
+        }
+    }
+    // the bytes of her storage the device has wrapped: what her residency pins
     size_t reached_bytes() const;
     // her pages' residency ended (`false`) or requested (`true`); false when it was already so
     bool set_resident(bool want);

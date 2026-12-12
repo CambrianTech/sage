@@ -9,7 +9,7 @@
 // memory is made resident whole: wrapping her whole window at a bind faulted in and wrote all of it (the M5, 12-12:
 // 7.1 GB per bind at a 1,048,576-token window). A page she has not reached reads one zero page, which only masked rows
 // ever read. A swap only rewrites table entries: a parked mind's pages stay resident until the memory owner ends their
-// residency (llama_persona_set_resident, UNIFIED-PAGING.md "The pager"), and a bind requests it again if the owner had not.
+// residency (llama_persona_set_resident, UNIFIED-PAGING.md "The pager"), and a bind (persona_view) requests it again if it had not.
 //
 // Kept beside llama-kv-cache.cpp so upstream's cache merges without touching it.
 #include "llama-kv-cache.h"
@@ -198,9 +198,6 @@ void llama_kv_cache::persona_reach_written(const slot_info & sinfo) {
 // Stream `s`'s entries in every layer's K and V placed at her storage's pages (a page she has not reached: the zero
 // page), or (`nullptr`) back at the stream's own memory. Her pages are resident while she is bound and only then.
 void llama_kv_cache::persona_point_pages(uint32_t s, llama_kv_storage * storage) {
-    if (storage != nullptr) {
-        storage->set_resident(true); // a step reads her from here; the owner brings her in ahead, so this is its miss
-    }
     const uint32_t n = persona_pages.n_stream;
     std::vector<int64_t> entries(n);
     for (size_t i = 0; i < layers.size(); ++i) {

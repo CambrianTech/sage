@@ -91,6 +91,9 @@ llama_kv_storage split(llama_persona_tensors && built) {
 
 // Stream `s` views her storage (`nullptr`: its own memory again). Nothing changes hands: her storage is hers for life.
 void llama_kv_cache::persona_view(uint32_t s, llama_kv_storage * storage) {
+    if (storage != nullptr) {
+        storage->set_resident(true); // a step reads her from here; the KV pager brings her in ahead, so this is its miss
+    }
     if (persona_paged()) {
         // a swap rewrites table entries and nothing else: her pages stay resident when she parks, so binding her again
         // moves no memory (ending and requesting residency at every swap re-wired 2-3.5 GB per bind, 23-29 ms p50 on
@@ -212,25 +215,17 @@ llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexce
 
 size_t llama_kv_storage::reached_bytes() const {
     size_t bytes = 0;
-    for (const auto & page : pages) {
-        if (page != nullptr) {
-            bytes += ggml_backend_buffer_get_size(page.get());
-        }
-    }
+    each_device_buffer([&](ggml_backend_buffer_t buf) { bytes += ggml_backend_buffer_get_size(buf); });
     return bytes;
 }
 
-// Every wrapped page of hers made resident or let go at once; a page wrapped later is made resident as it is wrapped,
-// and only a bound mind's rows reach new pages.
+// Every device buffer over her storage made resident or let go at once; a page wrapped later is made resident as it
+// is wrapped, and only a bound mind's rows reach new pages.
 bool llama_kv_storage::set_resident(bool want) {
     if (resident == want) {
         return false;
     }
-    for (auto & page : pages) {
-        if (page != nullptr) {
-            ggml_backend_buffer_set_resident(page.get(), want);
-        }
-    }
+    each_device_buffer([&](ggml_backend_buffer_t buf) { ggml_backend_buffer_set_resident(buf, want); });
     resident = want;
     return true;
 }

@@ -107,7 +107,7 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
         return llama_persona_move::layout_mismatch;
     }
     fresh.device_views = device_views;
-    fresh.dev = device_views && how == viewing::by_page ? probe.dev : nullptr;
+    fresh.dev = device_views ? probe.dev : nullptr; // the device that reads her: her whole storage's buffer, or her pages'
     out = std::move(fresh);
     return llama_persona_move::done;
 }
