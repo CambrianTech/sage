@@ -1625,6 +1625,11 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
     }
 }
 
+// Continuum fork (UNIFIED-PAGING.md, "The pager"): every byte the device has allocated, resident or not, unclamped
+size_t ggml_metal_device_get_allocated(ggml_metal_device_t dev) {
+    return dev->mtl_device.currentAllocatedSize;
+}
+
 static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_bfloat) {
     GGML_ASSERT(op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID);
 
@@ -2283,6 +2288,7 @@ struct ggml_metal_buffer {
     // optional MTLResidencySet
     // note: cannot use explicitly "id<MTLResidencySet>" here because it is not available on certain OSes
     id rset;
+    bool rset_ended; // Continuum fork: its residency ended while the buffer is kept (ggml_metal_buffer_set_resident)
 
     // pointers to global device
     ggml_metal_device_t dev;
@@ -2544,10 +2550,36 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     return res;
 }
 
+// Continuum fork (UNIFIED-PAGING.md): a kept buffer nothing reads now (a parked mind's pages) ends its residency, so the
+// OS may page its memory out (to her file, where it maps one); requesting it again makes it resident before it is read.
+// The caller has fenced every read of it before ending.
+void ggml_metal_buffer_set_resident(ggml_metal_buffer_t buf, bool resident) {
+#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+        if (buf->rset == nil || buf->rset_ended == !resident) {
+            return;
+        }
+        if (resident) {
+            [buf->rset requestResidency];
+            ggml_metal_device_rsets_add(buf->dev, buf->rset);
+        } else {
+            ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+            [buf->rset endResidency];
+        }
+        buf->rset_ended = !resident;
+    }
+#else
+    GGML_UNUSED(buf);
+    GGML_UNUSED(resident);
+#endif
+}
+
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     ggml_metal_replay_buffers_changed(); // Continuum fork: a recorded stream may hold this buffer (ggml-metal-replay.h)
     @autoreleasepool {
-        ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+        if (!buf->rset_ended) {
+            ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+        }
 
         for (int i = 0; i < buf->n_buffers; i++) {
             [buf->buffers[i].metal release];

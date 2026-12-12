@@ -41,7 +41,14 @@ struct llama_kv_storage {
     // the device's own memory), so the stream views it; otherwise (a discrete GPU over her mapped file) it is her rows'
     // home on the host and a move copies rows between it and the stream (UNIFIED-PAGING.md, "One kind of block")
     bool device_views = false;
+    // whether her wrapped pages are resident for the device: the memory owner's to end while she is parked
+    // (UNIFIED-PAGING.md, "The pager"), never a swap's; a bind requests it again if the owner had not
+    bool resident = true;
     bool held() const { return !k.empty(); }
+    // the bytes of her storage the device has wrapped (the pages her rows have reached): what her residency pins
+    size_t reached_bytes() const;
+    // her pages' residency ended (`false`) or requested (`true`); false when it was already so
+    bool set_resident(bool want);
     bool viewed() const { return held() && device_views; }
     bool copied() const { return held() && !device_views; }
 

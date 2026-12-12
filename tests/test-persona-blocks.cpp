@@ -385,7 +385,22 @@ int main(int argc, char ** argv) {
             require_move(llama_get_memory(f.ctx)->persona_attach_storage(fresh, aligned(mem_c), attachable), llama_persona_move::done, "her storage attached");
             switch_to(b, B, fresh, A, "B out, a fresh mind in");
             f.prompt(0, 1);
-            f.require_continues("a fresh mind bound before her first token", 0, ref_a);
+            // what this catches (the M5, 2026-12-12 16:41Z): every parked mind's reached pages stayed resident until the
+            // device's working set was spent and a command buffer failed out of memory. The memory owner ends a parked
+            // mind's residency (UNIFIED-PAGING.md "The pager"); her bind requests it again, and she reads as her control.
+            switch_to(fresh, A, b, B, "the fresh mind parks, B in");
+            if (!fresh.kv.storage.pages.empty()) {
+                require(fresh.kv.storage.reached_bytes() > 0, "her reached pages are counted");
+                require(b.kv.storage.viewer != nullptr && fresh.kv.storage.viewer == nullptr, "B bound, she is parked");
+                require(fresh.kv.storage.set_resident(false), "her residency ends while she is parked");
+                require(!fresh.kv.storage.set_resident(false), "ending it again changes nothing");
+                fprintf(stderr, "core: her residency ended while parked: %.1f MB reached\n", fresh.kv.storage.reached_bytes() / 1e6);
+            } else {
+                fprintf(stderr, "core: her storage is not paged on this device: no residency to end\n");
+            }
+            switch_to(b, B, fresh, A, "B out, the fresh mind back");
+            require(fresh.kv.storage.resident, "her bind requested her residency");
+            f.require_continues("a fresh mind bound before her first token, parked and back", 0, ref_a);
             require_move(ctx.persona_save(0, fresh, A), llama_persona_move::done, "the fresh mind out");
             require(fresh.seq == 0, "her blocks carry the sequence she was saved from");
         }

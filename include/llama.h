@@ -1106,6 +1106,17 @@ extern "C" {
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
     // Whether the KV device views her storage where it lies (a move by pointer), or copies through it.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);
+    // Continuum fork (UNIFIED-PAGING.md, "The pager"): her storage's device residency, the memory owner's to set while she
+    // is parked. Ending it lets the OS page her reached pages out (to her file, where she maps one); requesting it makes
+    // them resident before a step reads them, and a bind requests it if the owner had not. Ending a bound mind's is
+    // refused (-1): a step reads her. 1 changed, 0 already so.
+    LLAMA_API int32_t llama_persona_set_resident(struct llama_persona * persona, bool resident);
+    LLAMA_API bool    llama_persona_resident(const struct llama_persona * persona);
+    // The bytes of her storage the device has wrapped (her reached pages): what her residency pins.
+    LLAMA_API size_t  llama_persona_reached_bytes(const struct llama_persona * persona);
+    // The device her storage is paged on: its recommended working set and every byte it has allocated now, resident or
+    // not. False where her storage is not paged on a device that says (copied storage, CUDA, the CPU).
+    LLAMA_API bool    llama_persona_device_memory(const struct llama_persona * persona, size_t * working_set, size_t * allocated);
 
     // Continuum fork (CONTINUUM-ENGINE 4.16; UNIFIED-PAGING slice 2): her record on disk and back, so a restart demotes
     // her instead of dropping her. write_file writes what a completed save holds (file_mismatch when none) to `path`

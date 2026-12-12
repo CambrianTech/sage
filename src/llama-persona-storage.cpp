@@ -191,7 +191,8 @@ llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks &
 // while no stream views it (her blocks are built once, before any bind).
 llama_kv_storage::llama_kv_storage(llama_kv_storage && other) noexcept
     : ctxs(std::move(other.ctxs)), bufs(std::move(other.bufs)), k(std::move(other.k)), v(std::move(other.v)),
-      pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), device_views(other.device_views) {
+      pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), device_views(other.device_views),
+      resident(other.resident) {
     GGML_ASSERT(other.viewer == nullptr && "a viewed storage never moves");
 }
 
@@ -205,7 +206,33 @@ llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexce
     dev   = other.dev;
     attached_bytes = other.attached_bytes;
     device_views   = other.device_views;
+    resident       = other.resident;
     return *this;
+}
+
+size_t llama_kv_storage::reached_bytes() const {
+    size_t bytes = 0;
+    for (const auto & page : pages) {
+        if (page != nullptr) {
+            bytes += ggml_backend_buffer_get_size(page.get());
+        }
+    }
+    return bytes;
+}
+
+// Every wrapped page of hers made resident or let go at once; a page wrapped later is made resident as it is wrapped,
+// and only a bound mind's rows reach new pages.
+bool llama_kv_storage::set_resident(bool want) {
+    if (resident == want) {
+        return false;
+    }
+    for (auto & page : pages) {
+        if (page != nullptr) {
+            ggml_backend_buffer_set_resident(page.get(), want);
+        }
+    }
+    resident = want;
+    return true;
 }
 
 llama_kv_storage::~llama_kv_storage() {

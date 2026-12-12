@@ -6,6 +6,8 @@
 #include "llama-memory.h"
 #include "llama-persona.h"
 
+#include <algorithm>
+#include <iterator>
 #include <new>
 #include <stdexcept>
 
@@ -241,6 +243,37 @@ int32_t llama_persona_checkpoint_rewind(llama_context * ctx, llama_seq_id seq_id
 
 llama_pos llama_persona_checkpoint_pos(const llama_persona_checkpoint * checkpoint) {
     return checkpoint->blocks.taken ? checkpoint->blocks.pos : -1;
+}
+
+// Her attention's storage and the indexer's pooled keys' (a memory without an indexer holds none there): one residency.
+int32_t llama_persona_set_resident(llama_persona * persona, bool resident) {
+    llama_kv_storage * parts[] = { &persona->blocks.kv.storage, &persona->blocks.idx.storage };
+    if (!resident && std::any_of(std::begin(parts), std::end(parts), [](const llama_kv_storage * s) { return s->viewer != nullptr; })) {
+        return -1;
+    }
+    bool changed = false;
+    for (llama_kv_storage * storage : parts) {
+        changed |= storage->set_resident(resident);
+    }
+    return changed ? 1 : 0;
+}
+
+bool llama_persona_resident(const llama_persona * persona) {
+    return persona->blocks.kv.storage.resident && persona->blocks.idx.storage.resident;
+}
+
+size_t llama_persona_reached_bytes(const llama_persona * persona) {
+    return persona->blocks.kv.storage.reached_bytes() + persona->blocks.idx.storage.reached_bytes();
+}
+
+bool llama_persona_device_memory(const llama_persona * persona, size_t * working_set, size_t * allocated) {
+    ggml_backend_dev_t dev = persona->blocks.kv.storage.dev;
+    if (dev == nullptr || working_set == nullptr || !ggml_backend_dev_allocated(dev, allocated)) {
+        return false;
+    }
+    size_t free = 0;
+    ggml_backend_dev_memory(dev, &free, working_set);
+    return true;
 }
 
 size_t llama_persona_routing_bytes(const llama_persona * persona) {
