@@ -1048,6 +1048,11 @@ typedef struct {
     uint64_t offs_lse;
     int32_t  kv0;     // dK/dV cover the key rows [kv0, M), row j at j - kv0
     int32_t  has_rows; // key j is row rows[j] of k and v (ggml_flash_attn_back's kv_rows); M is the list's length
+    // Continuum fork (paged tensors): k and v read through their roots' page tables, a row at a time (0: not paged)
+    uint64_t k_page_bytes;
+    uint64_t k_view_offs;
+    uint64_t v_page_bytes;
+    uint64_t v_view_offs;
 } ggml_metal_kargs_flash_attn_back;
 
 // a per-row backward with one scalar parameter (eps for RMS_NORM_BACK, scale for SOFT_MAX_BACK)

@@ -706,6 +706,10 @@ private:
     opt_walk *        opt_walk_active   = nullptr;
     ggml_opt_result_t opt_result_active = nullptr;
     bool              opt_forward_only  = false;
+    // set when the ubatch being processed was a training step the optimizer refused (opt_train_ubatch), so decode
+    // answers 3, a refused lesson, and never -3, a failed device: a refusal must not condemn the engine (the M5,
+    // 2026-12-12 13:56Z: a backward pass that could not read paged K/V stopped every mind's serving)
+    bool              opt_step_refused  = false;
     // the batch's outputs feed only the in-graph loss (llama_opt_learn; a walk): no host logits are
     // reserved, copied or mapped for them (a 512-row chunk at a 248k vocabulary is 485 MiB of host RAM)
     bool              opt_outputs_internal = false;

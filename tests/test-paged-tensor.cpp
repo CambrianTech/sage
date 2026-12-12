@@ -8,7 +8,8 @@
 //
 // Then the two ops a K/V cache lives on: rows written (set_rows) through the table land in the other buffer, and flash
 // attention over a paged K/V of two streams (one page each, stream 1 another buffer) equals attention over a contiguous
-// K/V holding the same bytes, for F16 and Q8_0 (whose dequant pass reads through the table too).
+// K/V holding the same bytes, for F16 and Q8_0 (whose dequant pass reads through the table too), and attention's
+// gradients (FLASH_ATTN_BACK, learning in place) over a paged K/V equal them over the same bytes in place.
 //
 // what this catches: an op that reads a paged source at its contiguous address (a swap that does not reach the
 // kernel), a page offset in the wrong address space (host deltas on Metal), or a row read across a page boundary.
@@ -113,7 +114,9 @@ struct paged_kv {
         const size_t theirs_off = (const char *) theirs->data - (const char *) ggml_backend_buffer_get_base(buf_theirs);
         ok = true;
         for (int64_t p = 0; p < n_pages; ++p) {
-            const auto [other, at] = slot(p);
+            const std::pair<bool, int64_t> where = slot(p);
+            const bool other = where.first;
+            const int64_t at = where.second;
             ok = ok && ggml_backend_page_offset(root, other ? buf_theirs : buf, (other ? theirs_off : root_off) + at * page, &entries[p]);
         }
         if (ok) {
@@ -129,7 +132,9 @@ struct paged_kv {
         const std::vector<uint8_t> poison(ggml_nbytes(root), 0xff);
         ggml_backend_tensor_set(root, poison.data(), 0, poison.size());
         for (int64_t p = 0; p < n_pages; ++p) {
-            const auto [other, at] = slot(p);
+            const std::pair<bool, int64_t> where = slot(p);
+            const bool other = where.first;
+            const int64_t at = where.second;
             ggml_backend_tensor_set(other ? theirs : root, bytes.data() + p * page, at * page, page);
         }
     }
@@ -137,7 +142,9 @@ struct paged_kv {
     std::vector<uint8_t> logical() const {
         std::vector<uint8_t> out(ggml_nbytes(root));
         for (int64_t p = 0; p < n_pages; ++p) {
-            const auto [other, at] = slot(p);
+            const std::pair<bool, int64_t> where = slot(p);
+            const bool other = where.first;
+            const int64_t at = where.second;
             ggml_backend_tensor_get(other ? theirs : root, out.data() + p * page, at * page, page);
         }
         return out;
@@ -260,6 +267,58 @@ bool attention_through_pages(ggml_backend_t backend, ggml_backend_dev_t dev, ggm
     }
     std::printf("attention %s, %lld queries per stream, pages of %lld rows: %s, paged vs in place max |diff| %g over %zu outputs\n",
                 ggml_type_name(type), (long long) n_q_per_stream, (long long) page_rows, same ? "paged" : "FAILED", worst, a.size());
+    return same;
+}
+
+// the gradients of attention (a lesson learned in place reads her K/V) over a paged K/V of one stream equal the
+// gradients over the same bytes in place: every row of k and v is read through its page
+bool attention_back_through_pages(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_type type, int64_t page_rows) {
+    const int64_t d = 128, h_kv = 2, h_q = 4, n_kv = 256, n_q = 24;
+    paged_kv k(backend, type, d, h_kv, n_kv, 1, page_rows);
+    paged_kv v(backend, type, d, h_kv, n_kv, 1, page_rows);
+    if (!k.ok || !v.ok) {
+        std::printf("attention back %s: unsupported on %s\n", ggml_type_name(type), ggml_backend_dev_name(dev));
+        return true;
+    }
+    k.fill(random_bytes(type, d * h_kv * n_kv, 13));
+    v.fill(random_bytes(type, d * h_kv * n_kv, 17));
+    std::vector<float> qv(d * n_q * h_q), dv(d * h_q * n_q);
+    for (size_t i = 0; i < qv.size(); ++i) {
+        qv[i] = std::sin(0.29f * (float) i);
+        dv[i] = std::cos(0.41f * (float) i);
+    }
+    auto grads = [&](bool paged, std::vector<float> * out) {
+        ggml_tensor * q = nullptr, * dout = nullptr;
+        return run(backend, [&](ggml_context * ctx) {
+            ggml_tensor * kr = paged ? k.root : k.flat;
+            ggml_tensor * vr = paged ? v.root : v.flat;
+            // k [D, M, Hkv], v [Dv, M, Hkv]: a cell's rows lie nb[2] apart, its heads nb[1]
+            ggml_tensor * kk = ggml_view_3d(ctx, kr, d, n_kv, h_kv, kr->nb[2], kr->nb[1], 0);
+            ggml_tensor * vv = ggml_view_3d(ctx, vr, d, n_kv, h_kv, vr->nb[2], vr->nb[1], 0);
+            q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, n_q, h_q);
+            dout = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, h_q, n_q);
+            return ggml_flash_attn_back(ctx, q, kk, vv, nullptr, nullptr, dout, 1.0f / std::sqrt((float) d), 0);
+        }, [&] {
+            ggml_backend_tensor_set(q, qv.data(), 0, ggml_nbytes(q));
+            ggml_backend_tensor_set(dout, dv.data(), 0, ggml_nbytes(dout));
+        }, out);
+    };
+    std::vector<float> a, b;
+    if (!grads(false, &a)) {
+        std::printf("attention back %s: unsupported unpaged on %s\n", ggml_type_name(type), ggml_backend_dev_name(dev));
+        return true;
+    }
+    if (!grads(true, &b)) {
+        std::printf("attention back %s: FAILED, %s did not compute it over a paged K/V\n", ggml_type_name(type), ggml_backend_dev_name(dev));
+        return false;
+    }
+    const bool same = a == b;
+    float worst = 0.0f;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        worst = std::max(worst, std::fabs(a[i] - b[i]));
+    }
+    std::printf("attention back %s, pages of %lld rows: %s, paged vs in place max |diff| %g over %zu outputs\n",
+                ggml_type_name(type), (long long) page_rows, same ? "paged" : "FAILED", worst, a.size());
     return same;
 }
 } // namespace
@@ -397,6 +456,12 @@ int main() {
             for (int64_t n_q : { 3, 64 }) {
                 ok = attention_through_pages(backend, dev, t, n_q, page_rows) && ok;
             }
+        }
+    }
+    // the gradients read her K/V through its pages too (a lesson learned on a mind whose K/V is paged)
+    for (int64_t page_rows : { 128, 64 }) {
+        for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q4_0 }) {
+            ok = attention_back_through_pages(backend, dev, t, page_rows) && ok;
         }
     }
     ggml_backend_free(backend);

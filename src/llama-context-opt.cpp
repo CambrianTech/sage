@@ -1406,6 +1406,7 @@ bool llama_context::opt_mark_training(const llama_ubatch & ubatch) {
 // the training step on a freshly built graph
 llm_graph_result * llama_context::opt_train_ubatch(llm_graph_result * res, ggml_cgraph * gf, const llama_ubatch & ubatch, ggml_status & ret) {
     if (!opt_ubatch(res, gf, ubatch)) {
+        opt_step_refused = true;
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }

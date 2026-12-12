@@ -5262,7 +5262,19 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
         /*.offs_lse =*/ ggml_flash_attn_back_offset(op, 3),
         /*.kv0      =*/ ggml_get_op_params_i32(op, 1),
         /*.has_rows =*/ rows ? 1 : 0,
+        /*.k_page_bytes =*/ 0, /*.k_view_offs =*/ 0, /*.v_page_bytes =*/ 0, /*.v_view_offs =*/ 0,
     };
+    // Continuum fork (paged tensors): k and v read through their roots' page tables (a mind's K/V in her storage)
+    const ggml_tensor * paged_k = ggml_paged_root(k);
+    const ggml_tensor * paged_v = ggml_paged_root(v);
+    if (paged_k != nullptr) {
+        args.k_page_bytes = paged_k->page_bytes;
+        args.k_view_offs  = k->view_src ? k->view_offs : 0;
+    }
+    if (paged_v != nullptr) {
+        args.v_page_bytes = paged_v->page_bytes;
+        args.v_view_offs  = v->view_src ? v->view_offs : 0;
+    }
     const int L = args.M - args.kv0; // the key rows a dK/dV is computed for
 
     auto run = [&](const char * pass, int ngx, int ngy, int nth, size_t shmem) {
@@ -5276,6 +5288,8 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(d), 5);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 6);
         ggml_metal_encoder_set_buffer  (enc, rows ? ggml_metal_get_buffer_id(rows) : ggml_metal_get_buffer_id(q), 7);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(paged_k ? paged_k->pages : q), 8);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(paged_v ? paged_v->pages : q), 9);
         if (shmem > 0) {
             ggml_metal_encoder_set_threadgroup_memory_size(enc, shmem, 0);
         }

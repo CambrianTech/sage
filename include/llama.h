@@ -1439,6 +1439,8 @@ extern "C" {
     //    0 - success
     //    1 - could not find a KV slot for the batch (try reducing the size of the batch or increase the context)
     //    2 - aborted     (processed ubatches will remain in the context's memory)
+    //    3 - Continuum fork: a ubatch's labelled step was refused (llama_opt_failure says why; the epoch stopped). The
+    //        context and its device are sound; that ubatch's positions are removed, earlier ubatches remain
     //   -1 - invalid input batch
     // < -1 - fatal error (processed ubatches will remain in the context's memory)
     DEPRECATED(LLAMA_API int32_t llama_decode(

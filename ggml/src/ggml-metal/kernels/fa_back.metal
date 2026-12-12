@@ -34,6 +34,15 @@ static inline int fa_back_key(constant ggml_metal_kargs_flash_attn_back & args, 
     return args.has_rows ? max(rows[j], 0) : j;
 }
 
+// Continuum fork (paged tensors): byte `o` of k (or v), through its root's page table where it has one; a row never
+// crosses a page
+static inline device const char * fab_k(constant ggml_metal_kargs_flash_attn_back & args, device const char * k, device const int64_t * pages_k, uint64_t o) {
+    return paged_at(k, args.k_view_offs, o, pages_k, args.k_page_bytes);
+}
+static inline device const char * fab_v(constant ggml_metal_kargs_flash_attn_back & args, device const char * v, device const int64_t * pages_v, uint64_t o) {
+    return paged_at(v, args.v_view_offs, o, pages_v, args.v_page_bytes);
+}
+
 static inline float fa_back_mask(constant ggml_metal_kargs_flash_attn_back & args, device const char * mask, int j, int i, int h) {
     if (!args.has_mask) {
         return 0.0f;
@@ -51,6 +60,8 @@ kernel void kernel_flash_attn_back_q(
         device const char * d,
         device       char * dst,
         device const int  * rows,
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         uint  tgpig[[threadgroup_position_in_grid]],
         GGML_VSIMD_ARGS_T(ushort)) {
     const ggml_vlane tiisg = GGML_VLANE;
@@ -80,7 +91,7 @@ kernel void kernel_flash_attn_back_q(
         if (mj == -INFINITY) {
             continue;
         }
-        device const char * kr = k + fa_back_key(args, rows, j)*args.nbk1 + hk*args.nbk2;
+        device const char * kr = fab_k(args, k, pages_k, (uint64_t) fa_back_key(args, rows, j)*args.nbk1 + hk*args.nbk2);
         float s = 0.0f;
         for (int c = 0; c < nq; ++c) {
             s += qr[c]*fa_back_elem<T>(kr, tiisg + 32*c);
@@ -101,8 +112,8 @@ kernel void kernel_flash_attn_back_q(
                 continue;
             }
             const int jr = fa_back_key(args, rows, j);
-            device const char * kr = k + jr*args.nbk1 + hk*args.nbk2;
-            device const char * vr = v + jr*args.nbv1 + hk*args.nbv2;
+            device const char * kr = fab_k(args, k, pages_k, (uint64_t) jr*args.nbk1 + hk*args.nbk2);
+            device const char * vr = fab_v(args, v, pages_v, (uint64_t) jr*args.nbv1 + hk*args.nbv2);
             float s = 0.0f;
             for (int c = 0; c < nq; ++c) {
                 s += qr[c]*fa_back_elem<T>(kr, tiisg + 32*c);
@@ -143,6 +154,8 @@ kernel void kernel_flash_attn_back_kv(
         device const char * d,
         device       char * dst,
         device const int  * rows,
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         uint  tgpig[[threadgroup_position_in_grid]],
         GGML_VSIMD_ARGS_T(ushort)) {
     const ggml_vlane tiisg = GGML_VLANE;
@@ -157,8 +170,8 @@ kernel void kernel_flash_attn_back_kv(
     const int nv = args.Dv / 32;
     float kr[FA_BACK_MAX_D/32], vr[FA_BACK_MAX_D/32], gk[FA_BACK_MAX_D/32], gv[FA_BACK_MAX_D/32];
     const int jr = fa_back_key(args, rows, j);
-    device const char * kp = k + jr*args.nbk1 + hk*args.nbk2;
-    device const char * vp = v + jr*args.nbv1 + hk*args.nbv2;
+    device const char * kp = fab_k(args, k, pages_k, (uint64_t) jr*args.nbk1 + hk*args.nbk2);
+    device const char * vp = fab_v(args, v, pages_v, (uint64_t) jr*args.nbv1 + hk*args.nbv2);
     for (int c = 0; c < nq; ++c) {
         kr[c] = fa_back_elem<T>(kp, tiisg + 32*c);
         gk[c] = 0.0f;
@@ -232,6 +245,8 @@ kernel void kernel_flash_attn_back_scale(
         device const char * d,
         device       char * dst,
         device const int  * rows,
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -271,10 +286,11 @@ kernel void kernel_flash_attn_back_scale(
 // (rows outer, threads across a row's columns: no division per element)
 template <typename T>
 static inline void fab_stage_kv(constant ggml_metal_kargs_flash_attn_back & args, device const int * list,
-        threadgroup half * dst, device const char * base, uint64_t nb_row, int r0, int rows, int n, int Dx, ushort tid) {
+        threadgroup half * dst, device const char * base, uint64_t head, uint64_t nb_row, device const int64_t * pages,
+        uint64_t page_bytes, uint64_t view_offs, int r0, int rows, int n, int Dx, ushort tid) {
     for (int r = 0; r < rows; ++r) {
         const bool in = r0 + r < n;
-        device const char * row = base + (in ? fa_back_key(args, list, r0 + r) : 0)*nb_row;
+        device const char * row = paged_at(base, view_offs, head + (uint64_t) (in ? fa_back_key(args, list, r0 + r) : 0)*nb_row, pages, page_bytes);
         for (int c = tid; c < Dx; c += FAB_NSG*32) {
             dst[r*Dx + c] = in ? (half) fa_back_elem<T>(row, c) : (half) 0.0f;
         }
@@ -319,6 +335,8 @@ kernel void kernel_flash_attn_back_stats(
         device const char * d,
         device       char * dst,
         device const int  * rows,
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -345,8 +363,8 @@ kernel void kernel_flash_attn_back_stats(
     float m = -INFINITY, l = 0.0f, a = 0.0f; // thread r < FAB_BR owns row i0 + r
     for (int j0 = 0; j0 < args.M; j0 += FAB_BC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fab_stage_kv<T>(args, rows, sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
-        fab_stage_kv<T>(args, rows, sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sk, k, hk*args.nbk2, args.nbk1, pages_k, args.k_page_bytes, args.k_view_offs, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sv, v, hk*args.nbv2, args.nbv1, pages_v, args.v_page_bytes, args.v_view_offs, j0, FAB_BC, args.M, D, tiitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -402,6 +420,8 @@ kernel void kernel_flash_attn_back_dkv(
         device const char * d,
         device       char * dst,
         device const int  * rows,
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -427,8 +447,8 @@ kernel void kernel_flash_attn_back_dkv(
     threadgroup half  * sp   = (threadgroup half *) (slse + 2*FAB_BR);
     threadgroup half  * sds  = sp + FAB_BR*FAB_BC;
 
-    fab_stage_kv<T>(args, rows, sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
-    fab_stage_kv<T>(args, rows, sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
+    fab_stage_kv<T>(args, rows, sk, k, hk*args.nbk2, args.nbk1, pages_k, args.k_page_bytes, args.k_view_offs, j0, FAB_BC, args.M, D, tiitg);
+    fab_stage_kv<T>(args, rows, sv, v, hk*args.nbv2, args.nbv1, pages_v, args.v_page_bytes, args.v_view_offs, j0, FAB_BC, args.M, D, tiitg);
 
     simdgroup_float8x8 gk[2][FA_BACK_MAX_D/8/FAB_NSG];
     simdgroup_float8x8 gv[2][FA_BACK_MAX_D/8/FAB_NSG];
@@ -498,6 +518,8 @@ kernel void kernel_flash_attn_back_dq(
         device const char * d,
         device       char * dst,
         device const int  * rows,
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -538,8 +560,8 @@ kernel void kernel_flash_attn_back_dq(
     }
     for (int j0 = 0; j0 < args.M; j0 += FAB_BC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fab_stage_kv<T>(args, rows, sk, k + hk*args.nbk2, args.nbk1, j0, FAB_BC, args.M, D, tiitg);
-        fab_stage_kv<T>(args, rows, sv, v + hk*args.nbv2, args.nbv1, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sk, k, hk*args.nbk2, args.nbk1, pages_k, args.k_page_bytes, args.k_view_offs, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sv, v, hk*args.nbv2, args.nbv1, pages_v, args.v_page_bytes, args.v_view_offs, j0, FAB_BC, args.M, D, tiitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -1,5 +1,7 @@
 #include "llama-context.h"
 
+#include <utility>
+
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -2497,6 +2499,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 memory->seq_rm(s, pos_min[s], -1);
             }
 
+            if (std::exchange(opt_step_refused, false)) {
+                return 3; // a refused lesson, not a failed device (llama.h)
+            }
             switch (status) {
                 case GGML_STATUS_ABORTED:      return  2;
                 case GGML_STATUS_ALLOC_FAILED: return -2;
