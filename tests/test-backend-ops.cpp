@@ -16714,6 +16714,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 2048, 256, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 2048, 256, GGML_TYPE_F16, 2048 - 256)); // the reply's keys only
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, 2048, 256, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // Continuum fork: QSA decode at a resident's depth (Qwen4-35B-A3B: dk 256, 2 kv heads x 8, top-k 2048 + tail of 3)
+    for (int kv : { 65536, 524288 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
+        // its selection: 4 indexer heads over kv/4 pooled keys read in place, the top 512 pools, their cells' mask
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv/4, 1, 1, 1, GGML_TYPE_F16, kv));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {kv/4, 1, 1, 1}, 512));
+        test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, kv, 4, kv/4, 512, 3, true, 1, 1, 1, true, true));
+    }
 
     // OUT_PROD at the shapes a LoRA backward emits (dx = out_prod(W, dy^T), trans_b): a 1.5B
     // (n_embd 1536, ffn 8960) and a 27B (n_embd 5120, ffn 17408) at 1024 tokens, plus the
