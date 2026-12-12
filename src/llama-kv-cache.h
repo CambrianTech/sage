@@ -198,6 +198,7 @@ public:
     // one stream holds every sequence (a unified pool, card f3f7b030): a mind pages in and out (llama-kv-cache-pool.cpp)
     bool persona_pool() const;
     uint32_t persona_pool_free_cells() const override;
+    bool     persona_pool_span(llama_seq_id seq_id, llama_pos * p0, llama_pos * p1) const override;
     bool persona_pool_set_rows(uint32_t rows) override;
     void lesson_listed(bool listed) override; // Continuum: llama-kv-cache-lesson.cpp
     // the row lists' width the worst-case graph is reserved at: `full` unless this is a pool whose owner said a mind's rows

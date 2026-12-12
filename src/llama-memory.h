@@ -232,6 +232,9 @@ struct llama_memory_i {
     virtual size_t persona_storage_bytes() const { return 0; }
     // Continuum fork (card f3f7b030): cells of a unified pool no sequence holds; 0 for a memory that is not one
     virtual uint32_t persona_pool_free_cells() const { return 0; }
+    // the positions [p0, p1] seq_id holds in a pool's attention cells (false: not a pool, or she holds none). A hybrid's
+    // own seq_pos_min is its recurrent part's (one position), so residency reads her attention rows here.
+    virtual bool     persona_pool_span(llama_seq_id /*seq_id*/, llama_pos * /*p0*/, llama_pos * /*p1*/) const { return false; }
     // Continuum fork (card f3f7b030): the rows a mind's storage holds in a unified pool, set by the owner of the
     // node's memory and changed whenever it decides; false for a memory that is not a pool, or rows outside it
     virtual bool persona_pool_set_rows(uint32_t rows) { (void) rows; return false; }

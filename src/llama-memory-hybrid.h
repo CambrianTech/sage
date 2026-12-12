@@ -100,6 +100,7 @@ public:
     // her attention and recurrent storage in one run of memory (llama-persona-recurrent-storage.cpp)
     size_t persona_storage_bytes() const override;
     uint32_t persona_pool_free_cells() const override { return mem_attn->persona_pool_free_cells(); }
+    bool     persona_pool_span(llama_seq_id seq_id, llama_pos * p0, llama_pos * p1) const override { return mem_attn->persona_pool_span(seq_id, p0, p1); }
     bool persona_pool_set_rows(uint32_t rows) override { return mem_attn->persona_pool_set_rows(rows); }
     uint32_t persona_pool_rows() const override { return mem_attn->persona_pool_rows(); }
     bool persona_pooled() const override { return mem_attn->persona_pooled(); }

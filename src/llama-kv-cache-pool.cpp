@@ -17,6 +17,20 @@ uint32_t llama_kv_cache::persona_pool_free_cells() const {
     return persona_pool() ? v_cells[0].size() - v_cells[0].get_used() : 0;
 }
 
+bool llama_kv_cache::persona_pool_span(llama_seq_id seq_id, llama_pos * p0, llama_pos * p1) const {
+    if (!persona_pool() || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return false;
+    }
+    const auto & cells = v_cells[0];
+    const llama_pos lo = cells.seq_pos_min(seq_id);
+    if (lo < 0) {
+        return false;
+    }
+    *p0 = lo;
+    *p1 = cells.seq_pos_max(seq_id);
+    return true;
+}
+
 // The rows one mind's storage holds in the pool: a stream's width says nothing of a mind here (the stream is every
 // mind), so the owner of the node's memory says it, and says it again whenever what the node can give changes. A
 // storage already attached keeps the rows it was built with: her own storage is the record of what she was given.

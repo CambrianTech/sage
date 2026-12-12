@@ -315,6 +315,11 @@ uint32_t llama_persona_pool_free_cells(const llama_context * ctx) {
     return memory ? memory->persona_pool_free_cells() : 0;
 }
 
+bool llama_persona_pool_span(const llama_context * ctx, llama_seq_id seq_id, llama_pos * p0, llama_pos * p1) {
+    const llama_memory_t memory = llama_get_memory(ctx);
+    return memory != nullptr && memory->persona_pool_span(seq_id, p0, p1);
+}
+
 bool llama_persona_pool_set_rows(llama_context * ctx, uint32_t rows) {
     return ctx->persona_pool_set_rows(rows);
 }

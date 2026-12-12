@@ -1077,6 +1077,10 @@ extern "C" {
     // sequences each have their own stream). Its owner reads this before a load, pages another mind out when her rows
     // need more, and so never issues a load that would answer LLAMA_PERSONA_STATUS_NO_FREE_CELL.
     LLAMA_API uint32_t llama_persona_pool_free_cells(const struct llama_context * ctx);
+    // Continuum fork (card f3f7b030 slice b2): the positions [p0, p1] seq_id holds in the pool's attention cells; false
+    // when the memory is not a pool or she holds none there. A hybrid's llama_memory_seq_pos_min is its recurrent
+    // part's (her last position), never her attention rows.
+    LLAMA_API bool     llama_persona_pool_span(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos * p0, llama_pos * p1);
     // Continuum fork (card f3f7b030): the rows one mind's storage holds in a unified pool. A pool's stream is every
     // mind's cells together, so its width is not a mind's; the owner of the node's memory sets this from what each
     // mind needs and the node has now, and sets it again whenever that changes. llama_persona_storage_bytes and
