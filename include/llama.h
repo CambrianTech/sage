@@ -1154,6 +1154,9 @@ extern "C" {
     // The bytes her lived routing holds while she is not bound (llama-routing-rows.h): hers, charged to her owner; 0 while
     // she is bound (the context's table holds them then, llama_lived_routing_bytes) or before she has served.
     LLAMA_API size_t llama_persona_routing_bytes(const struct llama_persona * persona);
+    // Continuum fork (card f3f7b030, slice b2): the attention rows her saved blocks hold, what binding her whole takes in
+    // a pool's free cells (0 for blocks never saved). Residency sizes the room it makes for her bind from this.
+    LLAMA_API uint32_t llama_persona_saved_rows(const struct llama_persona * persona);
     // Why her last file write or read returned io_error: the step that failed and the OS's own error for it (errno, or
     // GetLastError for a Windows replace; 0 when the OS gave none, e.g. a read that met the end of a short file). Kept
     // until her next file write or read, which clears it. The caller holds the path.

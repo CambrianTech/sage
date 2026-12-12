@@ -247,6 +247,10 @@ size_t llama_persona_routing_bytes(const llama_persona * persona) {
     return persona->routing.bytes();
 }
 
+uint32_t llama_persona_saved_rows(const llama_persona * persona) {
+    return persona->blocks.seq >= 0 ? persona->blocks.kv.n_rows : 0;
+}
+
 llama_persona_traffic_receipt llama_persona_last_move(const llama_persona * persona) {
     const auto & m = persona->blocks.moved;
     return { m.kv, m.rs, m.kept_rows, m.waited, m.move };
