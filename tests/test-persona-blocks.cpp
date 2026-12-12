@@ -272,7 +272,9 @@ int main(int argc, char ** argv) {
             const int64_t t = ggml_time_us();
             timed(ctx.persona_save(0, out, out_who), what);
             timed(ctx.persona_load(0, 0, in, in_who), what);
-            moved_us += ggml_time_us() - t;
+            const int64_t us = ggml_time_us() - t;
+            moved_us += us;
+            fprintf(stderr, "core: switch %.3f ms: %s\n", us / 1e3, what);
         };
         // each mind's storage is memory this test owns (the block layer's role: her mapped file), attached before her
         // first move; page-aligned by hand so the check runs the same on every platform
@@ -398,7 +400,9 @@ int main(int argc, char ** argv) {
                 "her storage moves as the device can: viewed where it views, copied through where it cannot");
         // the move's kind from the storage itself (Codex on 5919f9264: the label read attachment, which every device
         // has now, and said "by pointer" on CUDA, where every move copies)
-        fprintf(stderr, "core: depth %d, %d moves, %.3f ms per switch (save + bind), %s\n", core_depth, moves, moved_us / 1e3 / 2.0,
+        // every switch above, the first save of a mind decoded before her storage was attached included (that one
+        // carries her rows into her storage once); each switch's own time is the line above it
+        fprintf(stderr, "core: depth %d, %d moves in %d switches, %.3f ms in all, %s\n", core_depth, moves, moves / 2, moved_us / 1e3,
                 a.kv.storage.viewed() && b.kv.storage.viewed() ? "by pointer (viewed)" : "by copy through her storage");
         fprintf(stderr, "core: device waits %llu, skipped %llu (llama-device-fences)\n", (unsigned long long) f.ctx->device_fences().waits(),
                 (unsigned long long) f.ctx->device_fences().skips());

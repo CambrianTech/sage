@@ -89,13 +89,13 @@ public:
     void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) override;
     void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) override;
     llama_persona_move persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const override; // llama-persona-share.cpp: refused, her indexer keys are not shared yet
-    // in a pool her indexer keys follow her attention and recurrent storage in her one run of memory; on a stream of
-    // her own they have no place in it yet and she moves by copy (storage of 0 bytes): llama-persona-hybrid-idx.cpp
+    // her indexer keys follow her attention and recurrent storage in her one run of memory, in a pool or on a stream
+    // of her own (where both caches page): llama-persona-hybrid-idx.cpp
     size_t persona_storage_bytes() const override;
     bool persona_pool_set_rows(uint32_t rows) override;
     llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) override;
     llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) override;
-    bool persona_storage_viewable() const override { return false; }
+    bool persona_storage_viewable() const override;
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
 
     // Continuum: what this memory refuses to carry in a training batch (llama-memory-train.cpp)

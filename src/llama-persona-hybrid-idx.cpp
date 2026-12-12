@@ -66,16 +66,18 @@ void llama_memory_hybrid_idx::persona_commit_rewind(llama_seq_id seq_id, const l
     }
 }
 
-// Her storage in a pool: the hybrid's run (attention, then recurrent), then her indexer keys at a page boundary. The
-// indexer caches one cell a position as the attention does, so a mind's rows are the same number in both. On a stream
-// of her own this memory still has no storage (a stream viewing her indexer keys is not built), so she moves by copy.
+// Her storage: the hybrid's run (attention, then recurrent), then her indexer keys at a page boundary. The indexer
+// caches one cell a position as the attention does, so a mind's rows are the same number in both. On a stream of her
+// own the indexer cache pages as the attention does (llama-kv-cache-pages.cpp), so her keys are viewed in place too.
 size_t llama_memory_hybrid_idx::persona_storage_bytes() const {
-    if (!persona_pooled()) {
-        return 0;
-    }
     const size_t both = llama_memory_hybrid::persona_storage_bytes();
     const size_t idx  = mem_idx == nullptr ? 0 : mem_idx->persona_storage_bytes();
     return both == 0 || idx == 0 ? both : llama_persona_view::after(both) + idx;
+}
+
+// Viewed where both of her K/V caches are: her attention (the hybrid's answer) and her indexer keys.
+bool llama_memory_hybrid_idx::persona_storage_viewable() const {
+    return llama_memory_hybrid::persona_storage_viewable() && (mem_idx == nullptr || mem_idx->persona_storage_viewable());
 }
 
 bool llama_memory_hybrid_idx::persona_pool_set_rows(uint32_t rows) {
@@ -93,9 +95,6 @@ bool llama_memory_hybrid_idx::persona_pool_set_rows(uint32_t rows) {
 }
 
 llama_persona_move llama_memory_hybrid_idx::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
-    if (!persona_pooled()) {
-        return llama_persona_move::unsupported;
-    }
     const size_t both = llama_memory_hybrid::persona_storage_bytes();
     const size_t idx  = mem_idx == nullptr ? 0 : mem_idx->persona_storage_bytes();
     if (idx == 0) {
