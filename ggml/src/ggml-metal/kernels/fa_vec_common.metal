@@ -110,14 +110,21 @@ kernel void kernel_flash_attn_ext_vec(
     // store the result for all queries in shared memory (the O matrix from the paper)
     so4 += tiisg;
 
+    // Continuum fork (paged tensors): this head's offset in K and V; a tile of C rows is resolved through its page (a
+    // page holds whole tiles), a listed row through its own, and the pad buffer of the last partial tile directly
+    uint64_t k_head = 0;
+    uint64_t v_head = 0;
+    uint64_t k_page_bytes = pg.k_page_bytes;
+    uint64_t v_page_bytes = pg.v_page_bytes;
+
     {
         q += iq1*Q*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
 
         const short ikv2 = iq2/(args.ne02/args.ne_12_2);
         const short ikv3 = iq3/(args.ne03/args.ne_12_3);
 
-        k = paged_at(k, pg.k_view_offs, (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13, pages_k, pg.k_page_bytes);
-        v = paged_at(v, pg.v_view_offs, (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23, pages_v, pg.v_page_bytes);
+        k_head = (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13;
+        v_head = (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23;
     }
 
     // load Q query rows to shared memory
@@ -228,6 +235,11 @@ kernel void kernel_flash_attn_ext_vec(
                 k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
                 v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
 
+                k_head = 0;
+                v_head = 0;
+                k_page_bytes = 0;
+                v_page_bytes = 0;
+
                 if (!FC_flash_attn_ext_vec_has_mask) {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         if (ic + tiisg >= args.ne11) {
@@ -306,12 +318,16 @@ kernel void kernel_flash_attn_ext_vec(
                 }
             }
 
+            // this tile's rows of K and V, where they lie (a listed row is resolved on its own below)
+            device const char * kt = paged_at(k, pg.k_view_offs, k_head + (uint64_t) ic*args.nb11, pages_k, k_page_bytes);
+            device const char * vt = paged_at(v, pg.v_view_offs, v_head + (uint64_t) ic*args.nb21, pages_v, v_page_bytes);
+
             // Q*K^T
             {
                 device      const k4_t * pk4 = nullptr;
 
                 if (!FC_flash_attn_ext_vec_has_sparse && !FC_flash_attn_ext_vec_has_rows) {
-                    pk4 = (device const k4_t *) (k + ic*args.nb11);
+                    pk4 = (device const k4_t *) kt;
 
                     pk4 += ty*NS10/4 + tx;
                 }
@@ -333,7 +349,7 @@ kernel void kernel_flash_attn_ext_vec(
                         }
                         if (i11 >= 0) {
                             if (is_same<kd4_t, k4_t>::value) {
-                                device const k4_t * pk4s = (device const k4_t *) (k + i11*args.nb11) + tx;
+                                device const k4_t * pk4s = (device const k4_t *) paged_at(k, pg.k_view_offs, k_head + (uint64_t) i11*args.nb11, pages_k, k_page_bytes) + tx;
                                 FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                                     const k4_t k_elem = pk4s[ii*NL];
                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
@@ -341,7 +357,7 @@ kernel void kernel_flash_attn_ext_vec(
                                     }
                                 }
                             } else {
-                                device const kd4_t * pk = (device const kd4_t *) (k + i11*args.nb11);
+                                device const kd4_t * pk = (device const kd4_t *) paged_at(k, pg.k_view_offs, k_head + (uint64_t) i11*args.nb11, pages_k, k_page_bytes);
 
                                 k4_t mk;
 
@@ -364,7 +380,7 @@ kernel void kernel_flash_attn_ext_vec(
                             }
                         }
                     } else {
-                        device const kd4_t * pk = (device const kd4_t *) (k + ((ic + NE*cc + ty)*args.nb11));
+                        device const kd4_t * pk = (device const kd4_t *) (kt + (NE*cc + ty)*args.nb11);
 
                         k4_t mk;
 
@@ -480,7 +496,7 @@ kernel void kernel_flash_attn_ext_vec(
                         }
                         if (i11 >= 0) {
                             if (is_same<vd4_t, v4_t>::value) {
-                                device const v4_t * pv4 = (device const v4_t *) (v + i11*args.nb21);
+                                device const v4_t * pv4 = (device const v4_t *) paged_at(v, pg.v_view_offs, v_head + (uint64_t) i11*args.nb21, pages_v, v_page_bytes);
 
                                 pv4 += tx;
 
@@ -491,7 +507,7 @@ kernel void kernel_flash_attn_ext_vec(
                                     }
                                 }
                             } else {
-                                device const vd4_t * pv4 = (device const vd4_t *) (v + i11*args.nb21);
+                                device const vd4_t * pv4 = (device const vd4_t *) paged_at(v, pg.v_view_offs, v_head + (uint64_t) i11*args.nb21, pages_v, v_page_bytes);
 
                                 FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
                                     const short i = ii*NL + tx;
@@ -508,7 +524,7 @@ kernel void kernel_flash_attn_ext_vec(
                         }
                     }
                 } else if (is_same<vd4_t, v4_t>::value) {
-                    device const v4_t * pv4 = (device const v4_t *) (v + ic*args.nb21);
+                    device const v4_t * pv4 = (device const v4_t *) vt;
 
                     pv4 += ty*NS20/4 + tx;
 
@@ -522,7 +538,7 @@ kernel void kernel_flash_attn_ext_vec(
                     }
                 } else {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
-                        device const vd4_t * pv4 = (device const vd4_t *) (v + ((ic + NE*cc + ty)*args.nb21));
+                        device const vd4_t * pv4 = (device const vd4_t *) (vt + (NE*cc + ty)*args.nb21);
 
                         FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
                             const short i = ii*NL + tx;

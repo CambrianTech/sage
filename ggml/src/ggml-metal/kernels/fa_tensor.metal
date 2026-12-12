@@ -58,12 +58,17 @@ kernel void kernel_flash_attn_ext_tensor(
 
     q += iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
 
+    // Continuum fork (paged tensors): this head's offset in K and V; each tile of C rows is resolved through its page
+    // (a page holds whole tiles)
+    uint64_t k_head = 0;
+    uint64_t v_head = 0;
+
     {
         const int ikv2 = iq2/(args.ne02/args.ne_12_2);
         const int ikv3 = iq3/(args.ne03/args.ne_12_3);
 
-        k = paged_at(k, pg.k_view_offs, (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13, pages_k, pg.k_page_bytes);
-        v = paged_at(v, pg.v_view_offs, (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23, pages_v, pg.v_page_bytes);
+        k_head = (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13;
+        v_head = (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23;
     }
 
     // with softcap the scale is small (scale/softcap), so it is applied to the scores to keep the precision of Q
@@ -162,7 +167,7 @@ kernel void kernel_flash_attn_ext_tensor(
 
         // Q*K^T
         {
-            auto tk = tensor((device T *) (k + (uint64_t) ic*args.nb11), dextents<int32_t, 2>(DK, C), array<int, 2>({1, sk}));
+            auto tk = tensor((device T *) paged_at(k, pg.k_view_offs, k_head + (uint64_t) ic*args.nb11, pages_k, pg.k_page_bytes), dextents<int32_t, 2>(DK, C), array<int, 2>({1, sk}));
 
             mm_qk.run(tq, tk, ts);
         }
@@ -241,7 +246,7 @@ kernel void kernel_flash_attn_ext_tensor(
         }
 
         {
-            auto tv = tensor((device T *) (v + (uint64_t) ic*args.nb21), dextents<int32_t, 2>(DV, C), array<int, 2>({1, sv}));
+            auto tv = tensor((device T *) paged_at(v, pg.v_view_offs, v_head + (uint64_t) ic*args.nb21, pages_v, pg.v_page_bytes), dextents<int32_t, 2>(DV, C), array<int, 2>({1, sv}));
 
             mm_pv.run(tp, tv, co);
         }

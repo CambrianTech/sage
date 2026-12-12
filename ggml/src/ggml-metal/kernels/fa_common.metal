@@ -137,14 +137,21 @@ void kernel_flash_attn_ext_impl(
         blk += (((iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*nblk1 + iq1/Q)*nblk0;
     }
 
+    // Continuum fork (paged tensors): this head's offset in K and V; each tile of C rows is resolved through its page
+    // (a page holds whole tiles), and the pad buffer of the last partial tile is read directly (its page bytes 0)
+    uint64_t k_head = 0;
+    uint64_t v_head = 0;
+    uint64_t k_page_bytes = pg.k_page_bytes;
+    uint64_t v_page_bytes = pg.v_page_bytes;
+
     {
         q += iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
 
         const short ikv2 = iq2/(args.ne02/args.ne_12_2);
         const short ikv3 = iq3/(args.ne03/args.ne_12_3);
 
-        k = paged_at(k, pg.k_view_offs, (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13, pages_k, pg.k_page_bytes);
-        v = paged_at(v, pg.v_view_offs, (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23, pages_v, pg.v_page_bytes);
+        k_head = (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13;
+        v_head = (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23;
     }
 
     // load heads from Q to shared memory
@@ -213,6 +220,11 @@ void kernel_flash_attn_ext_impl(
 
                 k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
                 v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
+
+                k_head = 0;
+                v_head = 0;
+                k_page_bytes = 0;
+                v_page_bytes = 0;
 
                 if (!FC_flash_attn_ext_has_mask) {
                     threadgroup half * sm = (threadgroup half *) (sm2);
@@ -296,11 +308,15 @@ void kernel_flash_attn_ext_impl(
 #endif
             }
 
+            // this tile's rows of K and V, where they lie
+            device const char * kt = paged_at(k, pg.k_view_offs, k_head + (uint64_t) ic*args.nb11, pages_k, k_page_bytes);
+            device const char * vt = paged_at(v, pg.v_view_offs, v_head + (uint64_t) ic*args.nb21, pages_v, v_page_bytes);
+
             // Q*K^T
             // this is compile-time check, so it does not have runtime overhead
             if (is_same<kd4x4_t, k4x4_t>::value) {
                 // we can read directly from global memory
-                device      const k_t * pk = (device const k_t *) (k + ic*args.nb11);
+                device      const k_t * pk = (device const k_t *) kt;
                 threadgroup const q_t * pq = sq;
                 threadgroup       s_t * ps = ss;
 
@@ -366,7 +382,7 @@ void kernel_flash_attn_ext_impl(
                     qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
 
                     for (short ii = 0; ii < DK16; ii += 4) {
-                        device const kd4x4_t * pk4x4 = (device const kd4x4_t *) (k + ((ic + 8*cc + ty)*args.nb11));
+                        device const kd4x4_t * pk4x4 = (device const kd4x4_t *) (kt + (8*cc + ty)*args.nb11);
 
                         if (DK16%4 == 0) {
                             // the head is evenly divisible by 4*16 = 64, so no need for bound checks
@@ -488,7 +504,7 @@ void kernel_flash_attn_ext_impl(
                     }
 
                     {
-                        device const v_t * pv = (device const v_t *) (v + ic*args.nb21);
+                        device const v_t * pv = (device const v_t *) vt;
 
                         pv += 8*sgitg;
 
@@ -557,7 +573,7 @@ void kernel_flash_attn_ext_impl(
                         simdgroup_load(vs, ss + 8*cc, SH, 0, false);
 
                         for (short ii = 4*sgitg; ii < DV16; ii += 4*NSG) {
-                            device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (v + ((ic + 8*cc + ty)*args.nb21));
+                            device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (vt + (8*cc + ty)*args.nb21);
 
                             if (DV16%4 == 0) {
                                 // no need for bound checks
