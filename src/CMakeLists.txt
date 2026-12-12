@@ -43,6 +43,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache.cpp
     llama-kv-cache-persona.cpp
     llama-kv-cache-pool.cpp
+    llama-kv-cache-pages.cpp
     llama-kv-cache-lesson.cpp
     llama-persona-storage.cpp
     llama-persona-view.cpp

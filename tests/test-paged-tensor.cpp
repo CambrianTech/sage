@@ -71,7 +71,9 @@ struct paged_kv {
     ggml_backend_buffer_t buf = nullptr, buf_theirs = nullptr;
     bool ok = false;
 
-    paged_kv(ggml_backend_t backend, ggml_type type, int64_t d, int64_t h, int64_t n, int64_t n_stream) {
+    std::vector<uint8_t> host_mem;
+
+    paged_kv(ggml_backend_t backend, ggml_type type, int64_t d, int64_t h, int64_t n, int64_t n_stream, ggml_backend_dev_t host_dev = nullptr) {
         ggml_init_params params = { 8 * ggml_tensor_overhead(), nullptr, true };
         ctx   = ggml_init(params);
         root  = ggml_new_tensor_4d(ctx, type, d, h, n, n_stream);
@@ -80,7 +82,17 @@ struct paged_kv {
         buf   = ggml_backend_alloc_ctx_tensors(ctx, backend);
         ggml_context * ctx_theirs = ggml_init(params);
         theirs     = ggml_new_tensor_3d(ctx_theirs, type, d, h, n);
-        buf_theirs = ggml_backend_alloc_ctx_tensors(ctx_theirs, backend);
+        if (host_dev != nullptr) {
+            const size_t page_sz = 16384, bytes = GGML_PAD(ggml_nbytes(theirs), page_sz);
+            host_mem.resize(bytes + page_sz);
+            void * at = (void *) GGML_PAD((uintptr_t) host_mem.data(), page_sz);
+            buf_theirs = ggml_backend_dev_buffer_from_host_ptr(host_dev, at, bytes, bytes);
+            if (buf_theirs == nullptr || ggml_backend_tensor_alloc(buf_theirs, theirs, at) != GGML_STATUS_SUCCESS) {
+                return;
+            }
+        } else {
+            buf_theirs = ggml_backend_alloc_ctx_tensors(ctx_theirs, backend);
+        }
         const uint64_t page = root->nb[3];
         std::vector<int64_t> entries(n_stream);
         const size_t root_off   = (const char *) root->data   - (const char *) ggml_backend_buffer_get_base(buf);
@@ -120,9 +132,10 @@ std::vector<uint8_t> random_bytes(ggml_type type, int64_t n_floats, uint32_t see
 }
 
 // rows written through the table into a page that lives in another buffer land there
-bool set_rows_through_pages(ggml_backend_t backend, ggml_backend_dev_t dev) {
+// `host`: the other page is host memory wrapped for the device (a mind's attached storage, her mapped file)
+bool set_rows_through_pages(ggml_backend_t backend, ggml_backend_dev_t dev, bool host) {
     const int64_t d = 64, h = 2, n = 16, n_stream = 2;
-    paged_kv kv(backend, GGML_TYPE_F16, d, h, n, n_stream);
+    paged_kv kv(backend, GGML_TYPE_F16, d, h, n, n_stream, host ? dev : nullptr);
     if (!kv.ok) {
         std::printf("set_rows: unsupported on %s\n", ggml_backend_dev_name(dev));
         return true;
@@ -157,7 +170,7 @@ bool set_rows_through_pages(ggml_backend_t backend, ggml_backend_dev_t dev) {
         ok = ok && ggml_fp16_to_fp32(theirs[5 * d * h + c]) == src[d * h + c];
         ok = ok && ggml_fp16_to_fp32(theirs[15 * d * h + c]) == src[2 * d * h + c];
     }
-    std::printf("set_rows: %s, rows written through the table land in their page's buffer\n", ok ? "paged" : "FAILED");
+    std::printf("set_rows%s: %s, rows written through the table land in their page's buffer\n", host ? " (host page)" : "", ok ? "paged" : "FAILED");
     return ok;
 }
 
@@ -349,7 +362,8 @@ int main() {
     ggml_free(ctx_data);
 
     bool ok = in_place && follows && restored;
-    ok = set_rows_through_pages(backend, dev) && ok;
+    ok = set_rows_through_pages(backend, dev, false) && ok;
+    ok = set_rows_through_pages(backend, dev, true) && ok;
     for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
         for (int64_t n_q : { 3, 64 }) {
             ok = attention_through_pages(backend, dev, t, n_q) && ok;

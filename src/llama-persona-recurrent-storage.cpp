@@ -155,8 +155,11 @@ size_t llama_memory_hybrid::persona_storage_bytes() const {
     return recr == 0 ? attn : llama_persona_view::after(attn) + recr;
 }
 
+// Her KV storage's kind (llama_persona_storage_viewable): the attention memory's, viewed at any stream count since its
+// K and V are paged (llama-kv-cache-pages.cpp). Her recurrent state is viewed at one cell and copied by her rows at
+// more, until it reads through page tables as well (UNIFIED-PAGING.md, "Paged K/V below every model").
 bool llama_memory_hybrid::persona_storage_viewable() const {
-    return mem_attn->persona_storage_viewable() && (mem_recr->persona_storage_bytes() == 0 || mem_recr->persona_storage_viewable());
+    return mem_attn->persona_storage_viewable();
 }
 
 llama_persona_move llama_memory_hybrid::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {

@@ -9,10 +9,11 @@
 
 #include <utility>
 
-// The stream can view a mind's storage on the Core's shape: one stream of one sequence, so the stream is the whole
-// layer tensor and hers alone (a unified pool is one stream of every mind: never by pointer, card f3f7b030).
+// A stream views a mind's storage at any stream count: at one, the layer tensors are pointed at her storage; at more,
+// that stream's page of each layer's K and V is (llama-kv-cache-pages.cpp). A pool (every mind's cells in one stream) never is, and is
+// deleted by the cut's slice 4 (UNIFIED-PAGING.md, "The fork's cut").
 bool llama_kv_cache::persona_by_pointer() const {
-    return n_stream == 1 && !persona_pool();
+    return !persona_pool();
 }
 
 // The cache's own tensors as one list, each layer's K then V (nullptr for a layer without V): the order her storage
@@ -87,38 +88,55 @@ llama_kv_storage split(llama_persona_tensors && built) {
 }
 } // namespace
 
-// The stream views her storage (`nullptr`: its own memory again), and the stream views over each layer follow. Nothing
-// changes hands: her storage is hers for life.
-void llama_kv_cache::persona_view(llama_kv_storage * storage) {
-    const std::vector<ggml_tensor *> own = persona_tensors();
-    if (storage != nullptr) {
-        const std::vector<ggml_tensor *> hers = listed(*storage);
-        llama_persona_view::point(own, &hers, persona_own);
+// Stream `s` views her storage (`nullptr`: its own memory again). Nothing changes hands: her storage is hers for life.
+void llama_kv_cache::persona_view(uint32_t s, llama_kv_storage * storage) {
+    if (persona_paged()) {
+        persona_point_pages(s, storage);
     } else {
-        llama_persona_view::point(own, nullptr, persona_own);
-    }
-    for (auto & layer : layers) {
-        for (auto [base, view] : { std::pair { layer.k, layer.k_stream.empty() ? nullptr : layer.k_stream[0] },
-                                   std::pair { layer.v, layer.v_stream.empty() ? nullptr : layer.v_stream[0] } }) {
-            if (base != nullptr && view != nullptr) {
-                view->data   = static_cast<char *>(base->data) + view->view_offs;
-                view->buffer = base->buffer;
+        GGML_ASSERT(s == 0);
+        const std::vector<ggml_tensor *> own = persona_tensors();
+        if (storage != nullptr) {
+            const std::vector<ggml_tensor *> hers = listed(*storage);
+            llama_persona_view::point(own, &hers, persona_own);
+        } else {
+            llama_persona_view::point(own, nullptr, persona_own);
+        }
+        for (auto & layer : layers) {
+            for (auto [base, view] : { std::pair { layer.k, layer.k_stream.empty() ? nullptr : layer.k_stream[0] },
+                                       std::pair { layer.v, layer.v_stream.empty() ? nullptr : layer.v_stream[0] } }) {
+                if (base != nullptr && view != nullptr) {
+                    view->data   = static_cast<char *>(base->data) + view->view_offs;
+                    view->buffer = base->buffer;
+                }
             }
         }
     }
-    if (persona_viewed != nullptr) {
-        persona_viewed->viewer = nullptr;
+    if (persona_viewed[s] != nullptr) {
+        persona_viewed[s]->viewer = nullptr;
     }
     if (storage != nullptr) {
-        storage->viewer = this;
+        storage->viewer        = this;
+        storage->viewer_stream = s;
     }
-    persona_viewed = storage;
+    persona_viewed[s] = storage;
 }
 
 // A clear of the data zeroes what the stream views. While that is a mind's storage, the stream's own memory is not
 // what it reads, so the upstream clear of its own buffers would miss her and is skipped.
 bool llama_kv_cache::persona_clear_view() {
-    if (persona_viewed == nullptr) {
+    if (persona_paged()) { // every stream reads through its page, its own memory or a mind's
+        for (size_t i = 0; i < layers.size(); ++i) {
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                for (ggml_tensor * t : { persona_stream_k(i, s), persona_stream_v(i, s) }) {
+                    if (t != nullptr) {
+                        ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if (persona_viewed[0] == nullptr) {
         return false;
     }
     for (ggml_tensor * t : persona_tensors()) {
@@ -180,12 +198,14 @@ llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexce
 
 llama_kv_storage::~llama_kv_storage() {
     if (viewer != nullptr) {
-        viewer->persona_view(nullptr);
+        viewer->persona_view(viewer_stream, nullptr);
     }
 }
 
 llama_kv_cache::~llama_kv_cache() {
-    if (persona_viewed != nullptr) {
-        persona_view(nullptr);
+    for (uint32_t s = 0; s < persona_viewed.size(); ++s) {
+        if (persona_viewed[s] != nullptr) {
+            persona_view(s, nullptr);
+        }
     }
 }

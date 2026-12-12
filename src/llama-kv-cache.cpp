@@ -290,6 +290,7 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
+    persona_pages_init(); // Continuum (llama-kv-cache-pages.cpp)
 
     {
         const size_t memory_size_k = size_k_bytes();
@@ -910,10 +911,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 const auto & layer = layers[il];
 
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                ggml_backend_tensor_copy(persona_stream_k(il, ssrc), persona_stream_k(il, sdst)); // Continuum: what each reads now
 
                 if (layer.v_stream[ssrc]) {
-                    ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
+                    ggml_backend_tensor_copy(persona_stream_v(il, ssrc), persona_stream_v(il, sdst));
                 }
             }
         }
@@ -2444,6 +2445,14 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
+        if (persona_paged()) { // Continuum: each stream's memory, unpaged, with its slice of the shifts
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                ggml_tensor * shift = ggml_view_1d(ctx, inp->k_shift, get_size(), s * get_size() * ggml_element_size(inp->k_shift));
+                ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, persona_stream_k(&layer - layers.data(), s), shift, layer.k_rot, il));
+            }
+            continue;
+        }
+
         ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
 
         ggml_build_forward_expand(gf, cur);
@@ -2669,7 +2678,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[cr.strm];
+        auto * k = persona_stream_k(&layer - layers.data(), cr.strm); // Continuum: the memory the stream reads now
 
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
@@ -2693,7 +2702,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[cr.strm];
+            auto * v = persona_stream_v(&layer - layers.data(), cr.strm);
             if (!v) {
                 continue;
             }
@@ -2722,7 +2731,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[cr.strm];
+            auto * v = persona_stream_v(&layer - layers.data(), cr.strm);
             if (!v) {
                 continue;
             }
@@ -2993,7 +3002,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[strm];
+        auto * k = persona_stream_k(&layer - layers.data(), strm); // Continuum: the memory the stream reads now
 
         // Read type of key
         int32_t k_type_i_ref;
@@ -3024,7 +3033,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[strm];
+            auto * v = persona_stream_v(&layer - layers.data(), strm);
             if (!v) {
                 continue;
             }
@@ -3058,7 +3067,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[strm];
+            auto * v = persona_stream_v(&layer - layers.data(), strm);
             if (!v) {
                 continue;
             }
@@ -3154,7 +3163,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[strm];
+        auto * k = persona_stream_k(&layer - layers.data(), strm); // Continuum: the memory the stream reads now
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
@@ -3172,7 +3181,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-        auto * v = layer.v_stream[strm];
+        auto * v = persona_stream_v(&layer - layers.data(), strm);
         if (!v) {
             continue;
         }

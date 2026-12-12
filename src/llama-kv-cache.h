@@ -224,7 +224,16 @@ public:
     uint32_t persona_rows = 0;
     bool lesson_list = false; // a lesson's backward reads her row list: its rows need not be the stream's top cells
     // the stream views a mind's storage (nullptr: its own memory); a mind's storage never changes hands
-    void persona_view(llama_kv_storage * storage);
+    void persona_view(uint32_t s, llama_kv_storage * storage);
+    // Continuum (llama-kv-cache-pages.cpp): at more than one stream each layer's K and V are paged tensors, one page per
+    // stream, so binding a mind to a stream rewrites one table entry per tensor and every op reads her storage in place
+    bool persona_paged() const;
+    void persona_pages_init();
+    void persona_point_pages(uint32_t s, const llama_kv_storage * storage);
+    // the memory stream `s` of layer `i` reads now (her storage, or the stream's own page), unpaged: for host copies,
+    // state io and the K shift
+    ggml_tensor * persona_stream_k(size_t i, uint32_t s) const;
+    ggml_tensor * persona_stream_v(size_t i, uint32_t s) const;
     // zero what the stream reads now (its own buffers or a mind's), never a parked mind's storage
     bool persona_clear_view();
     size_t persona_storage_bytes() const override;
@@ -415,7 +424,13 @@ private:
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
     std::vector<llama_persona_memory> persona_own;        // per layer K then V: the stream's own memory, before its first view
-    llama_kv_storage *          persona_viewed = nullptr; // the mind's storage the stream views now, or nullptr
+    std::vector<llama_kv_storage *> persona_viewed; // per stream: the mind's storage it views now, or nullptr
+    struct {
+        std::vector<ggml_context_ptr>        ctxs;
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        std::vector<ggml_tensor *>           k, v;         // per layer: the page tables (I64, one entry per stream)
+        std::vector<ggml_tensor *>           own_k, own_v; // [layer * n_stream + stream]: each stream's own page, unpaged
+    } persona_pages;
     const llama_persona_copier * persona_copier = nullptr; // how her rows move without storage of her own (the context's)
     std::vector<llama_persona_kept> persona_kept;
     llama_kv_part               persona_part = llama_kv_part::attention; // persona_moves        // per stream: the rows it still holds of each mind's stored rows
