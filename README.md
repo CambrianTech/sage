@@ -1,5 +1,9 @@
 # llama.cpp
 
+> **This is sage**, the inference core of [Continuum](https://github.com/CambrianTech/continuum): llama.cpp tuned for
+> many persistent minds on one machine. What it adds, with measurements and upstream status:
+> [docs/continuum/ENHANCEMENTS.md](docs/continuum/ENHANCEMENTS.md).
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
