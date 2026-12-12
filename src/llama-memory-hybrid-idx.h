@@ -170,6 +170,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // Continuum fork: every cell's pooled key in place [n_embd, 1, n_cells], for an indexer that reads rows of it
+        ggml_tensor * pooled_rows() const;
 
     private:
         friend class llama_memory_hybrid_idx_context;

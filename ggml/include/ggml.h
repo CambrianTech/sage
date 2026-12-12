@@ -2672,6 +2672,17 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // Continuum fork: the keys read in place at rows of k, no gather. k is a strided view of every cell
+    // [n_embd_idx, 1, n_cells, ne3] and rows (i32 [n_kv]) names the cells scored; mask and res are [n_kv, ...] as above.
+    // A backend without the rows variant refuses it in supports_op.
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * rows,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

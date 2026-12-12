@@ -57,6 +57,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_INDEXER_ROWS, // Continuum fork: the lightning indexer reads pooled keys in place (ggml_lightning_indexer_rows)
 };
 
 enum llm_ffn_op_type : int {

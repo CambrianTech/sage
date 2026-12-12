@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -11935,8 +11936,12 @@ struct test_lightning_indexer : public test_case {
 
     const ggml_type type_K;
 
+    // Continuum fork: > 0 scores kv rows of n_cells cells in place (ggml_lightning_indexer_rows), each cell raw | pooled
+    // like the QSA cache; what this catches: a row read at the wrong cell, or the pooled half at the raw half's bytes
+    const int64_t n_cells;
+
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, n_cells);
     }
 
     double max_nmse_err() override {
@@ -11948,17 +11953,27 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int64_t n_cells = 0)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), n_cells(n_cells) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
         ggml_set_param(q);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
-        ggml_set_param(k);
-        ggml_set_name(k, "k");
+        ggml_tensor * k    = nullptr;
+        ggml_tensor * rows = nullptr;
+        if (n_cells > 0) {
+            ggml_tensor * cells = ggml_new_tensor_2d(ctx, type_K, 2*hsk, n_cells);
+            ggml_set_name(cells, "cells");
+            k = ggml_view_3d(ctx, cells, hsk, 1, n_cells, cells->nb[1], cells->nb[1], ggml_row_size(type_K, hsk));
+            rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+            ggml_set_name(rows, "rows");
+        } else {
+            k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
+            ggml_set_param(k);
+            ggml_set_name(k, "k");
+        }
 
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
         ggml_set_param(w);
@@ -11968,7 +11983,7 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(m);
         ggml_set_name(m, "m");
 
-        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * out = rows ? ggml_lightning_indexer_rows(ctx, q, k, rows, w, m) : ggml_lightning_indexer(ctx, q, k, w, m);
         ggml_set_name(out, "out");
 
         return out;
@@ -11976,8 +11991,16 @@ struct test_lightning_indexer : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue; // the pooled view: its cells are filled whole
+            }
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "rows") == 0) {
+                std::vector<int32_t> cell(n_cells);
+                std::iota(cell.begin(), cell.end(), 0);
+                std::shuffle(cell.begin(), cell.end(), std::default_random_engine(1234));
+                ggml_backend_tensor_set(t, cell.data(), 0, kv * sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -16662,6 +16685,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+
+    // Continuum fork: pooled keys read in place at rows of the QSA cache's cells; 7 rows is a partial group of keys
+    // (one score alone sits on the 1e-6 NMSE bound at f16 with 4 heads, with or without rows)
+    for (int kv : { 7, 65, 300 }) {
+        for (int bs : { 1, 9 }) {
+            for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K, 1024));
+            }
         }
     }
 

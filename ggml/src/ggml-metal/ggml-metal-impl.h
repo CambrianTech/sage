@@ -1488,6 +1488,8 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    uint64_t k_page_bytes; // Continuum fork (paged tensors): k read through its root's page table; 0 = not paged
+    uint64_t k_view_offs;
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {

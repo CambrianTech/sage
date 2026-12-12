@@ -502,6 +502,8 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 }
 
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
+// Continuum fork: the keys read in place at rows of k, no gather
+constant bool  FC_lightning_indexer_rows [[function_constant(FC_LIGHTNING_INDEXER + 1)]];
 
 template<
     typename kd4x4_t,
@@ -514,6 +516,8 @@ kernel void kernel_lightning_indexer(
         device const char * w,
         device const char * m,
         device       char * dst,
+        device const char * rows,
+        device const int64_t * pages_k,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         GGML_VSIMD_ARGS_TID(ushort)) {
@@ -548,7 +552,8 @@ kernel void kernel_lightning_indexer(
         half4x4 tmp;
 
         if (i_kv_0 + ik < args.n_kv) {
-            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
+            const int i_row = FC_lightning_indexer_rows ? ((device const int32_t *) rows)[i_kv_0 + ik] : i_kv_0 + ik;
+            device const kd4x4_t * kr = (device const kd4x4_t *) paged_at(k, args.k_view_offs, (uint64_t) i_row*args.nbk2 + (uint64_t) i_stream*args.nbk3, pages_k, args.k_page_bytes);
 
             deq_k(kr + i16/nl_k, i16%nl_k, tmp);
         } else {

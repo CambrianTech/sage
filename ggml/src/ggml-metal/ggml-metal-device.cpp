@@ -577,15 +577,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
     char name[256];
 
     const int16_t nh = op->src[0]->ne[1];
+    const bool has_rows = op->src[4] != nullptr; // Continuum fork: the keys read in place at rows
 
     snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(op->src[1]->type));
-    snprintf(name, 256, "%s_nh=%d", base, nh);
+    snprintf(name, 256, "%s_nh=%d_rows=%d", base, nh, has_rows);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
         ggml_metal_cv_set_int16(cv, nh, FC_LIGHTNING_INDEXER + 0);
+        ggml_metal_cv_set_bool (cv, has_rows, FC_LIGHTNING_INDEXER + 1);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
