@@ -1687,6 +1687,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         }
     }
 
+    // Continuum fork (paged tensors): only the ops that read through a page table take a paged source
+    for (size_t i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != NULL && ggml_paged_root(op->src[i]) != NULL && !(op->op == GGML_OP_GET_ROWS && i == 0)) {
+            return false;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_SCALE:
             return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);

@@ -1305,7 +1305,15 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
         /*.nb1   =*/ nb1,
         /*.nb2   =*/ nb2,
         /*.nb3   =*/ nb3,
+        /*.page_bytes =*/ 0,
+        /*.view_offs  =*/ 0,
     };
+    // Continuum fork (paged tensors): src0 read through its root's page table
+    const ggml_tensor * paged = ggml_paged_root(op->src[0]);
+    if (paged != nullptr) {
+        args.page_bytes = paged->page_bytes;
+        args.view_offs  = op->src[0]->view_src ? op->src[0]->view_offs : 0;
+    }
 
     const int nth = std::min(args.ne00t, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -1316,6 +1324,7 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(paged ? paged->pages : op->src[0]), 4);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*ne10, ne11, ne12, nth, 1, 1);
 

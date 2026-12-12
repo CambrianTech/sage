@@ -550,6 +550,12 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
+        // Continuum fork (paged tensors, docs/continuum/ENHANCEMENTS.md): when `pages` is set, this tensor's bytes are
+        // pages of `page_bytes`, page p at data + pages[p] (an I64 tensor of byte offsets on this tensor's backend).
+        // Ops that address it, or a view of it, read through the table; an identity table is the unpaged tensor.
+        struct ggml_tensor * pages;
+        uint64_t             page_bytes;
+
         // Continuum fork: no padding; src's thirteenth entry (GGML_FA_SRC_BACK_MASK) takes its 8 bytes, the size stays a
         // multiple of GGML_MEM_ALIGN (asserted in ggml.c)
     };
@@ -1371,6 +1377,13 @@ extern "C" {
     // (and experts beyond as->ne[2] — open expert populations) are consumed
     // zero-copy. Backends that do not implement the gather MUST reject the op in
     // supports_op (design: docs/serving/MOE-GATHER-MULMATID.md, continuum #23).
+    // Continuum fork (paged tensors): `t`'s bytes become pages of `page_bytes`, page p at t->data + table[p], where
+    // `table` is an I64 tensor of n pages on t's backend (its entries are backend addresses: ggml_backend_page_offset).
+    // A view of `t` reads through the same table. Backends that cannot read a paged source reject the op in supports_op.
+    GGML_API void ggml_set_pages(struct ggml_tensor * t, struct ggml_tensor * table, uint64_t page_bytes);
+    // the paged tensor a source resolves to (itself or its view source), or NULL when it is not paged
+    GGML_API const struct ggml_tensor * ggml_paged_root(const struct ggml_tensor * t);
+
     GGML_API struct ggml_tensor * ggml_mul_mat_id_gather(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,

@@ -20,6 +20,18 @@ using namespace metal;
 
 #define FOR_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 
+// Continuum fork (paged tensors, ggml_set_pages): the address of byte `o` of a source view whose root is paged. Page p
+// of the root lies at root + pages[p], a byte offset that may reach into another buffer (GPU virtual addresses); a row
+// never crosses a page. `page_bytes == 0`: not paged, the view's own bytes.
+static inline device const char * paged_at(device const char * view, uint64_t view_offs, uint64_t o,
+                                           device const int64_t * pages, uint64_t page_bytes) {
+    if (page_bytes == 0) {
+        return view + o;
+    }
+    const uint64_t r = view_offs + o;
+    return view - view_offs + pages[r / page_bytes] + r % page_bytes;
+}
+
 #define N_SIMDWIDTH 32 // the lanes of a (virtual) simdgroup every kernel is written for: see ggml_vlane
 
 // VIRTUAL SIMDGROUP. The kernels are written for 32-lane simdgroups, but the compiler picks the hardware

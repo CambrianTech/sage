@@ -434,6 +434,14 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return false;
     }
 
+    // Continuum fork (paged tensors): the CPU reads no page table yet, so it computes no op over a paged source
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != NULL && ggml_paged_root(op->src[i]) != NULL && op->op != GGML_OP_NONE && op->op != GGML_OP_VIEW &&
+            op->op != GGML_OP_RESHAPE && op->op != GGML_OP_PERMUTE && op->op != GGML_OP_TRANSPOSE) {
+            return false;
+        }
+    }
+
     if (op->op == GGML_OP_NONE || op->op == GGML_OP_RESHAPE || op->op == GGML_OP_VIEW || op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE) {
         return true;
     }

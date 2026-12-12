@@ -3974,3 +3974,23 @@ ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) 
     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
 }
+
+// Continuum fork (paged tensors)
+bool ggml_backend_page_offset(const struct ggml_tensor * root, ggml_backend_buffer_t buf, size_t off, int64_t * out) {
+    if (root == nullptr || root->buffer == nullptr || buf == nullptr || out == nullptr) {
+        return false;
+    }
+    // a backend that addresses pages its own way says how (Metal: GPU virtual addresses, which host deltas are not, even
+    // on unified memory); a CPU device addresses them as host deltas
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(root->buffer));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (ggml_backend_moe_gather_entry_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_page_offset") : nullptr;
+    if (fn != nullptr) {
+        return fn(root, buf, off, out);
+    }
+    if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && ggml_backend_buffer_is_host(buf)) {
+        *out = (int64_t) ((const char *) ggml_backend_buffer_get_base(buf) + off - (const char *) root->data);
+        return true;
+    }
+    return false;
+}

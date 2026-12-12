@@ -1864,6 +1864,8 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
         /*.name         =*/ { 0 },
         /*.extra        =*/ NULL,
+        /*.pages        =*/ NULL,
+        /*.page_bytes   =*/ 0,
     };
 
     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
@@ -9322,4 +9324,18 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
     if (p0->poll       != p1->poll       ) return false;
     if (p0->strict_cpu != p1->strict_cpu ) return false;
     return memcmp(p0->cpumask, p1->cpumask, GGML_MAX_N_THREADS) == 0;
+}
+
+// Continuum fork (paged tensors)
+void ggml_set_pages(struct ggml_tensor * t, struct ggml_tensor * table, uint64_t page_bytes) {
+    GGML_ASSERT(t->view_src == NULL && "pages belong to the tensor every view resolves to");
+    GGML_ASSERT(table == NULL || (table->type == GGML_TYPE_I64 && page_bytes > 0 && ggml_nbytes(t) % page_bytes == 0 &&
+                                  (uint64_t) ggml_nelements(table) == ggml_nbytes(t) / page_bytes));
+    t->pages      = table;
+    t->page_bytes = table ? page_bytes : 0;
+}
+
+const struct ggml_tensor * ggml_paged_root(const struct ggml_tensor * t) {
+    const struct ggml_tensor * root = t->view_src ? t->view_src : t;
+    return root->pages ? root : NULL;
 }

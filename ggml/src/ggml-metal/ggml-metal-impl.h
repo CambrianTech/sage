@@ -1225,6 +1225,8 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
+    uint64_t page_bytes; // Continuum fork (paged tensors): 0 when src0 is not paged
+    uint64_t view_offs;  // src0's offset in its paged root
 } ggml_metal_kargs_get_rows;
 
 typedef struct {

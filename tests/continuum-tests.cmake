@@ -1,5 +1,12 @@
 # Model-free (UNIFIED-PAGING MindStorage slice 1): does the node's GPU read pages remapped under a live buffer made over
 # host memory? `follows`, `stale` or `unsupported`; a switch between minds is zero bytes only where it follows.
+# Model-free (paged tensors, docs/continuum/ENHANCEMENTS.md): rows gathered through a page table whose page lives in
+# another buffer, byte-identical, and a swap is one entry
+add_executable(test-paged-tensor test-paged-tensor.cpp)
+target_link_libraries(test-paged-tensor PRIVATE ggml)
+add_test(NAME test-paged-tensor COMMAND test-paged-tensor)
+set_tests_properties(test-paged-tensor PROPERTIES LABELS "main")
+
 add_executable(test-backend-remap test-backend-remap.cpp)
 target_link_libraries(test-backend-remap PRIVATE ggml)
 add_test(NAME test-backend-remap COMMAND test-backend-remap)

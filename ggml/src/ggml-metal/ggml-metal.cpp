@@ -1090,6 +1090,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     if (strcmp(name, "ggml_backend_metal_tuning_device_token") == 0) {
         return (void *)ggml_backend_metal_tuning_device_token;
     }
+    if (strcmp(name, "ggml_backend_page_offset") == 0) { // Continuum fork (paged tensors): the same delta, relative to the root
+        return (void *)ggml_backend_metal_moe_gather_entry;
+    }
     if (strcmp(name, "ggml_backend_moe_gather_entry") == 0) {
         return (void *)ggml_backend_metal_moe_gather_entry;
     }

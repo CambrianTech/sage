@@ -237,6 +237,11 @@ extern "C" {
     typedef bool (*ggml_backend_moe_gather_entry_t)(const struct ggml_tensor * src0_cpy,
         ggml_backend_buffer_t slot_buf, size_t slot_off, int64_t * entry);
 
+    // Continuum fork (paged tensors): the entry of a page table (ggml_set_pages) for page memory at `off` inside `buf`,
+    // relative to `root`'s start, in the representation `root`'s backend addresses: a host delta on host buffers, a
+    // GPU virtual address delta on Metal. False when `root`'s backend cannot address `buf` from `root`.
+    GGML_API bool ggml_backend_page_offset(const struct ggml_tensor * root, ggml_backend_buffer_t buf, size_t off, int64_t * out);
+
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
     // Set the number of threads for the backend
