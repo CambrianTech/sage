@@ -28,6 +28,7 @@ void llama_kv_cache::persona_copy_with(const llama_persona_copier * copier) {
 }
 
 void llama_kv_cache::persona_written(const slot_info & sinfo) {
+    persona_reach_written(sinfo); // the pages these rows land in are her storage's before the graph writes them
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const uint32_t strm = sinfo.strm[s];
         if (strm >= persona_kept.size() || sinfo.idxs[s].empty()) {
@@ -167,9 +168,14 @@ void llama_kv_cache::persona_commit_save(llama_seq_id seq_id, llama_persona_bloc
         if (kv.storage.viewer == this) {
             persona_view(kv.storage.viewer_stream, nullptr); // her rows stay in her storage; the stream views its own memory again
         } else {
-            for (size_t i = 0; i < layers.size(); ++i) { // decoded before she was attached: carried to her storage once
-                if (layers[i].k) { ggml_backend_tensor_copy(persona_stream_k(i, s), kv.storage.k[i]); }
-                if (layers[i].v) { ggml_backend_tensor_copy(persona_stream_v(i, s), kv.storage.v[i]); }
+            // decoded before she was attached: the rows she holds carried to her storage once (never her whole window)
+            const uint32_t rows = cells.used_max_p1();
+            for (size_t i = 0; i < layers.size(); ++i) {
+                for (auto [from, to] : { std::pair { persona_stream_k(i, s), kv.storage.k[i] }, std::pair { persona_stream_v(i, s), kv.storage.v[i] } }) {
+                    if (from != nullptr && rows > 0) {
+                        ggml_backend_tensor_get(from, to->data, 0, size_t(rows) * from->nb[1]);
+                    }
+                }
             }
         }
         out.seq = seq_id;
@@ -356,6 +362,9 @@ void llama_kv_cache::persona_commit_load(llama_seq_id seq_id, llama_persona_slot
     const bool viewed = kv.storage.viewed();
     const bool home   = kv.storage.copied();
     if (viewed) {
+        if (persona_paged()) { // the pages her rows already lie in, wrapped before the stream reads them
+            persona_reach(kv.storage, 0, (kv.cells.used_max_p1() + persona_pages.rows - 1) / persona_pages.rows);
+        }
         persona_view(s, &kv.storage); // the stream views her storage; nothing is copied
     }
     // rows she brought as bytes (her file, or a device that cannot wrap host memory), written into the stream's own

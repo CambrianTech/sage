@@ -27,12 +27,17 @@ size_t bytes(const std::vector<ggml_tensor *> & own);
 // Whether the device of `own` wraps host memory, so her storage can be the caller's (her mapped file).
 bool viewable(const std::vector<ggml_tensor *> & own);
 
-// Her storage over `base..base+n`, memory the caller owns, in one buffer over it where it lies, laid out the same on
-// every device. Where the device wraps host memory (`ggml_backend_dev_buffer_from_host_ptr`; Metal:
-// newBufferWithBytesNoCopy) the stream views it (`out.device_views`); where it cannot (a discrete GPU) it is a host
-// buffer, her rows' home, and moves copy rows between it and the stream. Nothing is cleared: the bytes are hers.
-// `may_view`: the memory reads her rows where they lie (its one stream or cell); otherwise moves copy her changed rows.
-llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, bool may_view, tensors & out);
+// How a memory reads a mind's storage: moves copy her changed rows (`copied`); it reads her rows where they lie, wrapped
+// for the device whole (`whole`: small storage, her recurrent state); or a page at a time as her rows reach each page
+// (`by_page`: a paged K/V cache, whose storage is her whole window and is never made resident whole).
+enum class viewing { copied, whole, by_page };
+
+// Her storage over `base..base+n`, memory the caller owns (her mapped file), laid out the same on every device. Where
+// the device wraps host memory (`ggml_backend_dev_buffer_from_host_ptr`; Metal: newBufferWithBytesNoCopy) the memory
+// views it (`out.device_views`): one device buffer over it (`whole`), or a host buffer whose pages the cache wraps as
+// they are reached (`by_page`, `out.dev`). Where it cannot (a discrete GPU) it is a host buffer, her rows' home, and
+// moves copy rows between it and the stream. Nothing is cleared: the bytes are hers.
+llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, viewing how, tensors & out);
 
 // Point each of `own` at the matching tensor of `to` (`nullptr`: back at its own memory). `saved` records the own
 // memory on first use. A built graph holds the old addresses: the context drops its graphs after every move.

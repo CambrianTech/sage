@@ -34,6 +34,14 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 // allocation fault injection: while armed, every allocation in this process throws std::bad_alloc
 static std::atomic<bool> g_fail_alloc { false };
 
@@ -70,6 +78,47 @@ static std::filesystem::path scratch(const char * name) {
     (void) removed_at_exit;
     return *dir / name;
 }
+
+// A mind's storage as the block layer gives it: memory mapped for her whole window and committed only where touched (her
+// mapped file is sparse the same way), so what the Core makes resident of her is measurable.
+struct lazy_memory {
+    void * at = nullptr;
+    size_t n  = 0;
+    explicit lazy_memory(size_t bytes) : n(bytes) {
+#if defined(_WIN32)
+        at = VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        at = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        at = at == MAP_FAILED ? nullptr : at;
+#endif
+    }
+    ~lazy_memory() {
+#if defined(_WIN32)
+        VirtualFree(at, 0, MEM_RELEASE);
+#else
+        munmap(at, n);
+#endif
+    }
+    lazy_memory(const lazy_memory &) = delete;
+    lazy_memory & operator=(const lazy_memory &) = delete;
+    // bytes of it in physical memory now; 0 where the platform does not say (Windows)
+    size_t resident() const {
+#if defined(_WIN32)
+        return 0;
+#else
+        const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+        std::vector<char> in((n + pg - 1) / pg);
+        if (mincore(at, n, in.data()) != 0) {
+            return 0;
+        }
+        size_t pages = 0;
+        for (char c : in) {
+            pages += (c & 1) != 0;
+        }
+        return pages * pg;
+#endif
+    }
+};
 
 static void require(bool condition, const char * message) {
     if (!condition) {
@@ -211,6 +260,15 @@ int main(int argc, char ** argv) {
             break;
         }
     }
+    // --core-window W: the Core's window W cells, past what the minds use (serving: the model's whole window, each mind
+    // holding a part of it), so her storage is mostly never reached
+    for (size_t i = 1; i + 1 < args.size(); ++i) {
+        if (std::strcmp(args[i], "--core-window") == 0) {
+            params.n_ctx = std::atoi(args[i + 1]);
+            args.erase(args.begin() + i, args.begin() + i + 2);
+            break;
+        }
+    }
     // --core-streams S: the same Core test on a context of S streams, each her whole window (UNIFIED-PAGING "A mind's
     // memory": her storage is one slot at any stream count, copied by changed rows where one stream cannot view it)
     for (size_t i = 1; i + 1 < args.size(); ++i) {
@@ -284,9 +342,10 @@ int main(int argc, char ** argv) {
         require(storage > 0, "the Core has storage for her");
         fprintf(stderr, "core: her storage: attached, %s\n", llama_persona_storage_viewable(f.ctx) ? "viewed by the device" : "copied through (a slot of several streams, or a discrete device)");
         const size_t page = 1u << 16;
-        std::vector<uint8_t> mem_a(storage + 2 * page), mem_b(storage + 2 * page);
-        auto aligned = [&](std::vector<uint8_t> & m) { return reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(m.data()) + page - 1) & ~(uintptr_t) (page - 1)); };
-        const size_t attachable = storage + page; // whole pages past the aligned start
+        lazy_memory mem_a(storage + page), mem_b(storage + page);
+        require(mem_a.at != nullptr && mem_b.at != nullptr, "her storage mapped");
+        auto aligned = [&](lazy_memory & m) { return m.at; }; // mapped memory starts on a page
+        const size_t attachable = storage + page;
         require_move(llama_get_memory(f.ctx)->persona_attach_storage(a, aligned(mem_a), attachable), llama_persona_move::done, "A's storage attached");
         require_move(llama_get_memory(f.ctx)->persona_attach_storage(b, aligned(mem_b), attachable), llama_persona_move::done, "B's storage attached");
         require_move(llama_get_memory(f.ctx)->persona_attach_storage(a, aligned(mem_a), attachable), llama_persona_move::stream_not_empty, "attached once");
@@ -313,13 +372,16 @@ int main(int argc, char ** argv) {
         llama_synchronize(f.ctx);
         const int64_t second_us = ggml_time_us() - t_second;
         fprintf(stderr, "core: token after a switch %.2f ms, the next %.2f ms\n", first_us / 1e3, second_us / 1e3);
+        // what this catches (the M5, 2026-12-12): her whole window made resident by a bind, though she uses a part of it
+        fprintf(stderr, "core: her storage %.1f MB each; resident A %.1f MB, B %.1f MB (%d of %u cells used)\n", storage / 1e6,
+                mem_a.resident() / 1e6, mem_b.resident() / 1e6, f.n_prompt + 4, llama_n_ctx(f.ctx));
         // what this catches (the Rust engine binds a new mind before her first token, 2026-11-25): a fresh bind of
         // blocks never saved (no sequence yet) renaming sequence -1, which wrote past the cells' arrays and corrupted
         // the heap. Fresh blocks with attached storage bind, decode straight into it, and continue as her control.
         {
             llama_persona_blocks fresh;
             require_move(ctx.persona_prepare(fresh), llama_persona_move::done, "prepare a fresh mind");
-            std::vector<uint8_t> mem_c(storage + 2 * page);
+            lazy_memory mem_c(storage + page);
             require_move(llama_get_memory(f.ctx)->persona_attach_storage(fresh, aligned(mem_c), attachable), llama_persona_move::done, "her storage attached");
             switch_to(b, B, fresh, A, "B out, a fresh mind in");
             f.prompt(0, 1);
@@ -361,7 +423,7 @@ int main(int argc, char ** argv) {
         {
             auto st = [](int32_t s) { return (llama_persona_move) s; };
             const std::string path = scratch("core-attached.cpb").string();
-            std::vector<uint8_t> mem_c(storage + 2 * page);
+            lazy_memory mem_c(storage + page);
             llama_memory_clear(llama_get_memory(f.ctx), true);
             llama_persona * saved = llama_persona_init(f.ctx, 0xD, 1);
             require(saved != nullptr, "a persona to write");

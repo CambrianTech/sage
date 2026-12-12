@@ -225,11 +225,16 @@ public:
     bool lesson_list = false; // a lesson's backward reads her row list: its rows need not be the stream's top cells
     // the stream views a mind's storage (nullptr: its own memory); a mind's storage never changes hands
     void persona_view(uint32_t s, llama_kv_storage * storage);
-    // Continuum (llama-kv-cache-pages.cpp): at more than one stream each layer's K and V are paged tensors, one page per
-    // stream, so binding a mind to a stream rewrites one table entry per tensor and every op reads her storage in place
+    // Continuum (llama-kv-cache-pages.cpp): each layer's K and V are paged tensors, pages of `persona_pages.rows` cells
+    // of a stream, so binding a mind to a stream rewrites that stream's entries and every op reads her storage in place;
+    // her storage is wrapped for the device a page at a time, as her rows reach it
     bool persona_paged() const;
     void persona_pages_init();
-    void persona_point_pages(uint32_t s, const llama_kv_storage * storage);
+    void persona_point_pages(uint32_t s, llama_kv_storage * storage);
+    void persona_reach(llama_kv_storage & storage, uint32_t from, uint32_t to);
+    void persona_reach_written(const slot_info & sinfo);
+    void persona_resident(llama_kv_storage & storage, bool resident);
+    void persona_clear_reached(llama_kv_storage & storage);
     // the memory stream `s` of layer `i` reads now (her storage, or the stream's own page), unpaged: for host copies,
     // state io and the K shift
     ggml_tensor * persona_stream_k(size_t i, uint32_t s) const;
@@ -428,8 +433,11 @@ private:
     struct {
         std::vector<ggml_context_ptr>        ctxs;
         std::vector<ggml_backend_buffer_ptr> bufs;
-        std::vector<ggml_tensor *>           k, v;         // per layer: the page tables (I64, one entry per stream)
-        std::vector<ggml_tensor *>           own_k, own_v; // [layer * n_stream + stream]: each stream's own page, unpaged
+        std::vector<ggml_tensor *>           k, v;         // per layer: the page tables (I64, [stream * n_stream + page])
+        std::vector<ggml_tensor *>           own_k, own_v; // [layer * n_stream + stream]: each stream's own memory, unpaged
+        uint32_t                             rows = 0;     // cells per page
+        uint32_t                             n_stream = 0; // pages per stream
+        ggml_backend_buffer_ptr              zero;         // the page a bound mind's unreached pages read: zeros
     } persona_pages;
     const llama_persona_copier * persona_copier = nullptr; // how her rows move without storage of her own (the context's)
     std::vector<llama_persona_kept> persona_kept;

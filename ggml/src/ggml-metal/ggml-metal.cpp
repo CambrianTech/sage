@@ -1015,6 +1015,13 @@ static const char * ggml_backend_metal_tuning_device_token(ggml_backend_dev_t de
     return ggml_metal_device_id_token(ggml_metal_device_get_props(ctx_dev)->device_id);
 }
 
+// Continuum fork (UNIFIED-PAGING.md): a Metal buffer's residency ended or requested (ggml_backend_buffer_set_resident)
+static void ggml_backend_metal_buffer_set_resident(ggml_backend_buffer_t buf, bool resident) {
+    if (buf->iface.get_base == ggml_backend_metal_buffer_shared_i.get_base || buf->iface.get_base == ggml_backend_metal_buffer_private_i.get_base) {
+        ggml_metal_buffer_set_resident((ggml_metal_buffer_t) buf->context, resident);
+    }
+}
+
 // [MOE-GATHER #23] Metal repr of an expert-table entry: GPU-VA byte delta of the slot relative to
 // src0_cpy's tensor start. CPU-pointer deltas do NOT transfer across MTLBuffers — both ends must
 // resolve through MTLBuffer.gpuAddress (ggml_metal_buffer_gpu_va). Fails (false) when either side
@@ -1092,6 +1099,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_page_offset") == 0) { // Continuum fork (paged tensors): the same delta, relative to the root
         return (void *)ggml_backend_metal_moe_gather_entry;
+    }
+    if (strcmp(name, "ggml_backend_buffer_set_resident") == 0) {
+        return (void *)ggml_backend_metal_buffer_set_resident;
     }
     if (strcmp(name, "ggml_backend_moe_gather_entry") == 0) {
         return (void *)ggml_backend_metal_moe_gather_entry;

@@ -118,7 +118,8 @@ llama_persona_move llama_memory_recurrent::persona_attach_storage(llama_persona_
     if (blocks.rs.storage.held()) {
         return llama_persona_move::stream_not_empty;
     }
-    return llama_persona_view::attach(persona_slot_tensors().t, base, bytes, persona_by_pointer(), blocks.rs.storage.own);
+    return llama_persona_view::attach(persona_slot_tensors().t, base, bytes,
+        persona_by_pointer() ? llama_persona_view::viewing::whole : llama_persona_view::viewing::copied, blocks.rs.storage.own);
 }
 
 llama_memory_recurrent::~llama_memory_recurrent() {

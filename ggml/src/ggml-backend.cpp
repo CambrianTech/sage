@@ -3975,6 +3975,16 @@ ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) 
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
 }
 
+// Continuum fork (UNIFIED-PAGING.md)
+void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (void (*)(ggml_backend_buffer_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_set_resident") : nullptr;
+    if (fn != nullptr) {
+        fn(buf, resident);
+    }
+}
+
 // Continuum fork (paged tensors)
 bool ggml_backend_page_offset(const struct ggml_tensor * root, ggml_backend_buffer_t buf, size_t off, int64_t * out) {
     if (root == nullptr || root->buffer == nullptr || buf == nullptr || out == nullptr) {

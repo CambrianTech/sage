@@ -70,7 +70,7 @@ bool viewable(const std::vector<ggml_tensor *> & own) {
     return props.caps.buffer_from_host_ptr;
 }
 
-llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, bool may_view, tensors & out) {
+llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, viewing how, tensors & out) {
     if (base == nullptr) {
         return llama_persona_move::unsupported;
     }
@@ -78,7 +78,7 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
     if (!probe.one_device || probe.dev == nullptr) {
         return llama_persona_move::unsupported;
     }
-    const bool device_views = may_view && viewable(own);
+    const bool device_views = how != viewing::copied && viewable(own);
     if (n < probe.bytes) {
         return llama_persona_move::layout_mismatch;
     }
@@ -92,8 +92,8 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
         fresh.t.push_back(t ? ggml_new_tensor(ctx, t->type, GGML_MAX_DIMS, t->ne) : nullptr);
     }
     // the one difference by device: who reads the bytes where they lie
-    ggml_backend_buffer_t buf = device_views ? ggml_backend_dev_buffer_from_host_ptr(probe.dev, base, n, probe.largest)
-                                             : ggml_backend_cpu_buffer_from_ptr(base, n);
+    ggml_backend_buffer_t buf = device_views && how == viewing::whole ? ggml_backend_dev_buffer_from_host_ptr(probe.dev, base, n, probe.largest)
+                                                                      : ggml_backend_cpu_buffer_from_ptr(base, n);
     if (buf == nullptr) {
         return llama_persona_move::out_of_memory;
     }
@@ -107,6 +107,7 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
         return llama_persona_move::layout_mismatch;
     }
     fresh.device_views = device_views;
+    fresh.dev = device_views && how == viewing::by_page ? probe.dev : nullptr;
     out = std::move(fresh);
     return llama_persona_move::done;
 }

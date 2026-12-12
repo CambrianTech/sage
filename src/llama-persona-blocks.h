@@ -25,6 +25,11 @@ struct llama_kv_storage {
     std::vector<ggml_backend_buffer_ptr> bufs; // the memory her tensors point into (hers for life)
     std::vector<ggml_tensor *> k; // per KV layer
     std::vector<ggml_tensor *> v; // per KV layer (nullptr for a layer without V)
+    // where the cache pages (llama-kv-cache-pages.cpp), k and v above are host tensors over her memory (for the host's
+    // reads and writes, touching only the rows they move), and the device reads her a page at a time: [tensor * pages
+    // per stream + page], each layer's K then V, wrapped on `dev` once her rows reach it (nullptr until then)
+    std::vector<ggml_backend_buffer_ptr> pages;
+    ggml_backend_dev_t                   dev = nullptr;
     // the cache whose stream views this storage now, or nullptr: a storage dropped while viewed first
     // points that stream back at its own memory, so a stream never views freed memory
     llama_kv_cache * viewer = nullptr;
@@ -90,6 +95,7 @@ struct llama_persona_tensors {
     std::vector<ggml_backend_buffer_ptr> bufs;
     std::vector<ggml_tensor *>           t;
     bool                                 device_views = false; // see llama_kv_storage::device_views
+    ggml_backend_dev_t                   dev = nullptr;        // by page: the device that wraps her pages (llama_kv_storage::dev)
 };
 
 // her recurrent state in storage of her own, for life, on the Core (one cell, so each layer's r, s and p tensors are
