@@ -276,6 +276,35 @@ bool llama_persona_device_memory(const llama_persona * persona, size_t * working
     return true;
 }
 
+bool llama_context_device_account(const llama_context * ctx, llama_device_account * out) {
+    if (ctx == nullptr || out == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_t dev = nullptr;
+    for (const auto & [buft, data] : ctx->memory_breakdown()) {
+        ggml_backend_dev_t at = ggml_backend_buft_get_device(buft);
+        if (at != nullptr && ggml_backend_dev_type(at) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            dev = at;
+            break;
+        }
+    }
+    llama_device_account account = {};
+    if (dev == nullptr || !ggml_backend_dev_allocated(dev, &account.allocated)) {
+        return false;
+    }
+    size_t free = 0;
+    ggml_backend_dev_memory(dev, &free, &account.working_set);
+    for (const auto & [buft, data] : ctx->memory_breakdown()) {
+        if (ggml_backend_buft_get_device(buft) == dev) {
+            account.model   += data.model;
+            account.context += data.context;
+            account.compute += data.compute;
+        }
+    }
+    *out = account;
+    return true;
+}
+
 size_t llama_persona_routing_bytes(const llama_persona * persona) {
     return persona->routing.bytes();
 }

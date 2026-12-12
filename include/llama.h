@@ -1118,6 +1118,19 @@ extern "C" {
     // not. False where her storage is not paged on a device that says (copied storage, CUDA, the CPU).
     LLAMA_API bool    llama_persona_device_memory(const struct llama_persona * persona, size_t * working_set, size_t * allocated);
 
+    // What one context holds on the device its first backend runs on, by owner (the model's weights, the context's
+    // memory, its compute buffers), beside what that device has allocated in all and its working set: a relaunch that
+    // does not free the context before it shows as `allocated` growing by one context. False where the device says
+    // nothing of its allocations.
+    struct llama_device_account {
+        size_t working_set;
+        size_t allocated;
+        size_t model;
+        size_t context;
+        size_t compute;
+    };
+    LLAMA_API bool    llama_context_device_account(const struct llama_context * ctx, struct llama_device_account * out);
+
     // Continuum fork (CONTINUUM-ENGINE 4.16; UNIFIED-PAGING slice 2): her record on disk and back, so a restart demotes
     // her instead of dropping her. write_file writes what a completed save holds (file_mismatch when none) to `path`
     // through `<path>.tmp` and a rename, stamped with the stop's `generation`. Where her storage is attached (caller
