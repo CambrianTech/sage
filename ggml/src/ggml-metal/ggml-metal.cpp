@@ -1022,6 +1022,20 @@ static void ggml_backend_metal_buffer_set_resident(ggml_backend_buffer_t buf, bo
     }
 }
 
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): whether a compute failed (ggml_backend_failed)
+static bool ggml_backend_metal_failed(ggml_backend_t backend) {
+    return ggml_backend_is_metal(backend) && ggml_metal_failed((ggml_metal_t) backend->context);
+}
+
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): a failed compute's state cleared (ggml_backend_recover)
+static bool ggml_backend_metal_recover(ggml_backend_t backend) {
+    if (!ggml_backend_is_metal(backend)) {
+        return false;
+    }
+    ggml_metal_recover((ggml_metal_t) backend->context);
+    return true;
+}
+
 // Continuum fork (UNIFIED-PAGING.md, "The pager"): the device's allocated bytes (ggml_backend_dev_allocated)
 static size_t ggml_backend_metal_dev_allocated(ggml_backend_dev_t dev) {
     return ggml_metal_device_get_allocated((ggml_metal_device_t) dev->context);
@@ -1107,6 +1121,12 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_buffer_set_resident") == 0) {
         return (void *)ggml_backend_metal_buffer_set_resident;
+    }
+    if (strcmp(name, "ggml_backend_failed") == 0) {
+        return (void *)ggml_backend_metal_failed;
+    }
+    if (strcmp(name, "ggml_backend_recover") == 0) {
+        return (void *)ggml_backend_metal_recover;
     }
     if (strcmp(name, "ggml_backend_dev_allocated") == 0) {
         return (void *)ggml_backend_metal_dev_allocated;

@@ -250,6 +250,13 @@ extern "C" {
     // Continuum fork (UNIFIED-PAGING.md, "The pager"): the bytes `dev` has allocated now, resident or not, including past
     // its recommended working set (ggml_backend_dev_memory's free stops at 0 there). False where the backend does not say.
     GGML_API bool ggml_backend_dev_allocated(ggml_backend_dev_t dev, size_t * allocated);
+    // Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): a backend whose compute failed (out of memory) computes
+    // again: its failed work is waited out and dropped, its buffers kept. A backend that keeps no such state recovers
+    // trivially (true). The caller makes room before it computes again.
+    GGML_API bool ggml_backend_recover(ggml_backend_t backend);
+    // Continuum fork: whether a compute of `backend` failed since it last recovered, read once its work has landed
+    // (ggml_backend_synchronize reports nothing). A backend that keeps no such state never reads failed.
+    GGML_API bool ggml_backend_failed(ggml_backend_t backend);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);

@@ -276,6 +276,32 @@ bool llama_persona_device_memory(const llama_persona * persona, size_t * working
     return true;
 }
 
+bool llama_context::recover() {
+    bool recovered = true;
+    for (auto & backend : backends) {
+        recovered = ggml_backend_recover(backend.get()) && recovered;
+    }
+    ggml_backend_sched_reset(sched.get());
+    return recovered;
+}
+
+bool llama_context::failed() const {
+    for (const auto & backend : backends) {
+        if (ggml_backend_failed(backend.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_context_failed(const llama_context * ctx) {
+    return ctx != nullptr && ctx->failed();
+}
+
+bool llama_context_recover(llama_context * ctx) {
+    return ctx != nullptr && ctx->recover();
+}
+
 bool llama_context_device_account(const llama_context * ctx, llama_device_account * out) {
     if (ctx == nullptr || out == nullptr) {
         return false;

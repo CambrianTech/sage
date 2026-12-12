@@ -482,6 +482,12 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): every backend computes again after a failed compute
+    // (ggml_backend_recover) and the scheduler drops the failed graph's assignment; buffers and memory are kept.
+    bool recover();
+    // whether a compute this context submitted failed on its device since it last recovered
+    bool failed() const;
+
 private:
     llm_graph_result * get_gf_res_prev();
 

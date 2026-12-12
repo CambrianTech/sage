@@ -1131,6 +1131,14 @@ extern "C" {
     };
     LLAMA_API bool    llama_context_device_account(const struct llama_context * ctx, struct llama_device_account * out);
 
+    // Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): a context whose compute failed (out of memory) computes
+    // again: its backends drop the failed work, its memory and every mind's storage are kept. What the failed graph wrote
+    // is not trusted: the caller rewinds the minds it stepped to a kept checkpoint and makes room before it steps again.
+    LLAMA_API bool    llama_context_recover(struct llama_context * ctx);
+    // Whether a compute this context submitted failed on its device since it last recovered, read after
+    // llama_synchronize (which reports nothing): the step that failed is the one the caller just waited for.
+    LLAMA_API bool    llama_context_failed(const struct llama_context * ctx);
+
     // Continuum fork (CONTINUUM-ENGINE 4.16; UNIFIED-PAGING slice 2): her record on disk and back, so a restart demotes
     // her instead of dropping her. write_file writes what a completed save holds (file_mismatch when none) to `path`
     // through `<path>.tmp` and a rename, stamped with the stop's `generation`. Where her storage is attached (caller

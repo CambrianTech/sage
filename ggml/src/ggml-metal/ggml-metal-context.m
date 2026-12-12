@@ -280,6 +280,32 @@ void ggml_metal_free(ggml_metal_t ctx) {
     free(ctx);
 }
 
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): a command buffer that failed (out of memory) leaves the
+// queue and every buffer valid; only this context's record of it stops later graphs. Wait out what is in flight, drop
+// the failed buffers and clear the record, so the caller computes again once it has made room.
+bool ggml_metal_failed(ggml_metal_t ctx) {
+    return ctx->has_error;
+}
+
+void ggml_metal_recover(ggml_metal_t ctx) {
+    if (ctx->cmd_buf_last) {
+        [ctx->cmd_buf_last waitUntilCompleted];
+        ctx->cmd_buf_last = nil;
+    }
+    for (int cb_idx = 0; cb_idx <= ctx->n_cb; ++cb_idx) {
+        id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
+        if (cmd_buf) {
+            [cmd_buf waitUntilCompleted];
+        }
+    }
+    for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
+        [ctx->cmd_bufs_ext[i] waitUntilCompleted];
+        [ctx->cmd_bufs_ext[i] release];
+    }
+    [ctx->cmd_bufs_ext removeAllObjects];
+    ctx->has_error = false;
+}
+
 const char * ggml_metal_get_name(ggml_metal_t ctx) {
     return ctx->name;
 }

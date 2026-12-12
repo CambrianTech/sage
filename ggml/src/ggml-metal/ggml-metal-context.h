@@ -18,6 +18,10 @@ void ggml_metal_free(ggml_metal_t ctx);
 const char * ggml_metal_get_name(ggml_metal_t ctx);
 
 void ggml_metal_synchronize(ggml_metal_t ctx);
+// Continuum fork: clear a failed command buffer's error state (ggml_backend_recover)
+void ggml_metal_recover(ggml_metal_t ctx);
+// Continuum fork: whether a command buffer of this context failed since it last recovered (ggml_backend_failed)
+bool ggml_metal_failed(ggml_metal_t ctx);
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);

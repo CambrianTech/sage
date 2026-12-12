@@ -3985,6 +3985,22 @@ void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident) 
     }
 }
 
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up")
+bool ggml_backend_failed(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_failed") : nullptr;
+    return fn != nullptr && fn(backend);
+}
+
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up")
+bool ggml_backend_recover(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_recover") : nullptr;
+    return fn == nullptr || fn(backend);
+}
+
 // Continuum fork (UNIFIED-PAGING.md, "The pager")
 bool ggml_backend_dev_allocated(ggml_backend_dev_t dev, size_t * allocated) {
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
