@@ -7,13 +7,16 @@
 // Kept beside llama-kv-cache.cpp so upstream's cache merges without touching it.
 #include "llama-kv-cache.h"
 
+#include "llama-impl.h"
+
 #include <map>
 #include <stdexcept>
 
-// Paged wherever there is more than one stream and they are not one pool (a pool is every mind's cells in one stream;
-// the paging cut deletes it).
+// Paged wherever there is more than one stream, they are not one pool (a pool is every mind's cells in one stream; the
+// paging cut deletes it), and every layer's backend addresses a page table (a capability measured at construction:
+// Metal today; CUDA's half is Codex's, until which its streams move by copy as before).
 bool llama_kv_cache::persona_paged() const {
-    return n_stream > 1 && !persona_pool();
+    return !persona_pages.k.empty();
 }
 
 namespace {
@@ -38,8 +41,18 @@ int64_t page_entry(const ggml_tensor * root, const ggml_tensor * at) {
 
 void llama_kv_cache::persona_pages_init() {
     persona_viewed.assign(n_stream, nullptr);
-    if (!persona_paged()) {
+    if (n_stream == 1 || persona_pool()) {
         return;
+    }
+    for (const auto & layer : layers) {
+        for (const ggml_tensor * root : { layer.k, layer.v }) {
+            int64_t entry = 0;
+            const size_t off = root ? static_cast<const char *>(root->data) - static_cast<const char *>(ggml_backend_buffer_get_base(root->buffer)) : 0;
+            if (root != nullptr && !ggml_backend_page_offset(root, root->buffer, off, &entry)) {
+                LLAMA_LOG_INFO("%s: %s addresses no page table: streams move by copy\n", __func__, ggml_backend_buffer_name(root->buffer));
+                return;
+            }
+        }
     }
     // the tables live on each layer's own backend buffer type, one context per type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_of;

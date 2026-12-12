@@ -13,7 +13,7 @@
 // that stream's page of each layer's K and V is (llama-kv-cache-pages.cpp). A pool (every mind's cells in one stream) never is, and is
 // deleted by the cut's slice 4 (UNIFIED-PAGING.md, "The fork's cut").
 bool llama_kv_cache::persona_by_pointer() const {
-    return !persona_pool();
+    return !persona_pool() && (n_stream == 1 || persona_paged());
 }
 
 // The cache's own tensors as one list, each layer's K then V (nullptr for a layer without V): the order her storage
