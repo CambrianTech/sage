@@ -1,3 +1,10 @@
+# Model-free (UNIFIED-PAGING MindStorage slice 1): does the node's GPU read pages remapped under a live buffer made over
+# host memory? `follows`, `stale` or `unsupported`; a switch between minds is zero bytes only where it follows.
+add_executable(test-backend-remap test-backend-remap.cpp)
+target_link_libraries(test-backend-remap PRIVATE ggml)
+add_test(NAME test-backend-remap COMMAND test-backend-remap)
+set_tests_properties(test-backend-remap PROPERTIES LABELS "main")
+
 # Model-free scheduling validator: compile the same traversal used by server-context.
 # Model-free: placed checkpoints keep her head through a full store (CONTINUUM-ENGINE 4.7.3, llama.cpp#121).
 add_executable(test-server-checkpoint-policy test-server-checkpoint-policy.cpp)
