@@ -32,6 +32,15 @@ static inline device const char * paged_at(device const char * view, uint64_t vi
     return view - view_offs + pages[r / page_bytes] + r % page_bytes;
 }
 
+static inline device char * paged_at(device char * view, uint64_t view_offs, uint64_t o,
+                                     device const int64_t * pages, uint64_t page_bytes) {
+    if (page_bytes == 0) {
+        return view + o;
+    }
+    const uint64_t r = view_offs + o;
+    return view - view_offs + pages[r / page_bytes] + r % page_bytes;
+}
+
 #define N_SIMDWIDTH 32 // the lanes of a (virtual) simdgroup every kernel is written for: see ggml_vlane
 
 // VIRTUAL SIMDGROUP. The kernels are written for 32-lane simdgroups, but the compiler picks the hardware

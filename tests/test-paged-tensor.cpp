@@ -6,6 +6,10 @@
 // with page 1's entry pointed at the second buffer they come from there, byte for byte; pointing it back restores the
 // first answer. A backend that cannot address another buffer's pages reports `unsupported`.
 //
+// Then the two ops a K/V cache lives on: rows written (set_rows) through the table land in the other buffer, and flash
+// attention over a paged K/V of two streams (one page each, stream 1 another buffer) equals attention over a contiguous
+// K/V holding the same bytes, for F16 and Q8_0 (whose dequant pass reads through the table too).
+//
 // what this catches: an op that reads a paged source at its contiguous address (a swap that does not reach the
 // kernel), a page offset in the wrong address space (host deltas on Metal), or a row read across a page boundary.
 #include "ggml.h"
@@ -13,7 +17,9 @@
 #include "ggml-backend.h"
 
 #include <cstdio>
+#include <cmath>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 namespace {
@@ -29,6 +35,196 @@ struct gathered {
     std::vector<float> out;
     bool ok = false;
 };
+
+// one graph on the backend: build it over tensors already placed, compute, read `out`
+bool run(ggml_backend_t backend, const std::function<ggml_tensor *(ggml_context *)> & build,
+         const std::function<void()> & fill, std::vector<float> * out) {
+    ggml_init_params gp = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * t = build(ctx);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, t);
+    ggml_backend_buffer_t own = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    bool ok = own != nullptr && ggml_backend_supports_op(backend, t);
+    if (ok) {
+        fill();
+        ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+    }
+    if (ok && out != nullptr) {
+        out->resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, out->data(), 0, ggml_nbytes(t));
+    }
+    if (own != nullptr) {
+        ggml_backend_buffer_free(own);
+    }
+    ggml_free(ctx);
+    return ok;
+}
+
+// a root of `n_stream` pages, one per stream, the last page another buffer's; and the same bytes contiguous
+struct paged_kv {
+    ggml_context * ctx = nullptr;
+    ggml_tensor * root = nullptr;     // paged: page s at its own stream except the last, which is `theirs`
+    ggml_tensor * flat = nullptr;     // the same bytes in place, unpaged
+    ggml_tensor * table = nullptr;
+    ggml_tensor * theirs = nullptr;
+    ggml_backend_buffer_t buf = nullptr, buf_theirs = nullptr;
+    bool ok = false;
+
+    paged_kv(ggml_backend_t backend, ggml_type type, int64_t d, int64_t h, int64_t n, int64_t n_stream) {
+        ggml_init_params params = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ctx   = ggml_init(params);
+        root  = ggml_new_tensor_4d(ctx, type, d, h, n, n_stream);
+        flat  = ggml_new_tensor_4d(ctx, type, d, h, n, n_stream);
+        table = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_stream);
+        buf   = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_context * ctx_theirs = ggml_init(params);
+        theirs     = ggml_new_tensor_3d(ctx_theirs, type, d, h, n);
+        buf_theirs = ggml_backend_alloc_ctx_tensors(ctx_theirs, backend);
+        const uint64_t page = root->nb[3];
+        std::vector<int64_t> entries(n_stream);
+        const size_t root_off   = (const char *) root->data   - (const char *) ggml_backend_buffer_get_base(buf);
+        const size_t theirs_off = (const char *) theirs->data - (const char *) ggml_backend_buffer_get_base(buf_theirs);
+        ok = true;
+        for (int64_t s = 0; s + 1 < n_stream; ++s) {
+            ok = ok && ggml_backend_page_offset(root, buf, root_off + s * page, &entries[s]);
+        }
+        ok = ok && ggml_backend_page_offset(root, buf_theirs, theirs_off, &entries[n_stream - 1]);
+        if (ok) {
+            ggml_set_pages(root, table, page);
+            ggml_backend_tensor_set(table, entries.data(), 0, sizeof(int64_t) * n_stream);
+        }
+    }
+    // the same bytes in both: streams before the last into root and flat, the last into theirs and flat
+    void fill(const std::vector<uint8_t> & bytes) {
+        const size_t page = root->nb[3];
+        const size_t all  = ggml_nbytes(flat);
+        ggml_backend_tensor_set(flat, bytes.data(), 0, all);
+        ggml_backend_tensor_set(root, bytes.data(), 0, all - page);
+        // the root's own last page is poison (NaN in F16 and in a Q8_0 scale): a read that ignores the table fails
+        const std::vector<uint8_t> poison(page, 0xff);
+        ggml_backend_tensor_set(root, poison.data(), all - page, page);
+        ggml_backend_tensor_set(theirs, bytes.data() + all - page, 0, page);
+    }
+};
+
+std::vector<uint8_t> random_bytes(ggml_type type, int64_t n_floats, uint32_t seed) {
+    std::vector<float> f(n_floats);
+    for (int64_t i = 0; i < n_floats; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        f[i] = ((seed >> 8) & 0xffff) / 32768.0f - 1.0f;
+    }
+    std::vector<uint8_t> out(ggml_row_size(type, n_floats));
+    ggml_quantize_chunk(type, f.data(), out.data(), 0, 1, n_floats, nullptr);
+    return out;
+}
+
+// rows written through the table into a page that lives in another buffer land there
+bool set_rows_through_pages(ggml_backend_t backend, ggml_backend_dev_t dev) {
+    const int64_t d = 64, h = 2, n = 16, n_stream = 2;
+    paged_kv kv(backend, GGML_TYPE_F16, d, h, n, n_stream);
+    if (!kv.ok) {
+        std::printf("set_rows: unsupported on %s\n", ggml_backend_dev_name(dev));
+        return true;
+    }
+    std::vector<uint8_t> zeros(ggml_nbytes(kv.flat), 0);
+    kv.fill(zeros);
+    std::vector<float> src(d * h * 3);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = (float) (i % 97) - 48.0f;
+    }
+    const int64_t rows[] = { 3, n + 5, n + 15 }; // stream 0 row 3, stream 1 rows 5 and 15
+    ggml_tensor * x = nullptr, * ids = nullptr;
+    const bool ran = run(backend, [&](ggml_context * ctx) {
+        ggml_tensor * dst = ggml_view_2d(ctx, kv.root, d * h, n * n_stream, kv.root->nb[2], 0);
+        x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d * h, 3);
+        ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 3);
+        return ggml_set_rows(ctx, dst, x, ids);
+    }, [&] {
+        ggml_backend_tensor_set(x, src.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(ids, rows, 0, sizeof(rows));
+    }, nullptr);
+    if (!ran) {
+        std::printf("set_rows: FAILED, %s did not compute it\n", ggml_backend_dev_name(dev));
+        return false;
+    }
+    std::vector<ggml_fp16_t> theirs(d * h * n), own(d * h * n * n_stream);
+    ggml_backend_tensor_get(kv.theirs, theirs.data(), 0, ggml_nbytes(kv.theirs));
+    ggml_backend_tensor_get(kv.root, own.data(), 0, ggml_nbytes(kv.root) / n_stream);
+    bool ok = true;
+    for (int64_t c = 0; c < d * h; ++c) {
+        ok = ok && ggml_fp16_to_fp32(own[3 * d * h + c]) == src[c];
+        ok = ok && ggml_fp16_to_fp32(theirs[5 * d * h + c]) == src[d * h + c];
+        ok = ok && ggml_fp16_to_fp32(theirs[15 * d * h + c]) == src[2 * d * h + c];
+    }
+    std::printf("set_rows: %s, rows written through the table land in their page's buffer\n", ok ? "paged" : "FAILED");
+    return ok;
+}
+
+// flash attention over a paged K/V of two streams equals attention over the same bytes in place
+// n_q queries per stream: a few take the decode (vec) kernel, a prefill's many the matrix kernels and the pad pass
+bool attention_through_pages(ggml_backend_t backend, ggml_backend_dev_t dev, ggml_type type, int64_t n_q_per_stream) {
+    const int64_t d = 128, h_kv = 2, h_q = 4, n_kv = 256, n_stream = 2;
+    paged_kv k(backend, type, d, h_kv, n_kv, n_stream);
+    paged_kv v(backend, type, d, h_kv, n_kv, n_stream);
+    if (!k.ok || !v.ok) {
+        std::printf("attention %s: unsupported on %s\n", ggml_type_name(type), ggml_backend_dev_name(dev));
+        return true;
+    }
+    k.fill(random_bytes(type, d * h_kv * n_kv * n_stream, 7));
+    v.fill(random_bytes(type, d * h_kv * n_kv * n_stream, 11));
+    std::vector<float> qv(d * h_q * n_q_per_stream * n_stream);
+    for (size_t i = 0; i < qv.size(); ++i) {
+        qv[i] = std::sin(0.37f * (float) i);
+    }
+    // a causal-ish mask with a ragged edge: every stream sees a different prefix of its cells
+    const int64_t n_kv_used = 200; // not a multiple of the kernels' chunk, so the pad pass runs too
+    std::vector<ggml_fp16_t> mv(n_kv_used * n_q_per_stream * n_stream);
+    for (int64_t s = 0; s < n_stream; ++s) {
+        for (int64_t i = 0; i < n_q_per_stream; ++i) {
+            for (int64_t j = 0; j < n_kv_used; ++j) {
+                const bool seen = j <= 150 + 20 * s + i;
+                mv[(s * n_q_per_stream + i) * n_kv_used + j] = ggml_fp32_to_fp16(seen ? 0.0f : -INFINITY);
+            }
+        }
+    }
+    auto attend = [&](bool paged, std::vector<float> * out) {
+        ggml_tensor * q = nullptr, * mask = nullptr;
+        return run(backend, [&](ggml_context * ctx) {
+            ggml_tensor * kr = paged ? k.root : k.flat;
+            ggml_tensor * vr = paged ? v.root : v.flat;
+            ggml_tensor * kk = ggml_view_4d(ctx, kr, d, h_kv, n_kv_used, n_stream, kr->nb[1], kr->nb[2], kr->nb[3], 0);
+            ggml_tensor * vv = ggml_view_4d(ctx, vr, d, h_kv, n_kv_used, n_stream, vr->nb[1], vr->nb[2], vr->nb[3], 0);
+            q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, h_q, n_q_per_stream, n_stream);
+            mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_used, n_q_per_stream, 1, n_stream);
+            ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
+            ggml_tensor * kp = ggml_permute(ctx, kk, 0, 2, 1, 3);
+            ggml_tensor * vp = ggml_permute(ctx, vv, 0, 2, 1, 3);
+            ggml_tensor * o  = ggml_flash_attn_ext(ctx, qp, kp, vp, mask, 1.0f / std::sqrt((float) d), 0.0f, 0.0f);
+            return o;
+        }, [&] {
+            ggml_backend_tensor_set(q, qv.data(), 0, ggml_nbytes(q));
+            ggml_backend_tensor_set(mask, mv.data(), 0, ggml_nbytes(mask));
+        }, out);
+    };
+    std::vector<float> a, b;
+    if (!attend(false, &a)) {
+        std::printf("attention %s: could not run the unpaged reference on %s\n", ggml_type_name(type), ggml_backend_dev_name(dev));
+        return false;
+    }
+    if (!attend(true, &b)) {
+        std::printf("attention %s: FAILED, %s did not compute it over a paged K/V\n", ggml_type_name(type), ggml_backend_dev_name(dev));
+        return false;
+    }
+    const bool same = a == b;
+    float worst = 0.0f;
+    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+        worst = std::max(worst, std::fabs(a[i] - b[i]));
+    }
+    std::printf("attention %s, %lld queries per stream: %s, paged vs in place max |diff| %g over %zu outputs\n",
+                ggml_type_name(type), (long long) n_q_per_stream, same ? "paged" : "FAILED", worst, a.size());
+    return same;
+}
 } // namespace
 
 int main() {
@@ -151,6 +347,14 @@ int main() {
     ggml_backend_buffer_free(buf_root);
     ggml_free(ctx_mind);
     ggml_free(ctx_data);
+
+    bool ok = in_place && follows && restored;
+    ok = set_rows_through_pages(backend, dev) && ok;
+    for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        for (int64_t n_q : { 3, 64 }) {
+            ok = attention_through_pages(backend, dev, t, n_q) && ok;
+        }
+    }
     ggml_backend_free(backend);
-    return in_place && follows && restored ? 0 : 1;
+    return ok ? 0 : 1;
 }

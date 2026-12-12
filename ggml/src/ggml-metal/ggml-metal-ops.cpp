@@ -1380,13 +1380,22 @@ int ggml_metal_op_set_rows(ggml_metal_op_t ctx, int idx) {
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
+        /*.page_bytes =*/ 0,
+        /*.view_offs  =*/ 0,
     };
+    // Continuum fork (paged tensors): the destination written through its root's page table
+    const ggml_tensor * paged = ggml_paged_root(op);
+    if (paged != nullptr) {
+        args.page_bytes = paged->page_bytes;
+        args.view_offs  = op->view_src ? op->view_offs : 0;
+    }
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(paged ? paged->pages : op), 4);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
 
@@ -4028,6 +4037,23 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_k = bid_src1;
     ggml_metal_buffer_id bid_v = bid_src2;
 
+    // Continuum fork (paged tensors): K and V read through their roots' page tables until a pass copies them out
+    const ggml_tensor * paged_k = ggml_paged_root(op->src[1]);
+    const ggml_tensor * paged_v = ggml_paged_root(op->src[2]);
+    ggml_metal_kargs_kv_pages pg = {
+        /*.k_page_bytes =*/ paged_k ? paged_k->page_bytes : 0,
+        /*.k_view_offs  =*/ paged_k && op->src[1]->view_src ? op->src[1]->view_offs : 0,
+        /*.v_page_bytes =*/ paged_v ? paged_v->page_bytes : 0,
+        /*.v_view_offs  =*/ paged_v && op->src[2]->view_src ? op->src[2]->view_offs : 0,
+    };
+    const ggml_metal_buffer_id bid_pages_k = paged_k ? ggml_metal_get_buffer_id(paged_k->pages) : bid_src1;
+    const ggml_metal_buffer_id bid_pages_v = paged_v ? ggml_metal_get_buffer_id(paged_v->pages) : bid_src2;
+    auto bind_pages = [&](int at) {
+        ggml_metal_encoder_set_bytes (enc, &pg, sizeof(pg), at);
+        ggml_metal_encoder_set_buffer(enc, bid_pages_k, at + 1);
+        ggml_metal_encoder_set_buffer(enc, bid_pages_v, at + 2);
+    };
+
     uint64_t nb10_attn = nb10;
     uint64_t nb11_attn = nb11;
     uint64_t nb12_attn = nb12;
@@ -4072,6 +4098,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_bytes   (enc, &args_k, sizeof(args_k), 0);
         ggml_metal_encoder_set_buffer  (enc, bid_src1,        1);
         ggml_metal_encoder_set_buffer  (enc, bid_kv_f16, 2);
+        ggml_metal_kargs_kv_pages pg_k = { pg.k_page_bytes, pg.k_view_offs, 0, 0 };
+        ggml_metal_encoder_set_bytes   (enc, &pg_k, sizeof(pg_k), 3);
+        ggml_metal_encoder_set_buffer  (enc, bid_pages_k, 4);
 
         ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks1 + nth - 1)/nth, 1, 1, nth, 1, 1);
 
@@ -4097,6 +4126,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_bytes   (enc, &args_v, sizeof(args_v), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src2,        1);
             ggml_metal_encoder_set_buffer  (enc, bid_v_f16,       2);
+            ggml_metal_kargs_kv_pages pg_v = { pg.v_page_bytes, pg.v_view_offs, 0, 0 };
+            ggml_metal_encoder_set_bytes   (enc, &pg_v, sizeof(pg_v), 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_pages_v, 4);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks2 + nth - 1)/nth, 1, 1, nth, 1, 1);
         }
@@ -4106,6 +4138,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         bid_k = bid_kv_f16;
         bid_v = v_is_view_of_k ? bid_k : bid_v_f16;
+        pg    = {}; // the dequantized copy is contiguous
 
         // contiguous F16 layout of the dequantized K
         nb10_attn = sizeof(ggml_fp16_t);
@@ -4341,6 +4374,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  6);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
+        bind_pages(8);
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -4388,6 +4422,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src3, 3);
             ggml_metal_encoder_set_buffer  (enc, bid_pad,  4);
             ggml_metal_encoder_set_buffer  (enc, pad_gather_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 5);
+            bind_pages(6);
 
             assert(ne12 == ne22);
             assert(ne13 == ne23);
@@ -4500,6 +4535,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  8);
+        bind_pages(9);
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
@@ -4592,6 +4628,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_src3, 3);
             ggml_metal_encoder_set_buffer  (enc, bid_pad,  4);
             ggml_metal_encoder_set_buffer  (enc, pad_gather_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 5);
+            bind_pages(6);
 
             assert(ne12 == ne22);
             assert(ne13 == ne23);
@@ -4713,6 +4750,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, use_sparse ? bid_idx : bid_src0, 8);
         ggml_metal_encoder_set_buffer  (enc, has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 9);
+        bind_pages(10);
 
         const size_t smem = fa_vec_smem(nsg, nqptg);
 

@@ -44,6 +44,9 @@ kernel void kernel_flash_attn_ext_vec(
         device       char * dst,
         device const char * idx,
         device const char * rows,
+        constant ggml_metal_kargs_kv_pages & pg,  // Continuum fork (paged tensors)
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         GGML_VSIMD_ARGS_T(uint)) {
@@ -113,8 +116,8 @@ kernel void kernel_flash_attn_ext_vec(
         const short ikv2 = iq2/(args.ne02/args.ne_12_2);
         const short ikv3 = iq3/(args.ne03/args.ne_12_3);
 
-        k += ikv2*args.nb12 + ikv3*args.nb13;
-        v += ikv2*args.nb22 + ikv3*args.nb23;
+        k = paged_at(k, pg.k_view_offs, (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13, pages_k, pg.k_page_bytes);
+        v = paged_at(v, pg.v_view_offs, (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23, pages_v, pg.v_page_bytes);
     }
 
     // load Q query rows to shared memory

@@ -12,6 +12,8 @@ kernel void kernel_flash_attn_ext_kv_f16(
         constant ggml_metal_kargs_flash_attn_ext_kv_f16 & args,
         device const char * x,
         device       half * x_dst,
+        constant ggml_metal_kargs_kv_pages & pg,  // Continuum fork (paged tensors): x's pages in the k_ fields
+        device const int64_t * pages_x,
         uint gid [[thread_position_in_grid]]) {
     if (gid >= (uint) args.nblocks) {
         return;
@@ -27,7 +29,7 @@ kernel void kernel_flash_attn_ext_kv_f16(
 
     const uint64_t offs = i0*args.nb0 + i1*args.nb1 + i2*args.nb2 + i3*args.nb3;
 
-    device const block_t * src = (device const block_t *) (x + offs);
+    device const block_t * src = (device const block_t *) paged_at(x, pg.k_view_offs, offs, pages_x, pg.k_page_bytes);
     device half4 * dst = (device half4 *) x_dst + (QK/4)*gid;
 
     for (short i = 0; i < QK/16; ++i) {
@@ -207,6 +209,9 @@ kernel void kernel_flash_attn_ext_pad(
         device const char * mask,
         device       char * dst,
         device const int  * rows,
+        constant ggml_metal_kargs_kv_pages & pg,  // Continuum fork (paged tensors)
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -248,10 +253,10 @@ kernel void kernel_flash_attn_ext_pad(
         } else {
             device const char * k_src = FC_flash_attn_ext_pad_has_rows
                 ? k + (int64_t) row*args.nb11 + args.nb12*i2
-                : k + args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3;
+                : paged_at(k, pg.k_view_offs, args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3, pages_k, pg.k_page_bytes);
             device const char * v_src = FC_flash_attn_ext_pad_has_rows
                 ? v + (int64_t) row*args.nb21 + args.nb22*i2
-                : v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
+                : paged_at(v, pg.v_view_offs, args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3, pages_v, pg.v_page_bytes);
 
             for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
                 k_dst[i] = k_src[i];

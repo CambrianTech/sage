@@ -43,6 +43,9 @@ void kernel_flash_attn_ext_impl(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        constant ggml_metal_kargs_kv_pages & pg,  // Continuum fork (paged tensors)
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ggml_vlane  tiisg,
@@ -140,8 +143,8 @@ void kernel_flash_attn_ext_impl(
         const short ikv2 = iq2/(args.ne02/args.ne_12_2);
         const short ikv3 = iq3/(args.ne03/args.ne_12_3);
 
-        k += ikv2*args.nb12 + ikv3*args.nb13;
-        v += ikv2*args.nb22 + ikv3*args.nb23;
+        k = paged_at(k, pg.k_view_offs, (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13, pages_k, pg.k_page_bytes);
+        v = paged_at(v, pg.v_view_offs, (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23, pages_v, pg.v_page_bytes);
     }
 
     // load heads from Q to shared memory
@@ -690,6 +693,9 @@ kernel void kernel_flash_attn_ext(
         device const char * pad,
         device const char * blk,
         device       char * dst,
+        constant ggml_metal_kargs_kv_pages & pg,  // Continuum fork (paged tensors)
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         GGML_VSIMD_ARGS_T(uint)) {
@@ -697,7 +703,7 @@ kernel void kernel_flash_attn_ext(
     const ushort sgitg = tiisg.group;
 
 #define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, pg, pages_k, pages_v, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;

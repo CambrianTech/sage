@@ -444,6 +444,7 @@ kernel void kernel_set_rows_q(
         device const  void * src0,
         device const  void * src1,
         device       float * dst,
+        device const int64_t * pages, // Continuum fork (paged tensors): the destination's page table, or unused
         uint3                tgpig[[threadgroup_position_in_grid]],
         uint                 tiitg[[thread_index_in_threadgroup]],
         uint3                tptg [[threads_per_threadgroup]]) {
@@ -461,7 +462,7 @@ kernel void kernel_set_rows_q(
     const int32_t i10 = i01;
     const TI      i1  = ((const device TI *) ((const device char *) src1 + i10*args.nb10 + i11*args.nb11 + i12*args.nb12))[0];
 
-          device block_q * dst_row = (      device block_q *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
+          device block_q * dst_row = (      device block_q *) paged_at((device char *) dst, args.view_offs, (uint64_t) i1*args.nb1 + i02*args.nb2 + i03*args.nb3, pages, args.page_bytes);
     const device TS      * src_row = (const device TS      *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
     for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {
@@ -475,6 +476,7 @@ kernel void kernel_set_rows_q32(
         device const  void * src0,
         device const  void * src1,
         device       float * dst,
+        device const int64_t * pages, // Continuum fork (paged tensors): the destination's page table, or unused
         uint3                tgpig[[threadgroup_position_in_grid]],
         uint                 tiitg[[thread_index_in_threadgroup]],
         uint3                tptg [[threads_per_threadgroup]]) {
@@ -492,7 +494,7 @@ kernel void kernel_set_rows_q32(
     const int32_t i10 = i01;
     const TI      i1  = ((const device TI *) ((const device char *) src1 + i10*args.nb10 + i11*args.nb11 + i12*args.nb12))[0];
 
-          device block_q * dst_row = (      device block_q *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
+          device block_q * dst_row = (      device block_q *) paged_at((device char *) dst, args.view_offs, (uint64_t) i1*args.nb1 + i02*args.nb2 + i03*args.nb3, pages, args.page_bytes);
     const device TS      * src_row = (const device TS      *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
     for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {
@@ -506,6 +508,7 @@ kernel void kernel_set_rows_f(
         device const  void * src0,
         device const  void * src1,
         device       float * dst,
+        device const int64_t * pages, // Continuum fork (paged tensors): the destination's page table, or unused
         uint3                tgpig[[threadgroup_position_in_grid]],
         uint                 tiitg[[thread_index_in_threadgroup]],
         uint3                tptg [[threads_per_threadgroup]]) {
@@ -523,7 +526,7 @@ kernel void kernel_set_rows_f(
     const int32_t i10 = i01;
     const TI      i1  = ((const device TI *) ((const device char *) src1 + i10*args.nb10 + i11*args.nb11 + i12*args.nb12))[0];
 
-          device TD * dst_row = (      device TD *) ((      device char *) dst  +  i1*args.nb1  + i02*args.nb2  + i03*args.nb3);
+          device TD * dst_row = (      device TD *) paged_at((device char *) dst, args.view_offs, (uint64_t) i1*args.nb1 + i02*args.nb2 + i03*args.nb3, pages, args.page_bytes);
     const device TS * src_row = (const device TS *) ((const device char *) src0 + i01*args.nb01 + i02*args.nb02 + i03*args.nb03);
 
     for (int ind = tiitg%tptg.x; ind < args.nk0; ind += tptg.x) {

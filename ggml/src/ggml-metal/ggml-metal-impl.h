@@ -487,6 +487,15 @@ typedef struct {
     float    logit_softcap;
 } ggml_metal_kargs_flash_attn_ext;
 
+// Continuum fork (paged tensors, ggml_set_pages): K's and V's page tables for the attention kernels (0 page bytes: the
+// source is not paged); the dequant pass reads the k_ fields for the tensor it converts
+typedef struct {
+    uint64_t k_page_bytes;
+    uint64_t k_view_offs;
+    uint64_t v_page_bytes;
+    uint64_t v_view_offs;
+} ggml_metal_kargs_kv_pages;
+
 typedef struct {
     int32_t  ne01;
     int32_t  ne02;
@@ -1243,6 +1252,8 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
+    uint64_t page_bytes; // Continuum fork (paged tensors): 0 when the destination is not paged
+    uint64_t view_offs;  // the destination's offset in its paged root
 } ggml_metal_kargs_set_rows;
 
 typedef struct {
