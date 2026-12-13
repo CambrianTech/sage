@@ -248,6 +248,12 @@ extern "C" {
     // mind's pages, never at a swap), and no submitted work reads a buffer it ends. A backend whose memory is never pinned
     // resident for its device (the CPU's, CUDA's) has nothing to change.
     GGML_API void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident);
+    // Continuum fork (paged tensors): `size` bytes of address space on `buft` and no memory, for tensors read only through
+    // page tables (ggml_set_pages): nothing allocated, resident or cleared, and any host access to its bytes aborts.
+    // NULL where the backend reads no page tables (it has nothing such a tensor could be read through).
+    GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_reserved(ggml_backend_buffer_type_t buft, size_t size);
+    // whether `buft`'s backend reserves (above), asked before anything is allocated
+    GGML_API bool ggml_backend_buft_reserves(ggml_backend_buffer_type_t buft);
     // Continuum fork (UNIFIED-PAGING.md, "The pager"): the bytes `dev` has allocated now, resident or not, including past
     // its recommended working set (ggml_backend_dev_memory's free stops at 0 there). False where the backend does not say.
     GGML_API bool ggml_backend_dev_allocated(ggml_backend_dev_t dev, size_t * allocated);

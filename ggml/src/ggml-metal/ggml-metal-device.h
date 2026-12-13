@@ -386,6 +386,10 @@ typedef struct ggml_metal_buffer * ggml_metal_buffer_t;
 
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared);
 ggml_metal_buffer_t ggml_metal_buffer_map (ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size);
+// Continuum fork (paged tensors): `size` bytes of address space and no memory: no Metal buffer, never resident, never
+// counted as allocated. Its tensors are paged roots, read only through their page tables (paged_at); binding one is the
+// nil buffer the device reports (ggml_metal_buffer_get_id), and a host access faults.
+ggml_metal_buffer_t ggml_metal_buffer_reserve(ggml_metal_device_t dev, size_t size);
 
 void   ggml_metal_buffer_free     (ggml_metal_buffer_t buf);
 void   ggml_metal_buffer_set_resident(ggml_metal_buffer_t buf, bool resident); // Continuum fork (UNIFIED-PAGING.md)

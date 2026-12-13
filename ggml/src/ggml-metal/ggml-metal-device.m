@@ -11,6 +11,7 @@
 #include <Foundation/Foundation.h>
 
 #include <Metal/Metal.h>
+#include <sys/mman.h>
 
 #include <stdatomic.h>
 
@@ -2291,6 +2292,7 @@ struct ggml_metal_buffer {
     // note: cannot use explicitly "id<MTLResidencySet>" here because it is not available on certain OSes
     id rset;
     bool rset_ended; // Continuum fork: its residency ended while the buffer is kept (ggml_metal_buffer_set_resident)
+    bool reserved;   // Continuum fork: address space only (ggml_metal_buffer_reserve)
 
     // pointers to global device
     ggml_metal_device_t dev;
@@ -2552,6 +2554,26 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     return res;
 }
 
+// Continuum fork (paged tensors): address space and no memory, for paged roots (the header says why)
+ggml_metal_buffer_t ggml_metal_buffer_reserve(ggml_metal_device_t dev, size_t size) {
+    void * at = mmap(NULL, size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (at == MAP_FAILED) {
+        GGML_LOG_ERROR("%s: could not reserve %zu bytes of address space\n", __func__, size);
+        return NULL;
+    }
+    ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
+    res->all_data   = at;
+    res->all_size   = size;
+    res->is_shared  = true;
+    res->owned      = false;
+    res->n_buffers  = 0;
+    res->rset       = nil;
+    res->rset_ended = true; // never in the device's residency sets
+    res->reserved   = true;
+    res->dev        = dev;
+    return res;
+}
+
 // Continuum fork (UNIFIED-PAGING.md): a kept buffer nothing reads now (a parked mind's pages) ends its residency, so the
 // OS may page its memory out (to her file, where it maps one); requesting it again makes it resident before it is read.
 // The caller has fenced every read of it before ending.
@@ -2592,6 +2614,9 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
 
     if (buf->is_shared && buf->owned) {
         vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)buf->all_data, buf->all_size);
+    }
+    if (buf->reserved) {
+        munmap(buf->all_data, buf->all_size);
     }
 
     free(buf);

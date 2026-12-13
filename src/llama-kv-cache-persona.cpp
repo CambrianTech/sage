@@ -397,6 +397,9 @@ void llama_kv_cache::persona_commit_load(llama_seq_id seq_id, llama_persona_slot
             });
         }
     }
+    if (!viewed && persona_paged()) { // copied into the stream's scratch: the pages they landed in, wrapped before it reads them
+        persona_reach(*persona_viewed[s], 0, (kv.cells.used_max_p1() + persona_pages.rows - 1) / persona_pages.rows);
+    }
     // the stream now holds her rows exactly: until a write cuts them, her next save copies only outside them, and
     // they stay hers in it after she leaves until another mind's rows overwrite them
     if (!viewed && kv.rows_id == 0) {

@@ -229,8 +229,12 @@ public:
     // of a stream, so binding a mind to a stream rewrites that stream's entries and every op reads her storage in place;
     // her storage is wrapped for the device a page at a time, as her rows reach it
     bool persona_paged() const;
+    bool persona_pages_plan(const std::vector<ggml_backend_buffer_type_t> & bufts); // whether it pages: before K and V are allocated
+    ggml_backend_buffer_t persona_alloc(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft);
     void persona_pages_init();
-    void persona_point_pages(uint32_t s, llama_kv_storage * storage);
+    void persona_point_pages(uint32_t s, llama_kv_storage & storage);
+    static void * persona_scratch_memory(size_t bytes);
+    llama_kv_storage persona_scratch_storage(void * base, size_t bytes) const; // llama-persona-storage.cpp
     void persona_reach(llama_kv_storage & storage, uint32_t from, uint32_t to);
     void persona_reach_written(const slot_info & sinfo);
     void persona_clear_reached(llama_kv_storage & storage);
@@ -429,14 +433,20 @@ private:
     llama_memory_bufs ctxs_bufs;
     std::vector<llama_persona_memory> persona_own;        // per layer K then V: the stream's own memory, before its first view
     std::vector<llama_kv_storage *> persona_viewed; // per stream: the mind's storage it views now, or nullptr
+    struct persona_scratch_free { void operator()(void * memory) const; };
     struct {
+        bool                                 planned = false; // decided before the roots are allocated (persona_pages_plan)
         std::vector<ggml_context_ptr>        ctxs;
         std::vector<ggml_backend_buffer_ptr> bufs;
+        std::vector<ggml_backend_buffer_ptr> roots;        // the layers' K and V: address space only (ggml_backend_buft_alloc_reserved)
         std::vector<ggml_tensor *>           k, v;         // per layer: the page tables (I64, [stream * n_stream + page])
-        std::vector<ggml_tensor *>           own_k, own_v; // [layer * n_stream + stream]: each stream's own memory, unpaged
         uint32_t                             rows = 0;     // cells per page
         uint32_t                             n_stream = 0; // pages per stream
         ggml_backend_buffer_ptr              zero;         // the page a bound mind's unreached pages read: zeros
+        // per stream: what it views while no mind is bound (a request no mind owns, a warmup), storage like hers over
+        // anonymous memory, reached a page at a time; it takes only the pages its rows reach
+        std::vector<std::unique_ptr<void, persona_scratch_free>> scratch_memory;
+        std::vector<llama_kv_storage>        scratch;
     } persona_pages;
     const llama_persona_copier * persona_copier = nullptr; // how her rows move without storage of her own (the context's)
     std::vector<llama_persona_kept> persona_kept;

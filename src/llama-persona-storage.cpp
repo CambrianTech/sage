@@ -7,6 +7,7 @@
 #include "llama-kv-cache.h"
 #include "llama-persona-view.h"
 
+#include <stdexcept>
 #include <utility>
 
 // A stream views a mind's storage at any stream count: at one, the layer tensors are pointed at her storage; at more,
@@ -89,8 +90,12 @@ llama_kv_storage split(llama_persona_tensors && built) {
 }
 } // namespace
 
-// Stream `s` views her storage (`nullptr`: its own memory again). Nothing changes hands: her storage is hers for life.
+// Stream `s` views her storage (`nullptr`: its own memory again; paged: its scratch). Nothing changes hands: her storage
+// is hers for life.
 void llama_kv_cache::persona_view(uint32_t s, llama_kv_storage * storage) {
+    if (persona_paged() && storage == nullptr) {
+        storage = &persona_pages.scratch[s]; // a paged stream's own cells are not memory: it views its scratch
+    }
     if (storage != nullptr) {
         storage->set_resident(true); // a step reads her from here; the KV pager brings her in ahead, so this is its miss
     }
@@ -98,7 +103,7 @@ void llama_kv_cache::persona_view(uint32_t s, llama_kv_storage * storage) {
         // a swap rewrites table entries and nothing else: her pages stay resident when she parks, so binding her again
         // moves no memory (ending and requesting residency at every swap re-wired 2-3.5 GB per bind, 23-29 ms p50 on
         // the M5's large minds, 2026-12-12 15:32Z); whose memory leaves is the memory owner's decision, never the swap's
-        persona_point_pages(s, storage);
+        persona_point_pages(s, *storage);
     } else {
         GGML_ASSERT(s == 0);
         const std::vector<ggml_tensor *> own = persona_tensors();
@@ -131,19 +136,9 @@ void llama_kv_cache::persona_view(uint32_t s, llama_kv_storage * storage) {
 // A clear of the data zeroes what the stream views. While that is a mind's storage, the stream's own memory is not
 // what it reads, so the upstream clear of its own buffers would miss her and is skipped.
 bool llama_kv_cache::persona_clear_view() {
-    if (persona_paged()) { // every stream reads through its pages: its own memory, or the pages of hers it reached
+    if (persona_paged()) { // every stream reads through its pages: of the mind bound to it, or of its scratch
         for (uint32_t s = 0; s < n_stream; ++s) {
-            if (persona_viewed[s] != nullptr) {
-                persona_clear_reached(*persona_viewed[s]);
-                continue;
-            }
-            for (size_t i = 0; i < layers.size(); ++i) {
-                for (ggml_tensor * t : { persona_stream_k(i, s), persona_stream_v(i, s) }) {
-                    if (t != nullptr) {
-                        ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
-                    }
-                }
-            }
+            persona_clear_reached(*persona_viewed[s]);
         }
         return true;
     }
@@ -188,6 +183,17 @@ llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks &
     return attached;
 }
 
+
+// A stream's scratch (paged): storage like a mind's over `base..base+bytes` (anonymous memory the cache owns), viewed a
+// page at a time as its rows reach each page.
+llama_kv_storage llama_kv_cache::persona_scratch_storage(void * base, size_t bytes) const {
+    llama_persona_tensors built;
+    const storage_shape shape(persona_slot_tensors(), false, 0);
+    if (llama_persona_view::attach(shape.t, base, bytes, llama_persona_view::viewing::by_page, built) != llama_persona_move::done) {
+        throw std::runtime_error("failed to build a K/V stream's scratch");
+    }
+    return split(std::move(built));
+}
 
 // A storage dropped while a stream views it points that stream back at its own memory first, and a cache destroyed
 // while viewing a storage lets go of it: neither side can hold a pointer the other has freed. A storage moves only
@@ -238,8 +244,14 @@ llama_kv_storage::~llama_kv_storage() {
 
 llama_kv_cache::~llama_kv_cache() {
     for (uint32_t s = 0; s < persona_viewed.size(); ++s) {
-        if (persona_viewed[s] != nullptr) {
-            persona_view(s, nullptr);
+        if (persona_viewed[s] == nullptr) {
+            continue;
         }
+        if (persona_paged()) { // nothing steps again: let go of what each stream views, its scratch included
+            persona_viewed[s]->viewer = nullptr;
+            persona_viewed[s] = nullptr;
+            continue;
+        }
+        persona_view(s, nullptr);
     }
 }

@@ -11,12 +11,18 @@
 // ever read. A swap only rewrites table entries: a parked mind's pages stay resident until the memory owner ends their
 // residency (llama_persona_set_resident, UNIFIED-PAGING.md "The pager"), and a bind (persona_view) requests it again if it had not.
 //
+// The paged roots (each layer's K and V) hold no memory: ops read them through their tables alone (paged_at), so they
+// are address space (ggml_backend_buft_alloc_reserved), never allocated, cleared or resident. A stream no mind is bound
+// to views its scratch: storage like hers over anonymous memory, reached a page at a time, so a request no mind owns
+// takes only the pages it writes (the stream's own full-window cells took 7.6 GB of the M5's working set, 2026-12-13).
+//
 // Kept beside llama-kv-cache.cpp so upstream's cache merges without touching it.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <numeric> // std::gcd
 #include <stdexcept>
@@ -30,14 +36,6 @@ bool llama_kv_cache::persona_paged() const {
 }
 
 namespace {
-// an unpaged tensor over `root`'s stream `s`: the stream's own memory, for the ops that do not read a page table
-ggml_tensor * own_page(ggml_context * ctx, const ggml_tensor * root, uint32_t s) {
-    ggml_tensor * t = ggml_new_tensor_2d(ctx, root->type, root->ne[0], root->ne[1]);
-    t->data   = static_cast<char *>(root->data) + s * root->nb[2];
-    t->buffer = root->buffer;
-    return t;
-}
-
 size_t offset_in(ggml_backend_buffer_t buf, const void * at) {
     return static_cast<const char *>(at) - static_cast<const char *>(ggml_backend_buffer_get_base(buf));
 }
@@ -60,16 +58,69 @@ uint32_t page_rows_of(uint32_t kv_size) {
 }
 } // namespace
 
+// Paged where every layer's buffer type reserves address space (its backend reads page tables), V is not transposed,
+// the streams are not one pool, and a stream divides into pages of whole attention tiles. A measuring cache (no_alloc)
+// keeps upstream's buffers, so its measure is an upper bound.
+bool llama_kv_cache::persona_pages_plan(const std::vector<ggml_backend_buffer_type_t> & bufts) {
+    if (persona_pool() || v_trans || ctxs_bufs.no_alloc || bufts.empty()) {
+        return false;
+    }
+    if (page_rows_of(get_size()) % 64 != 0) {
+        LLAMA_LOG_INFO("%s: %u cells per stream divide into no pages of whole attention tiles: streams move by copy\n", __func__, get_size());
+        return false;
+    }
+    for (ggml_backend_buffer_type_t buft : bufts) {
+        if (!ggml_backend_buft_reserves(buft)) {
+            LLAMA_LOG_INFO("%s: %s reads no page tables: streams move by copy\n", __func__, ggml_backend_buft_name(buft));
+            return false;
+        }
+    }
+    return true;
+}
+
+// The layers' K and V on `buft`: address space only where the cache pages (no byte is allocated, cleared or resident),
+// upstream's cleared buffer elsewhere.
+ggml_backend_buffer_t llama_kv_cache::persona_alloc(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft) {
+    if (!persona_pages.planned) {
+        return ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+    }
+    const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_reserved(buft, size);
+    if (buf == nullptr) {
+        throw std::runtime_error("failed to reserve address space for the paged K/V");
+    }
+    persona_pages.roots.emplace_back(buf);
+    LLAMA_LOG_INFO("%s: %10s K/V: %.2f MiB of address space, no memory (paged: read through page tables)\n", __func__,
+                   ggml_backend_buft_name(buft), size / 1024.0 / 1024.0);
+    ggml_tallocr talloc = ggml_tallocr_new(buf);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        if (t->view_src == nullptr && ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("failed to place the paged K/V in its address space");
+        }
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        if (t->view_src != nullptr && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("failed to view the paged K/V");
+        }
+    }
+    persona_pages.ctxs.emplace_back(std::move(ctx));
+    return buf;
+}
+
+void llama_kv_cache::persona_scratch_free::operator()(void * memory) const {
+#if defined(_WIN32)
+    _aligned_free(memory);
+#else
+    std::free(memory);
+#endif
+}
+
 void llama_kv_cache::persona_pages_init() {
     persona_viewed.assign(n_stream, nullptr);
-    if (persona_pool() || v_trans) {
+    if (!persona_pages.planned) {
         return;
     }
     const uint32_t rows = page_rows_of(get_size());
-    if (rows % 64 != 0) {
-        LLAMA_LOG_INFO("%s: %u cells per stream divide into no pages of whole attention tiles: streams move by copy\n", __func__, get_size());
-        return;
-    }
     persona_pages.rows     = rows;
     persona_pages.n_stream = get_size() / rows;
     const uint32_t n_pages = n_stream * persona_pages.n_stream;
@@ -88,25 +139,15 @@ void llama_kv_cache::persona_pages_init() {
         ctx_of.emplace(buft, ctx);
         return ctx;
     };
-    // the streams' own memory as unpaged aliases of memory the cache already holds: a context of their own, never allocated
-    ggml_init_params alias_params = { /*.mem_size =*/ 2 * layers.size() * n_stream * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
-    ggml_context * aliases = ggml_init(alias_params);
-    persona_pages.ctxs.emplace_back(aliases);
     persona_pages.k.assign(layers.size(), nullptr);
     persona_pages.v.assign(layers.size(), nullptr);
-    persona_pages.own_k.assign(layers.size() * n_stream, nullptr);
-    persona_pages.own_v.assign(layers.size() * n_stream, nullptr);
     size_t largest = 0;
     for (size_t i = 0; i < layers.size(); ++i) {
-        for (auto [root, table, own] : { std::tuple { layers[i].k, &persona_pages.k[i], &persona_pages.own_k },
-                                         std::tuple { layers[i].v, &persona_pages.v[i], &persona_pages.own_v } }) {
+        for (auto [root, table] : { std::pair { layers[i].k, &persona_pages.k[i] }, std::pair { layers[i].v, &persona_pages.v[i] } }) {
             if (root == nullptr) {
                 continue;
             }
             *table = ggml_new_tensor_1d(ctx_for(root), GGML_TYPE_I64, n_pages);
-            for (uint32_t s = 0; s < n_stream; ++s) {
-                (*own)[i * n_stream + s] = own_page(aliases, root, s);
-            }
             largest = std::max<size_t>(largest, rows * root->nb[1]);
         }
     }
@@ -116,16 +157,6 @@ void llama_kv_cache::persona_pages_init() {
             throw std::runtime_error("failed to allocate the K/V page tables");
         }
         persona_pages.bufs.emplace_back(buf);
-    }
-    for (size_t i = 0; i < layers.size(); ++i) {
-        for (auto [root, table] : { std::pair { layers[i].k, persona_pages.k[i] }, std::pair { layers[i].v, persona_pages.v[i] } }) {
-            int64_t entry = 0;
-            if (root != nullptr && !ggml_backend_page_offset(table, root->buffer, offset_in(root->buffer, root->data), &entry)) {
-                LLAMA_LOG_INFO("%s: %s addresses no page table: streams move by copy\n", __func__, ggml_backend_buffer_name(root->buffer));
-                persona_pages = {};
-                return;
-            }
-        }
     }
     // the zero page: what a bound mind's pages she has not reached read (only ever masked rows)
     const ggml_tensor * first = layers.front().k ? layers.front().k : layers.front().v;
@@ -141,9 +172,34 @@ void llama_kv_cache::persona_pages_init() {
             }
         }
     }
+    // each stream's scratch, then every stream viewing it until a mind is bound
+    const size_t bytes = persona_storage_bytes();
+    persona_pages.scratch.reserve(n_stream); // a viewed storage never moves
     for (uint32_t s = 0; s < n_stream; ++s) {
-        persona_point_pages(s, nullptr);
+        persona_pages.scratch_memory.emplace_back(persona_scratch_memory(bytes));
+        persona_pages.scratch.push_back(persona_scratch_storage(persona_pages.scratch_memory.back().get(), bytes));
     }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        persona_view(s, nullptr);
+    }
+}
+
+// Anonymous memory for a scratch: the OS backs a page only when it is first touched, so the stream's window costs only
+// the pages its rows reach. Aligned for the device to wrap a page of it in place (Metal: 16 KiB pages).
+void * llama_kv_cache::persona_scratch_memory(size_t bytes) {
+    constexpr size_t align = 65536;
+    void * memory = nullptr;
+#if defined(_WIN32)
+    memory = _aligned_malloc(bytes, align);
+#else
+    if (posix_memalign(&memory, align, bytes) != 0) {
+        memory = nullptr;
+    }
+#endif
+    if (memory == nullptr) {
+        throw std::runtime_error("failed to reserve a K/V stream's scratch");
+    }
+    return memory;
 }
 
 // Her pages `[from, to)` (runs of `rows` cells of every layer's K and V) wrapped for the device where not yet, and, when
@@ -196,26 +252,22 @@ void llama_kv_cache::persona_reach_written(const slot_info & sinfo) {
     }
 }
 
-// Stream `s`'s entries in every layer's K and V placed at her storage's pages (a page she has not reached: the zero
-// page), or (`nullptr`) back at the stream's own memory. Her pages are resident while she is bound and only then.
-void llama_kv_cache::persona_point_pages(uint32_t s, llama_kv_storage * storage) {
+// Stream `s`'s entries in every layer's K and V placed at the pages of `storage` (a mind's, or the stream's scratch); a
+// page it has not reached reads the zero page.
+void llama_kv_cache::persona_point_pages(uint32_t s, llama_kv_storage & storage) {
     const uint32_t n = persona_pages.n_stream;
     std::vector<int64_t> entries(n);
     for (size_t i = 0; i < layers.size(); ++i) {
-        for (auto [root, table, own, hers, at] : {
-                 std::tuple { layers[i].k, persona_pages.k[i], persona_pages.own_k[i * n_stream + s], storage ? storage->k[i] : nullptr, size_t(2 * i) },
-                 std::tuple { layers[i].v, persona_pages.v[i], persona_pages.own_v[i * n_stream + s], storage ? storage->v[i] : nullptr, size_t(2 * i + 1) } }) {
+        for (auto [root, table, hers, at] : {
+                 std::tuple { layers[i].k, persona_pages.k[i], storage.k[i], size_t(2 * i) },
+                 std::tuple { layers[i].v, persona_pages.v[i], storage.v[i], size_t(2 * i + 1) } }) {
             if (root == nullptr) {
                 continue;
             }
             const size_t bytes = size_t(persona_pages.rows) * root->nb[1];
             for (uint32_t p = 0; p < n; ++p) {
-                if (storage == nullptr) {
-                    entries[p] = page_entry(table, root->buffer, static_cast<const char *>(own->data) + p * bytes);
-                    continue;
-                }
                 GGML_ASSERT(ggml_nbytes(hers) == root->nb[2] && "her storage is one stream's cells");
-                const ggml_backend_buffer_t page = storage->pages.empty() ? nullptr : storage->pages[at * n + p].get();
+                const ggml_backend_buffer_t page = storage.pages.empty() ? nullptr : storage.pages[at * n + p].get();
                 entries[p] = page != nullptr ? page_entry(table, page, static_cast<const char *>(hers->data) + p * bytes)
                                              : page_entry(table, persona_pages.zero.get(), ggml_backend_buffer_get_base(persona_pages.zero.get()));
             }
@@ -243,7 +295,7 @@ ggml_tensor * llama_kv_cache::persona_stream_k(size_t i, uint32_t s) const {
     if (!persona_paged()) {
         return layers[i].k_stream[s];
     }
-    return persona_viewed[s] != nullptr ? persona_viewed[s]->k[i] : persona_pages.own_k[i * n_stream + s];
+    return persona_viewed[s]->k[i]; // paged: a mind's storage or the stream's scratch, never nothing
 }
 
 ggml_tensor * llama_kv_cache::persona_stream_v(size_t i, uint32_t s) const {
@@ -253,5 +305,5 @@ ggml_tensor * llama_kv_cache::persona_stream_v(size_t i, uint32_t s) const {
     if (!persona_paged()) {
         return layers[i].v_stream[s];
     }
-    return persona_viewed[s] != nullptr ? persona_viewed[s]->v[i] : persona_pages.own_v[i * n_stream + s];
+    return persona_viewed[s]->v[i];
 }

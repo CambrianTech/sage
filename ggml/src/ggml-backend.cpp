@@ -3985,6 +3985,24 @@ void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident) 
     }
 }
 
+// Continuum fork (paged tensors)
+using ggml_backend_buft_alloc_reserved_t = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t);
+
+static ggml_backend_buft_alloc_reserved_t ggml_backend_buft_reserver(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg ? (ggml_backend_buft_alloc_reserved_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_alloc_reserved") : nullptr;
+}
+
+ggml_backend_buffer_t ggml_backend_buft_alloc_reserved(ggml_backend_buffer_type_t buft, size_t size) {
+    const ggml_backend_buft_alloc_reserved_t fn = ggml_backend_buft_reserver(buft);
+    return fn != nullptr ? fn(buft, size) : nullptr;
+}
+
+bool ggml_backend_buft_reserves(ggml_backend_buffer_type_t buft) {
+    return ggml_backend_buft_reserver(buft) != nullptr;
+}
+
 // Continuum fork (SHARED-RESOURCES.md, "A need bubbles up")
 bool ggml_backend_failed(ggml_backend_t backend) {
     ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;

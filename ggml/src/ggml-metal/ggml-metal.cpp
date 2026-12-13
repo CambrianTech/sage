@@ -1022,6 +1022,62 @@ static void ggml_backend_metal_buffer_set_resident(ggml_backend_buffer_t buf, bo
     }
 }
 
+// Continuum fork (paged tensors): a reserved buffer (ggml_metal_buffer_reserve) is address space for paged roots and
+// holds no memory: the ops read its tensors through their page tables, and any host access to its bytes is a defect.
+static void ggml_backend_metal_buffer_reserved_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_metal_buffer_free((ggml_metal_buffer_t) buffer->context);
+}
+
+static void * ggml_backend_metal_buffer_reserved_get_base(ggml_backend_buffer_t buffer) {
+    return ggml_metal_buffer_get_base((ggml_metal_buffer_t) buffer->context);
+}
+
+[[noreturn]] static void ggml_backend_metal_buffer_reserved_touched(const char * how) {
+    GGML_ABORT("%s of a reserved buffer: a paged root holds no memory, its pages are read through its table", how);
+}
+
+static void ggml_backend_metal_buffer_reserved_memset_tensor(ggml_backend_buffer_t, ggml_tensor *, uint8_t, size_t, size_t) {
+    ggml_backend_metal_buffer_reserved_touched("memset");
+}
+
+static void ggml_backend_metal_buffer_reserved_set_tensor(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) {
+    ggml_backend_metal_buffer_reserved_touched("a write");
+}
+
+static void ggml_backend_metal_buffer_reserved_get_tensor(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t) {
+    ggml_backend_metal_buffer_reserved_touched("a read");
+}
+
+static bool ggml_backend_metal_buffer_reserved_cpy_tensor(ggml_backend_buffer_t, const ggml_tensor *, ggml_tensor *) {
+    ggml_backend_metal_buffer_reserved_touched("a copy");
+}
+
+static void ggml_backend_metal_buffer_reserved_clear(ggml_backend_buffer_t, uint8_t) {
+    ggml_backend_metal_buffer_reserved_touched("a clear");
+}
+
+static ggml_backend_buffer_i ggml_backend_metal_buffer_reserved_i = {
+    /* .free_buffer   = */ ggml_backend_metal_buffer_reserved_free_buffer,
+    /* .get_base      = */ ggml_backend_metal_buffer_reserved_get_base,
+    /* .init_tensor   = */ NULL,
+    /* .memset_tensor = */ ggml_backend_metal_buffer_reserved_memset_tensor,
+    /* .set_tensor    = */ ggml_backend_metal_buffer_reserved_set_tensor,
+    /* .get_tensor    = */ ggml_backend_metal_buffer_reserved_get_tensor,
+    /* .set_tensor_2d = */ NULL,
+    /* .get_tensor_2d = */ NULL,
+    /* .cpy_tensor    = */ ggml_backend_metal_buffer_reserved_cpy_tensor,
+    /* .clear         = */ ggml_backend_metal_buffer_reserved_clear,
+    /* .reset         = */ NULL,
+    /* .set_tensor_n  = */ NULL,
+    /* .get_tensor_n  = */ NULL,
+    /* .cpy_tensor_n  = */ NULL,
+};
+
+static ggml_backend_buffer_t ggml_backend_metal_buft_alloc_reserved(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_metal_buffer_t res = ggml_metal_buffer_reserve((ggml_metal_device_t) buft->device->context, size);
+    return res == NULL ? NULL : ggml_backend_buffer_init(buft, ggml_backend_metal_buffer_reserved_i, res, size);
+}
+
 // Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): whether a compute failed (ggml_backend_failed)
 static bool ggml_backend_metal_failed(ggml_backend_t backend) {
     return ggml_backend_is_metal(backend) && ggml_metal_failed((ggml_metal_t) backend->context);
@@ -1118,6 +1174,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_page_offset") == 0) { // Continuum fork (paged tensors): the same delta, relative to the page table
         return (void *)ggml_backend_metal_moe_gather_entry;
+    }
+    if (strcmp(name, "ggml_backend_buft_alloc_reserved") == 0) { // Continuum fork (paged tensors)
+        return (void *)ggml_backend_metal_buft_alloc_reserved;
     }
     if (strcmp(name, "ggml_backend_buffer_set_resident") == 0) {
         return (void *)ggml_backend_metal_buffer_set_resident;
