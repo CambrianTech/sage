@@ -4013,14 +4013,14 @@ bool ggml_backend_dev_allocated(ggml_backend_dev_t dev, size_t * allocated) {
 }
 
 // Continuum fork (paged tensors)
-bool ggml_backend_page_offset(const struct ggml_tensor * root, ggml_backend_buffer_t buf, size_t off, int64_t * out) {
-    if (root == nullptr || root->buffer == nullptr || buf == nullptr || out == nullptr) {
+bool ggml_backend_page_offset(const struct ggml_tensor * table, ggml_backend_buffer_t buf, size_t off, int64_t * out) {
+    if (table == nullptr || table->buffer == nullptr || buf == nullptr || out == nullptr) {
         return false;
     }
     // a backend whose ops read page tables says how it addresses a page (Metal: GPU virtual addresses, which host deltas
     // are not, even on unified memory); any other backend pages nothing (the CPU's ops and CUDA's do not read tables yet)
-    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(root->buffer));
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(table->buffer));
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
     auto fn = reg ? (ggml_backend_moe_gather_entry_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_page_offset") : nullptr;
-    return fn != nullptr && fn(root, buf, off, out);
+    return fn != nullptr && fn(table, buf, off, out);
 }

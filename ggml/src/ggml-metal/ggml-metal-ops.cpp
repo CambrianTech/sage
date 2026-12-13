@@ -31,6 +31,13 @@ static ggml_metal_buffer_id ggml_metal_get_buffer_id(const ggml_tensor * t) {
     return ggml_metal_buffer_get_id(ctx, t);
 }
 
+// Continuum fork (paged tensors): what a source slot binds for `t`. A paged tensor is read through its page table alone
+// (paged_at: the table is the pages' anchor), so its slot binds the table and its root's own memory is never bound.
+static ggml_metal_buffer_id ggml_metal_get_source_id(const ggml_tensor * t) {
+    const ggml_tensor * paged = t ? ggml_paged_root(t) : nullptr;
+    return ggml_metal_get_buffer_id(paged ? paged->pages : t);
+}
+
 struct ggml_metal_op {
     ggml_metal_op(
         ggml_metal_device_t dev,
@@ -1321,7 +1328,7 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_source_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(paged ? paged->pages : op->src[0]), 4);
@@ -1394,7 +1401,7 @@ int ggml_metal_op_set_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_source_id(op),         3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(paged ? paged->pages : op), 4);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
@@ -1500,7 +1507,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     }
 
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k),  2);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(paged ? paged->pages : k), 2);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
@@ -4008,8 +4015,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(ne01 < 65536);
 
     ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
-    ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
-    ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
+    ggml_metal_buffer_id bid_src1 = ggml_metal_get_source_id(op->src[1]);
+    ggml_metal_buffer_id bid_src2 = ggml_metal_get_source_id(op->src[2]);
     ggml_metal_buffer_id bid_src3 = has_mask  ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
     ggml_metal_buffer_id bid_src4 = has_sinks ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
 
@@ -5295,8 +5302,8 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(q), 1);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(k), 2);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(v), 3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_source_id(k), 2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_source_id(v), 3);
         ggml_metal_encoder_set_buffer  (enc, mask ? ggml_metal_get_buffer_id(mask) : ggml_metal_get_buffer_id(q), 4);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(d), 5);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 6);

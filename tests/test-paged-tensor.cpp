@@ -117,7 +117,7 @@ struct paged_kv {
             const std::pair<bool, int64_t> where = slot(p);
             const bool other = where.first;
             const int64_t at = where.second;
-            ok = ok && ggml_backend_page_offset(root, other ? buf_theirs : buf, (other ? theirs_off : root_off) + at * page, &entries[p]);
+            ok = ok && ggml_backend_page_offset(table, other ? buf_theirs : buf, (other ? theirs_off : root_off) + at * page, &entries[p]);
         }
         if (ok) {
             ggml_set_pages(root, table, page);
@@ -369,12 +369,12 @@ int main() {
     const size_t root_off = (const char *) root->data - (const char *) ggml_backend_buffer_get_base(buf_root);
     const size_t mind_off = (const char *) mind->data - (const char *) ggml_backend_buffer_get_base(buf_mind);
     for (int64_t p = 0; p < n_page; ++p) {
-        if (!ggml_backend_page_offset(root, buf_root, root_off + p * page_bytes, &own[p])) {
+        if (!ggml_backend_page_offset(table, buf_root, root_off + p * page_bytes, &own[p])) {
             std::printf("unsupported: %s cannot address a page table\n", ggml_backend_dev_name(dev));
             return 0;
         }
     }
-    if (!ggml_backend_page_offset(root, buf_mind, mind_off, &hers)) {
+    if (!ggml_backend_page_offset(table, buf_mind, mind_off, &hers)) {
         std::printf("unsupported: %s cannot address another buffer's pages\n", ggml_backend_dev_name(dev));
         return 0;
     }

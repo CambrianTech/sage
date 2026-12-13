@@ -1377,8 +1377,9 @@ extern "C" {
     // (and experts beyond as->ne[2] — open expert populations) are consumed
     // zero-copy. Backends that do not implement the gather MUST reject the op in
     // supports_op (design: docs/serving/MOE-GATHER-MULMATID.md, continuum #23).
-    // Continuum fork (paged tensors): `t`'s bytes become pages of `page_bytes`, page p at t->data + table[p], where
-    // `table` is an I64 tensor of n pages on t's backend (its entries are backend addresses: ggml_backend_page_offset).
+    // Continuum fork (paged tensors): `t`'s bytes become pages of `page_bytes`, page p at table->data + table[p], where
+    // `table` is an I64 tensor of n pages on t's backend (its entries are backend addresses: ggml_backend_page_offset),
+    // so ops read `t` through the table alone and never at t->data.
     // A view of `t` reads through the same table. Backends that cannot read a paged source reject the op in supports_op.
     GGML_API void ggml_set_pages(struct ggml_tensor * t, struct ggml_tensor * table, uint64_t page_bytes);
     // the paged tensor a source resolves to (itself or its view source), or NULL when it is not paged

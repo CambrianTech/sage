@@ -237,10 +237,11 @@ extern "C" {
     typedef bool (*ggml_backend_moe_gather_entry_t)(const struct ggml_tensor * src0_cpy,
         ggml_backend_buffer_t slot_buf, size_t slot_off, int64_t * entry);
 
-    // Continuum fork (paged tensors): the entry of a page table (ggml_set_pages) for page memory at `off` inside `buf`,
-    // relative to `root`'s start, in the representation `root`'s backend addresses: a host delta on host buffers, a
-    // GPU virtual address delta on Metal. False when `root`'s backend cannot address `buf` from `root`.
-    GGML_API bool ggml_backend_page_offset(const struct ggml_tensor * root, ggml_backend_buffer_t buf, size_t off, int64_t * out);
+    // Continuum fork (paged tensors): the entry of page table `table` (ggml_set_pages) for page memory at `off` inside
+    // `buf`, relative to the table's own start (the table is the pages' anchor: the paged root needs no memory), in the
+    // representation the table's backend addresses: a GPU virtual address delta on Metal. False when that backend cannot
+    // address `buf` from the table.
+    GGML_API bool ggml_backend_page_offset(const struct ggml_tensor * table, ggml_backend_buffer_t buf, size_t off, int64_t * out);
 
     // Continuum fork (UNIFIED-PAGING.md, "The pager"): a kept buffer whose memory nothing reads now ends its residency, so
     // the OS may page it out; `true` makes it resident again before it is read. Only the memory owner calls it (a parked

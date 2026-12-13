@@ -42,10 +42,10 @@ size_t offset_in(ggml_backend_buffer_t buf, const void * at) {
     return static_cast<const char *>(at) - static_cast<const char *>(ggml_backend_buffer_get_base(buf));
 }
 
-// the table entry that places the page memory at `at` (inside `buf`) under `root`
-int64_t page_entry(const ggml_tensor * root, ggml_backend_buffer_t buf, const void * at) {
+// the entry of `table` that places the page memory at `at` (inside `buf`): its delta from the table, the pages' anchor
+int64_t page_entry(const ggml_tensor * table, ggml_backend_buffer_t buf, const void * at) {
     int64_t entry = 0;
-    if (!ggml_backend_page_offset(root, buf, offset_in(buf, at), &entry)) {
+    if (!ggml_backend_page_offset(table, buf, offset_in(buf, at), &entry)) {
         throw std::runtime_error("the K/V cache's backend cannot address this memory through a page table");
     }
     return entry;
@@ -69,15 +69,6 @@ void llama_kv_cache::persona_pages_init() {
     if (rows % 64 != 0) {
         LLAMA_LOG_INFO("%s: %u cells per stream divide into no pages of whole attention tiles: streams move by copy\n", __func__, get_size());
         return;
-    }
-    for (const auto & layer : layers) {
-        for (const ggml_tensor * root : { layer.k, layer.v }) {
-            int64_t entry = 0;
-            if (root != nullptr && !ggml_backend_page_offset(root, root->buffer, offset_in(root->buffer, root->data), &entry)) {
-                LLAMA_LOG_INFO("%s: %s addresses no page table: streams move by copy\n", __func__, ggml_backend_buffer_name(root->buffer));
-                return;
-            }
-        }
     }
     persona_pages.rows     = rows;
     persona_pages.n_stream = get_size() / rows;
@@ -126,6 +117,16 @@ void llama_kv_cache::persona_pages_init() {
         }
         persona_pages.bufs.emplace_back(buf);
     }
+    for (size_t i = 0; i < layers.size(); ++i) {
+        for (auto [root, table] : { std::pair { layers[i].k, persona_pages.k[i] }, std::pair { layers[i].v, persona_pages.v[i] } }) {
+            int64_t entry = 0;
+            if (root != nullptr && !ggml_backend_page_offset(table, root->buffer, offset_in(root->buffer, root->data), &entry)) {
+                LLAMA_LOG_INFO("%s: %s addresses no page table: streams move by copy\n", __func__, ggml_backend_buffer_name(root->buffer));
+                persona_pages = {};
+                return;
+            }
+        }
+    }
     // the zero page: what a bound mind's pages she has not reached read (only ever masked rows)
     const ggml_tensor * first = layers.front().k ? layers.front().k : layers.front().v;
     persona_pages.zero.reset(ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(first->buffer), largest));
@@ -172,7 +173,7 @@ void llama_kv_cache::persona_reach(llama_kv_storage & storage, uint32_t from, ui
                     throw std::runtime_error("the device could not wrap a page of her K/V storage");
                 }
                 if (viewed) {
-                    const int64_t entry = page_entry(root, page.get(), memory);
+                    const int64_t entry = page_entry(table, page.get(), memory);
                     ggml_backend_tensor_set(table, &entry, (size_t(storage.viewer_stream) * n + p) * sizeof(int64_t), sizeof(int64_t));
                 }
             }
@@ -210,13 +211,13 @@ void llama_kv_cache::persona_point_pages(uint32_t s, llama_kv_storage * storage)
             const size_t bytes = size_t(persona_pages.rows) * root->nb[1];
             for (uint32_t p = 0; p < n; ++p) {
                 if (storage == nullptr) {
-                    entries[p] = page_entry(root, root->buffer, static_cast<const char *>(own->data) + p * bytes);
+                    entries[p] = page_entry(table, root->buffer, static_cast<const char *>(own->data) + p * bytes);
                     continue;
                 }
                 GGML_ASSERT(ggml_nbytes(hers) == root->nb[2] && "her storage is one stream's cells");
                 const ggml_backend_buffer_t page = storage->pages.empty() ? nullptr : storage->pages[at * n + p].get();
-                entries[p] = page != nullptr ? page_entry(root, page, static_cast<const char *>(hers->data) + p * bytes)
-                                             : page_entry(root, persona_pages.zero.get(), ggml_backend_buffer_get_base(persona_pages.zero.get()));
+                entries[p] = page != nullptr ? page_entry(table, page, static_cast<const char *>(hers->data) + p * bytes)
+                                             : page_entry(table, persona_pages.zero.get(), ggml_backend_buffer_get_base(persona_pages.zero.get()));
             }
             ggml_backend_tensor_set(table, entries.data(), size_t(s) * n * sizeof(int64_t), n * sizeof(int64_t));
         }
