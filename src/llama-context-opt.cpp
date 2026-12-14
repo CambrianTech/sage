@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -543,7 +544,16 @@ bool llama_context::opt_walk::checkpoint(std::vector<uint8_t> & snap) {
         return true;
     }
     lctx.synchronize();
-    snap.resize(lctx.state_seq_get_size(seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    const size_t bytes = lctx.state_seq_get_size(seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    try {
+        snap.resize(bytes);
+    } catch (const std::bad_alloc &) {
+        // Return through the walk's failure path so the tile clears the accumulated
+        // gradient and restores the served sequence before the caller resumes it.
+        LLAMA_LOG_ERROR("%s: recurrent checkpoint needs %zu host bytes\n", __func__, bytes);
+        lctx.opt_fail("checkpoint OOM");
+        return false;
+    }
     if (lctx.state_seq_get_data(seq, snap.data(), snap.size(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != snap.size()) {
         lctx.opt_fail("the walk could not read the recurrent state of sequence " + std::to_string(seq) + " at a checkpoint");
         return false;
