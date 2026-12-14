@@ -1,4 +1,5 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-residency.h" // Continuum fork
 #include "ggml-metal-ops.h"
 #import "ggml-metal-fusion.h"
 #import "ggml-metal-replay.h"
@@ -1532,6 +1533,7 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
     [dev->rsets->lock lock];
 
     [dev->rsets->data addObject:rset];
+    ggml_metal_queue_hold(dev->mtl_queue, rset, true); // Continuum fork (ggml-metal-residency.h)
 
     [dev->rsets->lock unlock];
 }
@@ -1548,6 +1550,7 @@ void ggml_metal_device_rsets_rm(ggml_metal_device_t dev, ggml_metal_rset_t rset)
     [dev->rsets->lock lock];
 
     [dev->rsets->data removeObject:rset];
+    ggml_metal_queue_hold(dev->mtl_queue, rset, false); // Continuum fork (ggml-metal-residency.h)
 
     [dev->rsets->lock unlock];
 }
