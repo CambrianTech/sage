@@ -9,8 +9,10 @@
 #include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
 
+#include <algorithm>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #define GGML_METAL_NAME "MTL"
 #define GGML_METAL_MAX_DEVICES 16
@@ -1015,6 +1017,24 @@ static const char * ggml_backend_metal_tuning_device_token(ggml_backend_dev_t de
     return ggml_metal_device_id_token(ggml_metal_device_get_props(ctx_dev)->device_id);
 }
 
+// Continuum fork: the next graph runs one kernel at a time and keeps each op's GPU time (ggml_backend_profile_next_graph)
+static void ggml_backend_metal_profile_next_graph(ggml_backend_t backend) {
+    GGML_UNUSED(backend);
+    ggml_metal_timing_profile_next();
+}
+
+static int ggml_backend_metal_last_graph_ops(ggml_backend_t backend, struct ggml_backend_op_time * out, int cap) {
+    GGML_UNUSED(backend);
+    std::vector<int> ops(GGML_OP_COUNT);
+    std::vector<double> seconds(GGML_OP_COUNT);
+    std::vector<int> kernels(GGML_OP_COUNT);
+    const int n = ggml_metal_timing_last_ops(ops.data(), seconds.data(), kernels.data(), std::min(cap, (int) GGML_OP_COUNT));
+    for (int i = 0; i < n; ++i) {
+        out[i] = { (enum ggml_op) ops[i], (int64_t) (seconds[i] * 1e6), kernels[i] };
+    }
+    return n;
+}
+
 // Continuum fork: the last graph's GPU times on this backend (ggml_backend_last_graph_gpu)
 static bool ggml_backend_metal_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {
     GGML_UNUSED(backend);
@@ -1191,6 +1211,12 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_buft_alloc_reserved") == 0) { // Continuum fork (paged tensors)
         return (void *)ggml_backend_metal_buft_alloc_reserved;
+    }
+    if (strcmp(name, "ggml_backend_profile_next_graph") == 0) {
+        return (void *)ggml_backend_metal_profile_next_graph;
+    }
+    if (strcmp(name, "ggml_backend_last_graph_ops") == 0) {
+        return (void *)ggml_backend_metal_last_graph_ops;
     }
     if (strcmp(name, "ggml_backend_last_graph_gpu") == 0) {
         return (void *)ggml_backend_metal_last_graph_gpu;

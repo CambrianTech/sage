@@ -10,6 +10,7 @@
 #include <iterator>
 #include <new>
 #include <stdexcept>
+#include <vector>
 
 llama_persona_move llama_context::persona_checkpoint(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out, const llama_persona_identity & who) {
     // Her buffers are reused take after take (no copy of the previous checkpoint). Any refused take, an unsupported
@@ -265,6 +266,34 @@ bool llama_context::last_graph_gpu(int64_t * busy_us, int64_t * span_us, int64_t
         }
     }
     return false;
+}
+
+void llama_context::profile_next_graph() {
+    for (const ggml_backend_ptr & backend : backends) {
+        ggml_backend_profile_next_graph(backend.get());
+    }
+}
+
+int32_t llama_context::last_graph_ops(llama_op_time * out, int32_t cap) const {
+    std::vector<ggml_backend_op_time> got((size_t) std::max(cap, 0));
+    for (const ggml_backend_ptr & backend : backends) {
+        const int n = ggml_backend_last_graph_ops(backend.get(), got.data(), cap);
+        if (n > 0) {
+            for (int i = 0; i < n; ++i) {
+                out[i] = { ggml_op_name(got[i].op), got[i].gpu_us, got[i].kernels };
+            }
+            return n;
+        }
+    }
+    return 0;
+}
+
+void llama_profile_next_graph(llama_context * ctx) {
+    ctx->profile_next_graph();
+}
+
+int32_t llama_last_graph_ops(const llama_context * ctx, llama_op_time * out, int32_t cap) {
+    return ctx->last_graph_ops(out, cap);
 }
 
 bool llama_last_graph_gpu(const llama_context * ctx, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {

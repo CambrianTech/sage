@@ -53,6 +53,10 @@ void ggml_metal_timing_encode_end(void) {
 static bool   last_known;
 static double last_busy, last_span, last_gap;
 
+void ggml_metal_timing_forget_last(void) {
+    last_known = false;
+}
+
 bool ggml_metal_timing_last(double * busy_s, double * span_s, double * gap_s) {
     if (!last_known) {
         return false;

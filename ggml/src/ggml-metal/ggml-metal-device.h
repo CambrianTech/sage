@@ -395,6 +395,8 @@ void   ggml_metal_buffer_free     (ggml_metal_buffer_t buf);
 void   ggml_metal_buffer_set_resident(ggml_metal_buffer_t buf, bool resident); // Continuum fork (UNIFIED-PAGING.md)
 void   ggml_metal_buffer_addressed(ggml_metal_buffer_t buf); // Continuum fork: read by address through a table (ggml-metal-residency.h)
 bool   ggml_metal_timing_last(double * busy_s, double * span_s, double * gap_s); // Continuum fork: the last graph's GPU times (ggml-metal-timing.h)
+void   ggml_metal_timing_profile_next(void); // Continuum fork: the next graph per op (ggml-metal-timing.h)
+int    ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, int cap); // Continuum fork (ggml-metal-timing.h)
 void * ggml_metal_buffer_get_base (ggml_metal_buffer_t buf);
 bool   ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf);
 

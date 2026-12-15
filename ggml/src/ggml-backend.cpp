@@ -3975,6 +3975,23 @@ ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) 
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
 }
 
+// Continuum fork: one graph profiled per op, where the backend can
+void ggml_backend_profile_next_graph(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_profile_next_graph") : nullptr;
+    if (fn != nullptr) {
+        fn(backend);
+    }
+}
+
+int ggml_backend_last_graph_ops(ggml_backend_t backend, struct ggml_backend_op_time * out, int cap) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (int (*)(ggml_backend_t, struct ggml_backend_op_time *, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_last_graph_ops") : nullptr;
+    return fn != nullptr ? fn(backend, out, cap) : 0;
+}
+
 // Continuum fork: the last graph's device times, where the backend measures them
 bool ggml_backend_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {
     ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;

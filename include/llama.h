@@ -1115,6 +1115,13 @@ extern "C" {
     // Continuum fork: the last graph this context's device completed, on the device's own clock: its work (busy, summed
     // over its command buffers), its span (first start to last end) and the device's idle gap before it, in us. Read
     // after the step landed (its logits read). False where no backend times its graphs (CPU; CUDA until it does).
+    // Continuum fork: the next graph this context computes runs one kernel at a time on a backend that can profile it,
+    // its device time kept by leading op (a measuring step, serialized: ask it only for a step to be explained). Then,
+    // once it landed, up to `cap` ops that ran: the op's name (static), its device time and kernels; returns how many,
+    // 0 where no backend profiles (CPU; CUDA until it does). A profiled step has no llama_last_graph_gpu.
+    struct llama_op_time { const char * op; int64_t gpu_us; int32_t kernels; };
+    LLAMA_API void    llama_profile_next_graph(struct llama_context * ctx);
+    LLAMA_API int32_t llama_last_graph_ops(const struct llama_context * ctx, struct llama_op_time * out, int32_t cap);
     LLAMA_API bool    llama_last_graph_gpu(const struct llama_context * ctx, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);
     // The bytes of her storage the device has wrapped (her reached pages): what her residency pins.
     LLAMA_API size_t  llama_persona_reached_bytes(const struct llama_persona * persona);

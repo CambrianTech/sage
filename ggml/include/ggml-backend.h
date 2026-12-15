@@ -251,6 +251,12 @@ extern "C" {
     // Continuum fork: the last graph `backend` completed, on the device's own clock: the time its work ran (busy, summed
     // over its command buffers), its span (first start to last end) and the device's idle gap before it, in us. False
     // where the backend does not time its graphs, or before any graph completed.
+    // Continuum fork: the next graph `backend` computes runs one kernel at a time, its GPU time kept by leading op (a
+    // measuring step: serialized, so slower than production; ask it only for a step to be explained). Then up to `cap`
+    // ops that ran, read once it landed; 0 where the backend does not profile.
+    struct ggml_backend_op_time { enum ggml_op op; int64_t gpu_us; int32_t kernels; };
+    GGML_API void ggml_backend_profile_next_graph(ggml_backend_t backend);
+    GGML_API int  ggml_backend_last_graph_ops(ggml_backend_t backend, struct ggml_backend_op_time * out, int cap);
     GGML_API bool ggml_backend_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);
     // Continuum fork (paged tensors): `size` bytes of address space on `buft` and no memory, for tensors read only through
     // page tables (ggml_set_pages): nothing allocated, resident or cleared, and any host access to its bytes aborts.

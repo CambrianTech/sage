@@ -15,13 +15,42 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-bool ggml_metal_timing_per_op(void) {
+static bool every_graph(void) {
     static int on = -1;
     if (on < 0) {
         const char * v = getenv("GGML_METAL_TIMING");
         on = (v && atoi(v) == 2) ? 1 : 0;
     }
     return on == 1;
+}
+
+// The next graph alone runs per op (ggml_backend_profile_next_graph): set and read on the thread that computes it.
+static bool profile_next;
+
+bool ggml_metal_timing_per_op(void) {
+    return every_graph() || profile_next;
+}
+
+void ggml_metal_timing_profile_next(void) {
+    profile_next = true;
+}
+
+// The last graph run per op, by leading op (ggml_metal_timing_last_ops).
+static double last_op_seconds[GGML_OP_COUNT];
+static int    last_op_kernels[GGML_OP_COUNT];
+
+int ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, int cap) {
+    int n = 0;
+    for (int o = 0; o < GGML_OP_COUNT && n < cap; ++o) {
+        if (last_op_kernels[o] == 0) {
+            continue;
+        }
+        ops[n]     = o;
+        seconds[n] = last_op_seconds[o];
+        kernels[n] = last_op_kernels[o];
+        ++n;
+    }
+    return n;
 }
 
 // Rolling sums by leading op, printed every REPORT_EVERY graphs.
@@ -57,6 +86,12 @@ static void report(void) {
 int ggml_metal_timing_run_per_op(struct ggml_metal_device * dev, struct ggml_cgraph * gf, struct ggml_metal_fusion_info * finfo) {
     id<MTLCommandQueue> queue = (id<MTLCommandQueue>) ggml_metal_device_get_queue(dev);
     const int n_nodes = ggml_graph_n_nodes(gf);
+    profile_next = false;
+    ggml_metal_timing_forget_last(); // run one kernel at a time, it is no production step: its whole-graph times are not kept
+    for (int o = 0; o < GGML_OP_COUNT; ++o) {
+        last_op_seconds[o] = 0.0;
+        last_op_kernels[o] = 0;
+    }
 
     // the nodes the encoder keeps (it drops views and empty tensors, and counts a fused group in kept nodes)
     int * kept = malloc(sizeof(int) * (size_t) (n_nodes > 0 ? n_nodes : 1));
@@ -86,6 +121,8 @@ int ggml_metal_timing_run_per_op(struct ggml_metal_device * dev, struct ggml_cgr
                 status = GGML_STATUS_FAILED;
             } else {
                 const enum ggml_op lead = ggml_graph_node(gf, kept[k])->op;
+                last_op_seconds[lead] += cmd_buf.GPUEndTime - cmd_buf.GPUStartTime;
+                last_op_kernels[lead] += 1;
                 op_seconds[lead] += cmd_buf.GPUEndTime - cmd_buf.GPUStartTime;
                 op_kernels[lead] += 1;
                 op_nodes[lead]   += covered;
@@ -95,7 +132,7 @@ int ggml_metal_timing_run_per_op(struct ggml_metal_device * dev, struct ggml_cgr
     }
     free(kept);
 
-    if (status == GGML_STATUS_SUCCESS && ++n_graphs == REPORT_EVERY) {
+    if (status == GGML_STATUS_SUCCESS && every_graph() && ++n_graphs == REPORT_EVERY) {
         report();
     }
     return status;
