@@ -11,8 +11,9 @@ extern "C" {
 #endif
 
 // `rset`'s allocations join (`hold`) or leave the one set `queue` holds, so they are resident for every command buffer it
-// runs (a queue holds at most 32 sets; the engine has one per buffer). Call where the device's collection
-// of residency sets gains or loses one, under its lock.
+// runs (a queue holds at most 32 sets; the engine has one per buffer). Only for a buffer read by address through a table
+// (ggml_metal_buffer_addressed), kept in step with the memory owner's residency (ggml_metal_buffer_set_resident), under
+// the device's residency lock.
 void ggml_metal_queue_hold(id<MTLCommandQueue> queue, void * rset, bool hold);
 
 #ifdef __cplusplus

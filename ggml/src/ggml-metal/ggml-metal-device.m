@@ -1533,7 +1533,6 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
     [dev->rsets->lock lock];
 
     [dev->rsets->data addObject:rset];
-    ggml_metal_queue_hold(dev->mtl_queue, rset, true); // Continuum fork (ggml-metal-residency.h)
 
     [dev->rsets->lock unlock];
 }
@@ -1550,7 +1549,6 @@ void ggml_metal_device_rsets_rm(ggml_metal_device_t dev, ggml_metal_rset_t rset)
     [dev->rsets->lock lock];
 
     [dev->rsets->data removeObject:rset];
-    ggml_metal_queue_hold(dev->mtl_queue, rset, false); // Continuum fork (ggml-metal-residency.h)
 
     [dev->rsets->lock unlock];
 }
@@ -2295,6 +2293,7 @@ struct ggml_metal_buffer {
     // note: cannot use explicitly "id<MTLResidencySet>" here because it is not available on certain OSes
     id rset;
     bool rset_ended; // Continuum fork: its residency ended while the buffer is kept (ggml_metal_buffer_set_resident)
+    bool addressed;  // Continuum fork: read by address through a table, so the queue holds it while resident (ggml_metal_buffer_addressed)
     bool reserved;   // Continuum fork: address space only (ggml_metal_buffer_reserve)
 
     // pointers to global device
@@ -2577,6 +2576,39 @@ ggml_metal_buffer_t ggml_metal_buffer_reserve(ggml_metal_device_t dev, size_t si
     return res;
 }
 
+// Continuum fork (UNIFIED-PAGING.md, "The pager"): whether a buffer is resident is the memory owner's call
+// (ggml_metal_buffer_set_resident); resident means resident for execution. A command names the buffers it binds, and
+// those are resident while it runs. A buffer read by address through a table (a paged K/V page, a gathered expert
+// slot: ggml_backend_page_offset, ggml_backend_moe_gather_entry) is named by no command, so while it is resident the
+// queue holds it (ggml-metal-residency.h); otherwise the device faults its pages in on the first step that reads it.
+// Under the device's residency lock, so the owner's calls and a table's addressing never interleave.
+static void ggml_metal_buffer_queue_held(ggml_metal_buffer_t buf, bool resident) {
+    [buf->dev->rsets->lock lock];
+    if (buf->addressed) {
+        ggml_metal_queue_hold(buf->dev->mtl_queue, buf->rset, resident);
+    }
+    buf->rset_ended = !resident;
+    [buf->dev->rsets->lock unlock];
+}
+
+void ggml_metal_buffer_addressed(ggml_metal_buffer_t buf) {
+#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+    if (buf->rset == nil) {
+        return;
+    }
+    [buf->dev->rsets->lock lock];
+    if (!buf->addressed) {
+        buf->addressed = true;
+        if (!buf->rset_ended) {
+            ggml_metal_queue_hold(buf->dev->mtl_queue, buf->rset, true);
+        }
+    }
+    [buf->dev->rsets->lock unlock];
+#else
+    GGML_UNUSED(buf);
+#endif
+}
+
 // Continuum fork (UNIFIED-PAGING.md): a kept buffer nothing reads now (a parked mind's pages) ends its residency, so the
 // OS may page its memory out (to her file, where it maps one); requesting it again makes it resident before it is read.
 // The caller has fenced every read of it before ending.
@@ -2589,11 +2621,12 @@ void ggml_metal_buffer_set_resident(ggml_metal_buffer_t buf, bool resident) {
         if (resident) {
             [buf->rset requestResidency];
             ggml_metal_device_rsets_add(buf->dev, buf->rset);
+            ggml_metal_buffer_queue_held(buf, true);
         } else {
+            ggml_metal_buffer_queue_held(buf, false);
             ggml_metal_device_rsets_rm(buf->dev, buf->rset);
             [buf->rset endResidency];
         }
-        buf->rset_ended = !resident;
     }
 #else
     GGML_UNUSED(buf);
@@ -2605,6 +2638,7 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     ggml_metal_replay_buffers_changed(); // Continuum fork: a recorded stream may hold this buffer (ggml-metal-replay.h)
     @autoreleasepool {
         if (!buf->rset_ended) {
+            ggml_metal_buffer_queue_held(buf, false);
             ggml_metal_device_rsets_rm(buf->dev, buf->rset);
         }
 

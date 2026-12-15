@@ -1123,6 +1123,7 @@ static bool ggml_backend_metal_moe_gather_entry(const struct ggml_tensor * src0_
         return false;
     }
     *entry = (int64_t) (va_slot - va_src0);
+    ggml_metal_buffer_addressed(ctx_slot); // Continuum fork: a table reads it by address, so the queue holds it while resident
     return true;
 }
 
