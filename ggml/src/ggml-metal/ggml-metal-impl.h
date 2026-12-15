@@ -1053,6 +1053,11 @@ typedef struct {
     uint64_t k_view_offs;
     uint64_t v_page_bytes;
     uint64_t v_view_offs;
+    // the Q pass's keys in `nsplit` ranges of `split_keys` (ggml_metal_op_flash_attn_back_splits): with more than one,
+    // each range's partial stats and dQ go to the scratch at offs_part and are merged (stats_merge, dq_reduce)
+    int32_t  nsplit;
+    int32_t  split_keys;
+    uint64_t offs_part;
 } ggml_metal_kargs_flash_attn_back;
 
 // a per-row backward with one scalar parameter (eps for RMS_NORM_BACK, scale for SOFT_MAX_BACK)

@@ -360,17 +360,20 @@ kernel void kernel_flash_attn_back_stats(
     fab_stage_rows(sq,  q + h*args.nbq2, args.nbq1, i0, args.N, D, tiitg);
     fab_stage_rows(sdo, d + h*args.nbd1, args.nbd2, i0, args.N, D, tiitg, ds);
 
+    // this threadgroup's key range (ggml_metal_op_flash_attn_back_splits): all of them unless the pass is split
+    const int jb = tgpig.z*args.split_keys;
+    const int je = min(args.M, jb + args.split_keys);
     float m = -INFINITY, l = 0.0f, a = 0.0f; // thread r < FAB_BR owns row i0 + r
-    for (int j0 = 0; j0 < args.M; j0 += FAB_BC) {
+    for (int j0 = jb; j0 < je; j0 += FAB_BC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fab_stage_kv<T>(args, rows, sk, k, hk*args.nbk2, args.nbk1, pages_k, args.k_page_bytes, args.k_view_offs, j0, FAB_BC, args.M, D, tiitg);
-        fab_stage_kv<T>(args, rows, sv, v, hk*args.nbv2, args.nbv1, pages_v, args.v_page_bytes, args.v_view_offs, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sk, k, hk*args.nbk2, args.nbk1, pages_k, args.k_page_bytes, args.k_view_offs, j0, FAB_BC, je, D, tiitg);
+        fab_stage_kv<T>(args, rows, sv, v, hk*args.nbv2, args.nbv1, pages_v, args.v_page_bytes, args.v_view_offs, j0, FAB_BC, je, D, tiitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tiitg < FAB_BR && i0 + tiitg < args.N) {
             const int i = i0 + tiitg;
-            for (int c = 0; c < FAB_BC && j0 + c < args.M; ++c) {
+            for (int c = 0; c < FAB_BC && j0 + c < je; ++c) {
                 const float sc = ss[tiitg*FAB_BC + c]*args.scale + fa_back_mask(args, mask, j0 + c, i, h);
                 if (sc == -INFINITY) {
                     continue;
@@ -385,23 +388,68 @@ kernel void kernel_flash_attn_back_stats(
         }
     }
     if (tiitg < FAB_BR && i0 + tiitg < args.N) {
-        device float * lsev = (device float *) (dst + args.offs_lse);
-        lsev[h*args.N + i0 + tiitg]               = m == -INFINITY ? -INFINITY : m + log(l);
-        lsev[args.N*args.H + h*args.N + i0 + tiitg] = m == -INFINITY ? 0.0f : a/l/ds;
+        if (args.nsplit > 1) { // this range's partial, merged by kernel_flash_attn_back_stats_merge
+            device float * part = (device float *) (dst + args.offs_part) + 3*((tgpig.z*args.H + h)*args.N + i0 + tiitg);
+            part[0] = m;
+            part[1] = l;
+            part[2] = a;
+        } else {
+            device float * lsev = (device float *) (dst + args.offs_lse);
+            lsev[h*args.N + i0 + tiitg]               = m == -INFINITY ? -INFINITY : m + log(l);
+            lsev[args.N*args.H + h*args.N + i0 + tiitg] = m == -INFINITY ? 0.0f : a/l/ds;
+        }
     }
+}
+
+// the split stats pass's ranges merged into each row's lse and D, one thread per (head, row)
+kernel void kernel_flash_attn_back_stats_merge(
+        constant ggml_metal_kargs_flash_attn_back & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const char * d,
+        device       char * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tiitg[[thread_index_in_threadgroup]]) {
+    const int t = tgpig*256 + tiitg; // h*N + i
+    const int rows = args.N*args.H;
+    if (t >= rows) {
+        return;
+    }
+    device       float * lsev = (device float *) (dst + args.offs_lse);
+    device const float * part = (device const float *) (dst + args.offs_part);
+    const float ds = lsev[2*rows]; // the dO scale
+    float m = -INFINITY;
+    for (int s = 0; s < args.nsplit; ++s) {
+        m = max(m, part[3*(s*rows + t)]);
+    }
+    float l = 0.0f, a = 0.0f;
+    if (m != -INFINITY) {
+        for (int s = 0; s < args.nsplit; ++s) {
+            device const float * p = part + 3*(s*rows + t);
+            if (p[0] != -INFINITY) {
+                const float r = exp(p[0] - m);
+                l += p[1]*r;
+                a += p[2]*r;
+            }
+        }
+    }
+    lsev[t]        = m == -INFINITY ? -INFINITY : m + log(l);
+    lsev[rows + t] = m == -INFINITY ? 0.0f : a/l/ds;
 }
 
 // P and dS of one block from ss / sdp into half sp / sds [FAB_BR][FAB_BC]
 static inline void fab_probs(constant ggml_metal_kargs_flash_attn_back & args, device const char * mask,
         threadgroup const float * ss, threadgroup const float * sdp, threadgroup const float * slse,
-        threadgroup half * sp, threadgroup half * sds, int i0, int j0, int h, ushort tiitg) {
+        threadgroup half * sp, threadgroup half * sds, int i0, int j0, int h, ushort tiitg, int je) {
     const int r = tiitg / FAB_BC;
     const int c = tiitg % FAB_BC;
     const int i = i0 + r;
     const int j = j0 + c;
     float p = 0.0f;
     float ds = 0.0f;
-    if (i < args.N && j < args.M && slse[r] != -INFINITY) {
+    if (i < args.N && j < je && slse[r] != -INFINITY) {
         const float sc = ss[r*FAB_BC + c]*args.scale + fa_back_mask(args, mask, j, i, h);
         p  = sc == -INFINITY ? 0.0f : exp(sc - slse[r]);
         ds = p*(sdp[r*FAB_BC + c] - slse[FAB_BR + r])*args.scale;
@@ -472,7 +520,7 @@ kernel void kernel_flash_attn_back_dkv(
             threadgroup_barrier(mem_flags::mem_threadgroup);
             fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            fab_probs(args, mask, ss, sdp, slse, sp, sds, i0, j0, h, tiitg);
+            fab_probs(args, mask, ss, sdp, slse, sp, sds, i0, j0, h, tiitg, args.M);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             // dV[16 x CW] += P^T[16 x 8] dO[8 x CW];  dK[16 x CW] += dS^T[16 x 8] Q[8 x CW]
             simdgroup_half8x8 pt, dst8, mo, mq;
@@ -558,14 +606,16 @@ kernel void kernel_flash_attn_back_dq(
     for (int t = 0; t < CW/8; ++t) {
         gq[t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     }
-    for (int j0 = 0; j0 < args.M; j0 += FAB_BC) {
+    const int jb = tgpig.z*args.split_keys; // this threadgroup's key range, as the stats pass's
+    const int je = min(args.M, jb + args.split_keys);
+    for (int j0 = jb; j0 < je; j0 += FAB_BC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fab_stage_kv<T>(args, rows, sk, k, hk*args.nbk2, args.nbk1, pages_k, args.k_page_bytes, args.k_view_offs, j0, FAB_BC, args.M, D, tiitg);
-        fab_stage_kv<T>(args, rows, sv, v, hk*args.nbv2, args.nbv1, pages_v, args.v_page_bytes, args.v_view_offs, j0, FAB_BC, args.M, D, tiitg);
+        fab_stage_kv<T>(args, rows, sk, k, hk*args.nbk2, args.nbk1, pages_k, args.k_page_bytes, args.k_view_offs, j0, FAB_BC, je, D, tiitg);
+        fab_stage_kv<T>(args, rows, sv, v, hk*args.nbv2, args.nbv1, pages_v, args.v_page_bytes, args.v_view_offs, j0, FAB_BC, je, D, tiitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fab_probs(args, mask, ss, sdp, slse, sp, sds, i0, j0, h, tiitg);
+        fab_probs(args, mask, ss, sdp, slse, sp, sds, i0, j0, h, tiitg, je);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // dQ[8 x CW] += dS[8 x 16] K[16 x CW]
         simdgroup_half8x8 ms, mk;
@@ -583,12 +633,41 @@ kernel void kernel_flash_attn_back_dq(
         simdgroup_store(gq[t], so + c0 + 8*t, D);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float * out = (device float *) dst + (h*args.N + i0)*D;
+    // split: this range's dQ into the partials after the stats', summed by kernel_flash_attn_back_dq_reduce
+    device float * out = args.nsplit > 1
+        ? (device float *) (dst + args.offs_part) + 3*args.nsplit*args.N*args.H + (tgpig.z*args.H*args.N + h*args.N + i0)*D
+        : (device float *) dst + (h*args.N + i0)*D;
+    const float div = args.nsplit > 1 ? 1.0f : ds;
     for (int e = tiitg; e < FAB_BR*D; e += FAB_NSG*32) {
         if (i0 + e / D < args.N) {
-            out[e] = so[e]/ds;
+            out[e] = so[e]/div;
         }
     }
+}
+
+// the split dq pass's ranges summed into dQ, one thread per element
+kernel void kernel_flash_attn_back_dq_reduce(
+        constant ggml_metal_kargs_flash_attn_back & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const char * d,
+        device       char * dst,
+        uint tgpig[[threadgroup_position_in_grid]],
+        uint tiitg[[thread_index_in_threadgroup]]) {
+    const int rows = args.N*args.H;
+    const int e = tgpig*256 + tiitg;
+    if (e >= rows*args.D) {
+        return;
+    }
+    const float ds = ((device const float *) (dst + args.offs_lse))[2*rows]; // the dO scale
+    device const float * part = (device const float *) (dst + args.offs_part) + 3*args.nsplit*rows;
+    float sum = 0.0f;
+    for (int s = 0; s < args.nsplit; ++s) {
+        sum += part[s*rows*args.D + e];
+    }
+    ((device float *) dst)[e] = sum/ds;
 }
 
 typedef decltype(kernel_flash_attn_back_stats<float>) kernel_flash_attn_back_tiled_t;

@@ -16236,6 +16236,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_F16, 0, 2049));
     test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 300, 37, GGML_TYPE_Q4_0, 300 - 37, 2049));
     test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 128, 9, GGML_TYPE_F16, 100, 2049));
+    // the Q pass split over key ranges (few rows over a deep window, ggml_metal_op_flash_attn_back_splits): one row and a
+    // few rows, a window no range divides evenly, the lesson's keys only, a quantized cache and a scattered row list
+    test_cases.emplace_back(new test_flash_attn_back(256, 16, 2, 4096, 1, GGML_TYPE_F16, 4096 - 1));
+    test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 3001, 3, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 2500, 5, GGML_TYPE_Q4_0, 2500 - 5));
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 2500, 2, GGML_TYPE_Q8_0, 0, 4099));
     test_cases.emplace_back(new test_cross_entropy_loss_index());
     test_cases.emplace_back(new test_cross_entropy_loss_index({30000, 2, 1, 1})); // a vocabulary's width; few rows keep the finite difference above f32 rounding
     test_cases.emplace_back(new test_cross_entropy_loss_index({10, 5, 4, 3}, true));
@@ -16713,6 +16719,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // backward costs about 2.5 forwards of matmul work
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 2048, 256, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 2048, 256, GGML_TYPE_F16, 2048 - 256)); // the reply's keys only
+    // a lesson riding a deep decode (the M5, 2026-12-15: one labelled row at 245k-392k held the Core 10.9-18.4 s, ~46 us
+    // per context token): one row over 131072 keys, its own key the only one with a dK/dV, beside 64 rows at the same depth
+    test_cases.emplace_back(new test_flash_attn_back(256, 16, 2, 131072, 1, GGML_TYPE_F16, 131072 - 1));
+    test_cases.emplace_back(new test_flash_attn_back(256, 16, 2, 131072, 64, GGML_TYPE_F16, 131072 - 64));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 131072, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, 2048, 256, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     // Continuum fork: QSA decode at a resident's depth (Qwen4-35B-A3B: dk 256, 2 kv heads x 8, top-k 2048 + tail of 3)
     for (int kv : { 65536, 524288 }) {

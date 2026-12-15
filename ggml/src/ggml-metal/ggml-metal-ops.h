@@ -96,6 +96,8 @@ int ggml_metal_op_mul_mat_id_back   (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_cross_entropy_loss(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_cross_entropy_loss_back(ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx);
+int    ggml_metal_op_flash_attn_back_splits(const struct ggml_tensor * op);
+size_t ggml_metal_op_flash_attn_back_extra_part(const struct ggml_tensor * op);
 int ggml_metal_op_row_back          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_repeat_back       (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_get_rows_back     (ggml_metal_op_t ctx, int idx);

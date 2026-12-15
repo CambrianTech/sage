@@ -372,8 +372,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_back(
     assert(op->op == GGML_OP_FLASH_ATTN_BACK);
 
     char name[256];
-    if (strcmp(pass, "scale") == 0) {
-        snprintf(name, 256, "kernel_flash_attn_back_scale");
+    if (strcmp(pass, "scale") == 0 || strcmp(pass, "stats_merge") == 0 || strcmp(pass, "dq_reduce") == 0) {
+        snprintf(name, 256, "kernel_flash_attn_back_%s", pass); // f32 partials whatever the cache's type
     } else {
         snprintf(name, 256, "kernel_flash_attn_back_%s_%s", pass, ggml_type_name(op->src[1]->type));
     }
