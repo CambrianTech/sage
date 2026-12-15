@@ -10,9 +10,10 @@
 extern "C" {
 #endif
 
-// `rset` joins (`held`) or leaves the execution of every command buffer `queue` runs. Call where the device's collection
+// `rset`'s allocations join (`hold`) or leave the one set `queue` holds, so they are resident for every command buffer it
+// runs (a queue holds at most 32 sets; the engine has one per buffer). Call where the device's collection
 // of residency sets gains or loses one, under its lock.
-void ggml_metal_queue_hold(id<MTLCommandQueue> queue, void * rset, bool held);
+void ggml_metal_queue_hold(id<MTLCommandQueue> queue, void * rset, bool hold);
 
 #ifdef __cplusplus
 }

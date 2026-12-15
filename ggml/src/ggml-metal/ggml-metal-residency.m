@@ -6,24 +6,67 @@
 // neither, her pages were brought in by the device when the step first read them: the first step after her bind ran
 // 65 ms on the device at 128k-400k tokens and 117-123 ms past 400k, against 25-30 ms for the step after it, reused graph
 // or not (the M5, 2026-12-14, 944 persona.engine.step_split samples on 9e9255e9f5).
+//
+// A queue holds at most 32 residency sets (IOGPUMetalCommandQueue asserts past it; the M5 core aborted on every boot
+// when each buffer's own set was added, 2026-12-14), and the engine has one set per buffer: a page buffer per layer per
+// mind. So the queue holds ONE set, this device's, and a buffer's allocations join it and leave it with the buffer's own
+// set: as many minds and pages as memory allows, one set on the queue.
 #import "ggml-metal-residency.h"
 
-void ggml_metal_queue_hold(id<MTLCommandQueue> queue, void * rset, bool held) {
+#import "ggml-impl.h"
+
+#import <objc/runtime.h>
+
+#if defined(__MAC_15_0) || defined(__IPHONE_18_0) || defined(__TVOS_18_0) || defined(__VISIONOS_2_0)
+static char held_key; // the queue's held set, by association: the queue owns it and releases it with itself
+
+// The one set `queue` holds, made and added on first use.
+static id<MTLResidencySet> held_by(id<MTLCommandQueue> queue) API_AVAILABLE(macos(15.0), ios(18.0), tvos(18.0), visionos(2.0)) {
+    id<MTLResidencySet> held = objc_getAssociatedObject(queue, &held_key);
+    if (held != nil) {
+        return held;
+    }
+    MTLResidencySetDescriptor * desc = [[MTLResidencySetDescriptor alloc] init];
+    desc.label = @"continuum: held by the queue";
+    NSError * error = nil;
+    held = [queue.device newResidencySetWithDescriptor:desc error:&error];
+    [desc release];
+    if (held == nil) {
+        GGML_LOG_ERROR("%s: the queue's residency set was refused: %s\n", __func__, [[error description] UTF8String]);
+        return nil;
+    }
+    objc_setAssociatedObject(queue, &held_key, held, OBJC_ASSOCIATION_RETAIN);
+    [held release];
+    [queue addResidencySet:held];
+    return held;
+}
+#endif
+
+void ggml_metal_queue_hold(id<MTLCommandQueue> queue, void * rset, bool hold) {
 #if defined(__MAC_15_0) || defined(__IPHONE_18_0) || defined(__TVOS_18_0) || defined(__VISIONOS_2_0)
     if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
         if (queue == nil || rset == NULL) {
             return;
         }
-        id<MTLResidencySet> set = (id<MTLResidencySet>) rset;
-        if (held) {
-            [queue addResidencySet:set];
-        } else {
-            [queue removeResidencySet:set];
+        id<MTLResidencySet> held = held_by(queue);
+        if (held == nil) {
+            return;
+        }
+        for (id<MTLAllocation> allocation in ((id<MTLResidencySet>) rset).allAllocations) {
+            if (hold) {
+                [held addAllocation:allocation];
+            } else {
+                [held removeAllocation:allocation];
+            }
+        }
+        [held commit];
+        if (hold) {
+            [held requestResidency];
         }
     }
 #else
     (void) queue;
     (void) rset;
-    (void) held;
+    (void) hold;
 #endif
 }
