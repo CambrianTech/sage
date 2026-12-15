@@ -487,6 +487,8 @@ public:
     bool recover();
     // whether a compute this context submitted failed on its device since it last recovered
     bool failed() const;
+    // Continuum fork: the last graph's device times on the first backend that measures them (llama_last_graph_gpu)
+    bool last_graph_gpu(int64_t * busy_us, int64_t * span_us, int64_t * gap_us) const;
 
 private:
     llm_graph_result * get_gf_res_prev();

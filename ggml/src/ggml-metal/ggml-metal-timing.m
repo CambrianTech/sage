@@ -49,10 +49,21 @@ void ggml_metal_timing_encode_end(void) {
     encode_end_s = host_seconds();
 }
 
-void ggml_metal_timing_completed(const id<MTLCommandBuffer> * bufs, int n) {
-    if (!timing_on()) {
-        return;
+// The last completed graph's GPU times (ggml_metal_timing_last), kept whether or not timing is printed.
+static bool   last_known;
+static double last_busy, last_span, last_gap;
+
+bool ggml_metal_timing_last(double * busy_s, double * span_s, double * gap_s) {
+    if (!last_known) {
+        return false;
     }
+    *busy_s = last_busy;
+    *span_s = last_span;
+    *gap_s  = last_gap;
+    return true;
+}
+
+void ggml_metal_timing_completed(const id<MTLCommandBuffer> * bufs, int n) {
     double first_start = 0.0, last_end = 0.0, busy = 0.0;
     int counted = 0;
     for (int i = 0; i < n; ++i) {
@@ -79,6 +90,13 @@ void ggml_metal_timing_completed(const id<MTLCommandBuffer> * bufs, int n) {
     // The GPU sat idle between the previous graph's end and this graph's start: the round trip.
     const double gap = last_gpu_end > 0.0 && first_start > last_gpu_end ? first_start - last_gpu_end : 0.0;
     last_gpu_end = last_end;
+    last_known = true;
+    last_busy  = busy;
+    last_span  = last_end - first_start;
+    last_gap   = gap;
+    if (!timing_on()) {
+        return;
+    }
 
     sum_encode += encode_end_s > encode_begin_s ? encode_end_s - encode_begin_s : 0.0;
     sum_span   += last_end - first_start;

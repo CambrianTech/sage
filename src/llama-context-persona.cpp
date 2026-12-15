@@ -258,6 +258,19 @@ int32_t llama_persona_set_resident(llama_persona * persona, bool resident) {
     return changed ? 1 : 0;
 }
 
+bool llama_context::last_graph_gpu(int64_t * busy_us, int64_t * span_us, int64_t * gap_us) const {
+    for (const ggml_backend_ptr & backend : backends) {
+        if (ggml_backend_last_graph_gpu(backend.get(), busy_us, span_us, gap_us)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool llama_last_graph_gpu(const llama_context * ctx, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {
+    return ctx->last_graph_gpu(busy_us, span_us, gap_us);
+}
+
 bool llama_persona_resident(const llama_persona * persona) {
     return persona->blocks.kv.storage.resident && persona->blocks.idx.storage.resident;
 }

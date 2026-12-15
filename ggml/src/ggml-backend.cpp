@@ -3975,6 +3975,14 @@ ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) 
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
 }
 
+// Continuum fork: the last graph's device times, where the backend measures them
+bool ggml_backend_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (bool (*)(ggml_backend_t, int64_t *, int64_t *, int64_t *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_last_graph_gpu") : nullptr;
+    return fn != nullptr && fn(backend, busy_us, span_us, gap_us);
+}
+
 // Continuum fork (UNIFIED-PAGING.md)
 void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));

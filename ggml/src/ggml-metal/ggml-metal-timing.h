@@ -18,6 +18,9 @@ void ggml_metal_timing_encode_begin(int n_nodes);
 void ggml_metal_timing_encode_end(void);
 // The graph's command buffers have completed (call in synchronize, after their status is checked).
 void ggml_metal_timing_completed(const id<MTLCommandBuffer> * bufs, int n);
+// The last completed graph's GPU time: busy (summed over its command buffers), span (first start to last end) and the
+// GPU's idle gap before it, in seconds; false before any graph completed. Kept whether or not GGML_METAL_TIMING is set.
+bool ggml_metal_timing_last(double * busy_s, double * span_s, double * gap_s);
 
 // GGML_METAL_TIMING=2: which kernels hold a step's GPU time (ggml-metal-timing-ops.m). When on, the graph is
 // run by ggml_metal_timing_run_per_op in place of the production encode.

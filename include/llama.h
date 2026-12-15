@@ -1112,6 +1112,10 @@ extern "C" {
     // refused (-1): a step reads her. 1 changed, 0 already so.
     LLAMA_API int32_t llama_persona_set_resident(struct llama_persona * persona, bool resident);
     LLAMA_API bool    llama_persona_resident(const struct llama_persona * persona);
+    // Continuum fork: the last graph this context's device completed, on the device's own clock: its work (busy, summed
+    // over its command buffers), its span (first start to last end) and the device's idle gap before it, in us. Read
+    // after the step landed (its logits read). False where no backend times its graphs (CPU; CUDA until it does).
+    LLAMA_API bool    llama_last_graph_gpu(const struct llama_context * ctx, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);
     // The bytes of her storage the device has wrapped (her reached pages): what her residency pins.
     LLAMA_API size_t  llama_persona_reached_bytes(const struct llama_persona * persona);
     // The device her storage is paged on: its recommended working set and every byte it has allocated now, resident or

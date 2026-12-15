@@ -248,6 +248,10 @@ extern "C" {
     // mind's pages, never at a swap), and no submitted work reads a buffer it ends. A backend whose memory is never pinned
     // resident for its device (the CPU's, CUDA's) has nothing to change.
     GGML_API void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident);
+    // Continuum fork: the last graph `backend` completed, on the device's own clock: the time its work ran (busy, summed
+    // over its command buffers), its span (first start to last end) and the device's idle gap before it, in us. False
+    // where the backend does not time its graphs, or before any graph completed.
+    GGML_API bool ggml_backend_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);
     // Continuum fork (paged tensors): `size` bytes of address space on `buft` and no memory, for tensors read only through
     // page tables (ggml_set_pages): nothing allocated, resident or cleared, and any host access to its bytes aborts.
     // NULL where the backend reads no page tables (it has nothing such a tensor could be read through).

@@ -1015,6 +1015,19 @@ static const char * ggml_backend_metal_tuning_device_token(ggml_backend_dev_t de
     return ggml_metal_device_id_token(ggml_metal_device_get_props(ctx_dev)->device_id);
 }
 
+// Continuum fork: the last graph's GPU times on this backend (ggml_backend_last_graph_gpu)
+static bool ggml_backend_metal_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {
+    GGML_UNUSED(backend);
+    double busy = 0.0, span = 0.0, gap = 0.0;
+    if (!ggml_metal_timing_last(&busy, &span, &gap)) {
+        return false;
+    }
+    *busy_us = (int64_t) (busy * 1e6);
+    *span_us = (int64_t) (span * 1e6);
+    *gap_us  = (int64_t) (gap * 1e6);
+    return true;
+}
+
 // Continuum fork (UNIFIED-PAGING.md): a Metal buffer's residency ended or requested (ggml_backend_buffer_set_resident)
 static void ggml_backend_metal_buffer_set_resident(ggml_backend_buffer_t buf, bool resident) {
     if (buf->iface.get_base == ggml_backend_metal_buffer_shared_i.get_base || buf->iface.get_base == ggml_backend_metal_buffer_private_i.get_base) {
@@ -1178,6 +1191,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_buft_alloc_reserved") == 0) { // Continuum fork (paged tensors)
         return (void *)ggml_backend_metal_buft_alloc_reserved;
+    }
+    if (strcmp(name, "ggml_backend_last_graph_gpu") == 0) {
+        return (void *)ggml_backend_metal_last_graph_gpu;
     }
     if (strcmp(name, "ggml_backend_buffer_set_resident") == 0) {
         return (void *)ggml_backend_metal_buffer_set_resident;
