@@ -5246,16 +5246,18 @@ int ggml_metal_op_cross_entropy_loss(ggml_metal_op_t ctx, int idx) {
 static constexpr int64_t FAB_BR_ROWS = 8;
 static constexpr int64_t FAB_BC_KEYS = 16;
 
-// The tiled Q pass (stats, dq) walks its key range serially in each (row block, head) threadgroup, so one row over a
-// deep window is H threadgroups each walking every key (the M5, 2026-12-15: one row over 131072 keys took 501 ms
-// against the forward's 1.9 ms, and a lesson riding a decode at 392k held the Core 18.4 s). Its keys split into ranges
-// so each threadgroup walks about the square root of the window's key blocks: the count balances a range's walk
-// against the partials the merge reads, from the shape alone, and enough row blocks need no split.
+// The tiled Q pass (stats, dq) walks its key range serially in each (row block, KV head) threadgroup, a block being
+// FAB_BR of the group's (row, head) pairs (fa_back.metal fab_row), so one row over a deep window is Hkv threadgroups
+// each walking every key (the M5, 2026-12-15: one row over 131072 keys took 501 ms against the forward's 1.9 ms, and a
+// lesson riding a decode at 392k held the Core 18.4 s). Its keys split into ranges so each threadgroup walks about the
+// square root of the window's key blocks: the count balances a range's walk against the partials the merge reads,
+// from the shape alone, and enough row blocks need no split.
 int ggml_metal_op_flash_attn_back_splits(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_BACK);
     const int64_t N          = op->src[0]->ne[1];
+    const int64_t G          = op->src[0]->ne[2]/op->src[1]->ne[2]; // heads per KV head
     const int64_t blocks     = (ggml_flash_attn_back_n_keys(op) + FAB_BC_KEYS - 1)/FAB_BC_KEYS;
-    const int64_t row_blocks = (N + FAB_BR_ROWS - 1)/FAB_BR_ROWS;
+    const int64_t row_blocks = (N*G + FAB_BR_ROWS - 1)/FAB_BR_ROWS;
     const int64_t wanted     = (int64_t) std::ceil(std::sqrt((double) blocks)/(double) row_blocks);
     const int64_t per        = (blocks + std::max<int64_t>(wanted, 1) - 1)/std::max<int64_t>(wanted, 1); // blocks a range walks
     return per > 0 ? (int) ((blocks + per - 1)/per) : 1;
@@ -5363,12 +5365,13 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
         args.nsplit     = nsplit;
         args.split_keys = ((blocks + nsplit - 1)/nsplit)*bc; // whole key blocks per range
         const int rows  = args.N*args.H;
-        run("stats", (args.N + br - 1)/br, args.H,   nsplit, 32*nsg, shmem);
+        const int rblk  = (rows/args.Hkv + br - 1)/br; // packed (row, head) blocks per KV head
+        run("stats", rblk,                 args.Hkv, nsplit, 32*nsg, shmem);
         if (nsplit > 1) {
             run("stats_merge", (rows + 255)/256, 1, 1, 256, 0);
         }
         run("dkv",   (L + bc - 1)/bc,      args.Hkv, 1,      32*nsg, shmem);
-        run("dq",    (args.N + br - 1)/br, args.H,   nsplit, 32*nsg, shmem);
+        run("dq",    rblk,                 args.Hkv, nsplit, 32*nsg, shmem);
         if (nsplit > 1) {
             run("dq_reduce", (rows*args.D + 255)/256, 1, 1, 256, 0);
         }

@@ -297,14 +297,39 @@ static inline void fab_stage_kv(constant ggml_metal_kargs_flash_attn_back & args
     }
 }
 
-static inline void fab_stage_rows(threadgroup half * dst, device const char * base, uint64_t nb_row, int r0, int n, int Dx,
-        ushort tid, float scale = 1.0f) {
+// A tiled pass's query rows are the (row i, head) pairs of one KV head's group, packed head-fastest at t = i*G + g:
+// a block of FAB_BR rows shares each staged key block across the group's heads, and one row's lesson fills the
+// block with its heads, as the forward's vec kernel does. Row r of the block starting at t0: false past the last.
+static inline bool fab_row(constant ggml_metal_kargs_flash_attn_back & args, int t0, int hk, int r, thread int & i, thread int & h) {
+    const int G = args.H / args.Hkv;
+    const int t = t0 + r;
+    i = t / G;
+    h = hk*G + t % G;
+    return t < args.N*G;
+}
+
+// the block's rows of q (nb_head = nbq2, nb_row = nbq1) or dO (nbd1, nbd2) into threadgroup half, zeros past the last
+static inline void fab_stage_rows(constant ggml_metal_kargs_flash_attn_back & args, threadgroup half * dst, device const char * base,
+        uint64_t nb_head, uint64_t nb_row, int t0, int hk, int Dx, ushort tid, float scale = 1.0f) {
     for (int r = 0; r < FAB_BR; ++r) {
-        device const float * row = (device const float *) (base + (r0 + r)*nb_row);
-        const bool in = r0 + r < n;
+        int i, h;
+        const bool in = fab_row(args, t0, hk, r, i, h);
+        device const float * row = (device const float *) (base + (in ? h*nb_head + i*nb_row : 0));
         for (int c = tid; c < Dx; c += FAB_NSG*32) {
             dst[r*Dx + c] = in ? (half) (row[c]*scale) : (half) 0.0f;
         }
+    }
+}
+
+// each block row's lse and D (scaled by dO's scale) into slse [lse x FAB_BR][D x FAB_BR]
+static inline void fab_stage_lse(constant ggml_metal_kargs_flash_attn_back & args, threadgroup float * slse, device const char * dst,
+        int t0, int hk, float ds, ushort tid) {
+    if (tid < FAB_BR) {
+        device const float * lsev = (device const float *) (dst + args.offs_lse);
+        int i, h;
+        const bool in = fab_row(args, t0, hk, tid, i, h);
+        slse[tid]          = in ? lsev[h*args.N + i] : -INFINITY;
+        slse[FAB_BR + tid] = in ? lsev[args.N*args.H + h*args.N + i]*ds : 0.0f;
     }
 }
 
@@ -346,9 +371,8 @@ kernel void kernel_flash_attn_back_stats(
 
     const float ds = ((device const float *) (dst + args.offs_lse))[2*args.N*args.H]; // the dO scale
     const int D  = args.D;
-    const int h  = tgpig.y;
-    const int i0 = tgpig.x*FAB_BR;
-    const int hk = h / (args.H / args.Hkv);
+    const int hk = tgpig.y;
+    const int t0 = tgpig.x*FAB_BR;
 
     threadgroup half  * sq  = (threadgroup half  *) shmem;
     threadgroup half  * sdo = sq  + FAB_BR*D;
@@ -357,8 +381,10 @@ kernel void kernel_flash_attn_back_stats(
     threadgroup float * ss  = (threadgroup float *) (sv + FAB_BC*D);
     threadgroup float * sdp = ss + FAB_BR*FAB_BC;
 
-    fab_stage_rows(sq,  q + h*args.nbq2, args.nbq1, i0, args.N, D, tiitg);
-    fab_stage_rows(sdo, d + h*args.nbd1, args.nbd2, i0, args.N, D, tiitg, ds);
+    fab_stage_rows(args, sq,  q, args.nbq2, args.nbq1, t0, hk, D, tiitg);
+    fab_stage_rows(args, sdo, d, args.nbd1, args.nbd2, t0, hk, D, tiitg, ds);
+    int i = 0, h = 0; // thread r < FAB_BR owns block row r
+    const bool own = tiitg < FAB_BR && fab_row(args, t0, hk, tiitg, i, h);
 
     // this threadgroup's key range (ggml_metal_op_flash_attn_back_splits): all of them unless the pass is split
     const int jb = tgpig.z*args.split_keys;
@@ -371,8 +397,7 @@ kernel void kernel_flash_attn_back_stats(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tiitg < FAB_BR && i0 + tiitg < args.N) {
-            const int i = i0 + tiitg;
+        if (own) {
             for (int c = 0; c < FAB_BC && j0 + c < je; ++c) {
                 const float sc = ss[tiitg*FAB_BC + c]*args.scale + fa_back_mask(args, mask, j0 + c, i, h);
                 if (sc == -INFINITY) {
@@ -387,16 +412,16 @@ kernel void kernel_flash_attn_back_stats(
             }
         }
     }
-    if (tiitg < FAB_BR && i0 + tiitg < args.N) {
+    if (own) {
         if (args.nsplit > 1) { // this range's partial, merged by kernel_flash_attn_back_stats_merge
-            device float * part = (device float *) (dst + args.offs_part) + 3*((tgpig.z*args.H + h)*args.N + i0 + tiitg);
+            device float * part = (device float *) (dst + args.offs_part) + 3*((tgpig.z*args.H + h)*args.N + i);
             part[0] = m;
             part[1] = l;
             part[2] = a;
         } else {
             device float * lsev = (device float *) (dst + args.offs_lse);
-            lsev[h*args.N + i0 + tiitg]               = m == -INFINITY ? -INFINITY : m + log(l);
-            lsev[args.N*args.H + h*args.N + i0 + tiitg] = m == -INFINITY ? 0.0f : a/l/ds;
+            lsev[h*args.N + i]               = m == -INFINITY ? -INFINITY : m + log(l);
+            lsev[args.N*args.H + h*args.N + i] = m == -INFINITY ? 0.0f : a/l/ds;
         }
     }
 }
@@ -442,14 +467,15 @@ kernel void kernel_flash_attn_back_stats_merge(
 // P and dS of one block from ss / sdp into half sp / sds [FAB_BR][FAB_BC]
 static inline void fab_probs(constant ggml_metal_kargs_flash_attn_back & args, device const char * mask,
         threadgroup const float * ss, threadgroup const float * sdp, threadgroup const float * slse,
-        threadgroup half * sp, threadgroup half * sds, int i0, int j0, int h, ushort tiitg, int je) {
+        threadgroup half * sp, threadgroup half * sds, int t0, int hk, int j0, ushort tiitg, int je) {
     const int r = tiitg / FAB_BC;
     const int c = tiitg % FAB_BC;
-    const int i = i0 + r;
     const int j = j0 + c;
+    int i, h;
+    const bool in = fab_row(args, t0, hk, r, i, h);
     float p = 0.0f;
     float ds = 0.0f;
-    if (i < args.N && j < je && slse[r] != -INFINITY) {
+    if (in && j < je && slse[r] != -INFINITY) {
         const float sc = ss[r*FAB_BC + c]*args.scale + fa_back_mask(args, mask, j, i, h);
         p  = sc == -INFINITY ? 0.0f : exp(sc - slse[r]);
         ds = p*(sdp[r*FAB_BC + c] - slse[FAB_BR + r])*args.scale;
@@ -506,21 +532,16 @@ kernel void kernel_flash_attn_back_dkv(
             gv[r][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
         }
     }
-    device const float * lsev = (device const float *) (dst + args.offs_lse);
-    for (int h = hk*G; h < (hk + 1)*G; ++h) {
-        for (int i0 = 0; i0 < args.N; i0 += FAB_BR) {
+    {
+        for (int t0 = 0; t0 < args.N*G; t0 += FAB_BR) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            fab_stage_rows(sq,  q + h*args.nbq2, args.nbq1, i0, args.N, D, tiitg);
-            fab_stage_rows(sdo, d + h*args.nbd1, args.nbd2, i0, args.N, D, tiitg, ds);
-            if (tiitg < FAB_BR) {
-                const int i = i0 + tiitg;
-                slse[tiitg]          = i < args.N ? lsev[h*args.N + i] : -INFINITY;
-                slse[FAB_BR + tiitg] = i < args.N ? lsev[args.N*args.H + h*args.N + i]*ds : 0.0f;
-            }
+            fab_stage_rows(args, sq,  q, args.nbq2, args.nbq1, t0, hk, D, tiitg);
+            fab_stage_rows(args, sdo, d, args.nbd1, args.nbd2, t0, hk, D, tiitg, ds);
+            fab_stage_lse(args, slse, dst, t0, hk, ds, tiitg);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            fab_probs(args, mask, ss, sdp, slse, sp, sds, i0, j0, h, tiitg, args.M);
+            fab_probs(args, mask, ss, sdp, slse, sp, sds, t0, hk, j0, tiitg, args.M);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             // dV[16 x CW] += P^T[16 x 8] dO[8 x CW];  dK[16 x CW] += dS^T[16 x 8] Q[8 x CW]
             simdgroup_half8x8 pt, dst8, mo, mq;
@@ -577,9 +598,8 @@ kernel void kernel_flash_attn_back_dq(
 
     const float ds = ((device const float *) (dst + args.offs_lse))[2*args.N*args.H]; // the dO scale
     const int D  = args.D;
-    const int h  = tgpig.y;
-    const int i0 = tgpig.x*FAB_BR;
-    const int hk = h / (args.H / args.Hkv);
+    const int hk = tgpig.y;
+    const int t0 = tgpig.x*FAB_BR;
     const int CW = D / FAB_NSG;
     const int c0 = sgitg*CW;
 
@@ -593,14 +613,9 @@ kernel void kernel_flash_attn_back_dq(
     threadgroup half  * sp   = (threadgroup half *) (slse + 2*FAB_BR);
     threadgroup half  * sds  = sp + FAB_BR*FAB_BC;
 
-    fab_stage_rows(sq,  q + h*args.nbq2, args.nbq1, i0, args.N, D, tiitg);
-    fab_stage_rows(sdo, d + h*args.nbd1, args.nbd2, i0, args.N, D, tiitg, ds);
-    device const float * lsev = (device const float *) (dst + args.offs_lse);
-    if (tiitg < FAB_BR) {
-        const int i = i0 + tiitg;
-        slse[tiitg]          = i < args.N ? lsev[h*args.N + i] : -INFINITY;
-        slse[FAB_BR + tiitg] = i < args.N ? lsev[args.N*args.H + h*args.N + i]*ds : 0.0f;
-    }
+    fab_stage_rows(args, sq,  q, args.nbq2, args.nbq1, t0, hk, D, tiitg);
+    fab_stage_rows(args, sdo, d, args.nbd1, args.nbd2, t0, hk, D, tiitg, ds);
+    fab_stage_lse(args, slse, dst, t0, hk, ds, tiitg);
 
     simdgroup_float8x8 gq[FA_BACK_MAX_D/8/FAB_NSG];
     for (int t = 0; t < CW/8; ++t) {
@@ -615,7 +630,7 @@ kernel void kernel_flash_attn_back_dq(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        fab_probs(args, mask, ss, sdp, slse, sp, sds, i0, j0, h, tiitg, je);
+        fab_probs(args, mask, ss, sdp, slse, sp, sds, t0, hk, j0, tiitg, je);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // dQ[8 x CW] += dS[8 x 16] K[16 x CW]
         simdgroup_half8x8 ms, mk;
@@ -635,12 +650,15 @@ kernel void kernel_flash_attn_back_dq(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // split: this range's dQ into the partials after the stats', summed by kernel_flash_attn_back_dq_reduce
     device float * out = args.nsplit > 1
-        ? (device float *) (dst + args.offs_part) + 3*args.nsplit*args.N*args.H + (tgpig.z*args.H*args.N + h*args.N + i0)*D
-        : (device float *) dst + (h*args.N + i0)*D;
+        ? (device float *) (dst + args.offs_part) + 3*args.nsplit*args.N*args.H + tgpig.z*args.H*args.N*D
+        : (device float *) dst;
     const float div = args.nsplit > 1 ? 1.0f : ds;
-    for (int e = tiitg; e < FAB_BR*D; e += FAB_NSG*32) {
-        if (i0 + e / D < args.N) {
-            out[e] = so[e]/div;
+    for (int r = 0; r < FAB_BR; ++r) {
+        int i, h;
+        if (fab_row(args, t0, hk, r, i, h)) {
+            for (int c = tiitg; c < D; c += FAB_NSG*32) {
+                out[(h*args.N + i)*D + c] = so[r*D + c]/div;
+            }
         }
     }
 }
