@@ -229,6 +229,10 @@ public:
     // of a stream, so binding a mind to a stream rewrites that stream's entries and every op reads her storage in place;
     // her storage is wrapped for the device a page at a time, as her rows reach it
     bool persona_paged() const;
+    // its worst-case graph is reserved at the rows its minds have reached, whole pages, never at its address space
+    uint32_t persona_reserve_n_kv(uint32_t full) const;
+    void persona_reserve_meets(uint32_t n_kv); // a step's n_kv (llama_kv_cache_context::apply)
+    bool persona_reserve_outgrown() override;
     bool persona_pages_plan(const std::vector<ggml_backend_buffer_type_t> & bufts); // whether it pages: before K and V are allocated
     ggml_backend_buffer_t persona_alloc(ggml_context_ptr ctx, ggml_backend_buffer_type_t buft);
     void persona_pages_init();
@@ -442,6 +446,8 @@ private:
         std::vector<ggml_tensor *>           k, v;         // per layer: the page tables (I64, [stream * n_stream + page])
         uint32_t                             rows = 0;     // cells per page
         uint32_t                             n_stream = 0; // pages per stream
+        uint32_t                             reserved = 0; // rows the worst-case graph was last reserved at (0: one page)
+        uint32_t                             reached  = 0; // the widest n_kv a step has needed
         ggml_backend_buffer_ptr              zero;         // the page a bound mind's unreached pages read: zeros
         // per stream: what it views while no mind is bound (a request no mind owns, a warmup), storage like hers over
         // anonymous memory, reached a page at a time; it takes only the pages its rows reach

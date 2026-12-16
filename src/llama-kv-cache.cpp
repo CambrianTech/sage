@@ -3231,7 +3231,7 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv, bool single_stream, uint32_t rows) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = rows ? std::min(kv->get_size(), std::max(llama_kv_cache::n_kv_pad, GGML_PAD(rows, llama_kv_cache::n_kv_pad))) : kv->get_size(); // Continuum: a lesson reads its own rows, padded as get_n_kv pads a live step
+    n_kv = rows ? std::min(kv->get_size(), std::max(llama_kv_cache::n_kv_pad, GGML_PAD(rows, llama_kv_cache::n_kv_pad))) : kv->persona_reserve_n_kv(kv->get_size()); // Continuum (paged: the rows reached, llama-kv-cache-pages.cpp): a lesson reads its own rows, padded as get_n_kv pads a live step
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = single_stream || kv->get_n_stream() == 1 ? n_kv : 0; // Continuum: a single-stream context (one mind) reads one stream
@@ -3292,6 +3292,7 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    kv->persona_reserve_meets(n_kv); // Continuum (llama-kv-cache-pages.cpp)
 
     return true;
 }

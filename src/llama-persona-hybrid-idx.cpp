@@ -80,6 +80,13 @@ bool llama_memory_hybrid_idx::persona_storage_viewable() const {
     return llama_memory_hybrid::persona_storage_viewable() && (mem_idx == nullptr || mem_idx->persona_storage_viewable());
 }
 
+// her indexer keys page as her attention does, so each part answers for its own reserve (both asked, never one)
+bool llama_memory_hybrid_idx::persona_reserve_outgrown() {
+    const bool attn = llama_memory_hybrid::persona_reserve_outgrown();
+    const bool idx  = mem_idx != nullptr && mem_idx->persona_reserve_outgrown();
+    return attn || idx;
+}
+
 bool llama_memory_hybrid_idx::persona_pool_set_rows(uint32_t rows) {
     const uint32_t before = persona_pool_rows();
     if (!llama_memory_hybrid::persona_pool_set_rows(rows)) {

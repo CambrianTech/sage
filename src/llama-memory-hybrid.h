@@ -102,6 +102,7 @@ public:
     uint32_t persona_pool_free_cells() const override { return mem_attn->persona_pool_free_cells(); }
     bool persona_pool_set_rows(uint32_t rows) override { return mem_attn->persona_pool_set_rows(rows); }
     uint32_t persona_pool_rows() const override { return mem_attn->persona_pool_rows(); }
+    bool persona_reserve_outgrown() override { return mem_attn->persona_reserve_outgrown(); }
     bool persona_pooled() const override { return mem_attn->persona_pooled(); }
     void lesson_listed(bool listed) override { mem_attn->lesson_listed(listed); }
     // her recurrent state is one cell, needed at every step: it stays; only her attention rows are paged by range

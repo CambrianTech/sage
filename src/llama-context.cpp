@@ -1889,6 +1889,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    persona_reserve_grow(); // Continuum (llama-context-persona.cpp): a paged reserve follows the rows reached
 
     routing_capture_fit(ubatch.n_tokens); // Continuum: the routing capture holds this graph's rows (llama-lived-routing.cpp)
     graph_slot_enter(ubatch); // Continuum: this mind's own slot, where her kept graph is (llama-graph-slots.cpp)

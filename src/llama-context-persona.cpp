@@ -445,6 +445,17 @@ bool llama_persona_pool_set_rows(llama_context * ctx, uint32_t rows) {
     return ctx->persona_pool_set_rows(rows);
 }
 
+// A paged cache reserves its worst-case graph at the rows its minds have reached (llama-kv-cache-pages.cpp): a step
+// that reached past them retakes the reserve, whole pages wider, after its memory is applied and before its graph is
+// built, so the scheduler never meets a graph larger than it holds (it would retake it at that one step's width, again
+// at each 256-row pad).
+void llama_context::persona_reserve_grow() {
+    if (memory && memory->persona_reserve_outgrown()) {
+        sched_need_reserve = true;
+        sched_reserve();
+    }
+}
+
 // The worst-case graph is reserved at a mind's rows (llama_kv_cache::persona_pool_reserve_rows), so more rows than
 // it was last reserved for retakes it here, before this returns: what the context holds is then true for whoever
 // reads memory next (an admission check), not only after a first decode. Fewer needs nothing (an upper bound).

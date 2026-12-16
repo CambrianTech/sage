@@ -35,6 +35,33 @@ bool llama_kv_cache::persona_paged() const {
     return !persona_pages.k.empty();
 }
 
+// The worst-case graph of a paged cache is reserved at the rows its minds have reached, whole pages, never at its
+// address space: reserved at a 1,048,576-token window a stream took 5.7 GB of Metal compute, 10.1 GB for one, though a
+// step's mask spans only the cells used (get_n_kv); minds near 300k paid for 1M (the M5, 2026-12-16 04:34Z,
+// pool_footprint). A step that needs more than was reserved says so (persona_reserve_meets), and the context retakes
+// the reserve before it builds that step (llama_context::persona_reserve_grow), a page at a time so it is retaken at
+// most once per page a mind's rows cross. Unpaged caches reserve as upstream does.
+uint32_t llama_kv_cache::persona_reserve_n_kv(uint32_t full) const {
+    if (!persona_paged()) {
+        return full;
+    }
+    return std::min(full, std::max(persona_pages.rows, persona_pages.reserved));
+}
+
+void llama_kv_cache::persona_reserve_meets(uint32_t n_kv) {
+    if (persona_paged()) {
+        persona_pages.reached = std::max(persona_pages.reached, n_kv);
+    }
+}
+
+bool llama_kv_cache::persona_reserve_outgrown() {
+    if (!persona_paged() || persona_pages.reached <= persona_reserve_n_kv(get_size())) {
+        return false;
+    }
+    persona_pages.reserved = std::min(get_size(), (uint32_t) GGML_PAD(persona_pages.reached, persona_pages.rows));
+    return true;
+}
+
 namespace {
 size_t offset_in(ggml_backend_buffer_t buf, const void * at) {
     return static_cast<const char *>(at) - static_cast<const char *>(ggml_backend_buffer_get_base(buf));

@@ -93,6 +93,7 @@ public:
     // of her own (where both caches page): llama-persona-hybrid-idx.cpp
     size_t persona_storage_bytes() const override;
     bool persona_pool_set_rows(uint32_t rows) override;
+    bool persona_reserve_outgrown() override;
     llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) override;
     llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) override;
     bool persona_storage_viewable() const override;
