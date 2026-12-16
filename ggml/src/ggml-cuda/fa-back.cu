@@ -47,16 +47,16 @@ static __device__ __forceinline__ float fa_back_mask(const fa_back_args & a, con
 constexpr int FA_BACK_WARPS = 16;
 constexpr int FA_BACK_SPLIT_D = 256;
 
-template <typename T, int W>
-static __global__ void fa_back_q(const fa_back_args a, const char * q, const char * k, const char * v, const char * mask,
+template <typename T, int W, int Width>
+static __global__ void __launch_bounds__(W*WARP_SIZE) fa_back_q(const fa_back_args a, const char * q, const char * k, const char * v, const char * mask,
         const char * d, char * dst) {
     const int lane = threadIdx.x % WARP_SIZE;
     const int warp = threadIdx.x / WARP_SIZE;
     const int i  = blockIdx.x % a.N;
     const int h  = blockIdx.x / a.N;
     const int hk = h / (a.H / a.Hkv);
-    const int nq = a.D  / WARP_SIZE;
-    const int nv = a.Dv / WARP_SIZE;
+    const int nq = (Width ? Width : a.D) / WARP_SIZE;
+    const int nv = (Width ? Width : a.Dv) / WARP_SIZE;
 
     float qr[FA_BACK_MAX_D/WARP_SIZE], dr[FA_BACK_MAX_D/WARP_SIZE], ac[FA_BACK_MAX_D/WARP_SIZE], bc[FA_BACK_MAX_D/WARP_SIZE];
     for (int c = 0; c < nq; ++c) {
@@ -273,8 +273,8 @@ bool ggml_cuda_flash_attn_back_supported(const ggml_tensor * op) {
            (mask == nullptr || mask->type == GGML_TYPE_F16);
 }
 
-template <typename T>
-static void fa_back_launch(const fa_back_args & a, const ggml_tensor * dst, cudaStream_t stream) {
+template <typename T, int Width>
+static void fa_back_launch_width(const fa_back_args & a, const ggml_tensor * dst, cudaStream_t stream) {
     const char * q    = (const char *) dst->src[0]->data;
     const char * k    = (const char *) dst->src[1]->data;
     const char * v    = (const char *) dst->src[2]->data;
@@ -284,15 +284,27 @@ static void fa_back_launch(const fa_back_args & a, const ggml_tensor * dst, cuda
     const int L = a.M - a.kv0;
     fa_back_scale<<<1, FA_BACK_SCALE_NT, 0, stream>>>(a, d, out);
     // Q writes each row's lse and D; KV reads them: same stream, in order
-    // On SM120 with 32 heads the split won at 2 and 4 queries but lost at 8.
+    // The multi-query crossover was measured only on SM120 (32 heads, FP16,
+    // 8192 keys). The split won at 2 and 4 queries but lost at 8.
     const bool split_q = a.N == 1 || (a.N <= 4 && a.N*a.H <= 128);
     if (split_q && a.D <= FA_BACK_SPLIT_D && a.M >= FA_BACK_WARPS*WARP_SIZE) {
-        fa_back_q<T, FA_BACK_WARPS><<<a.N*a.H, FA_BACK_WARPS*WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+        fa_back_q<T, FA_BACK_WARPS, Width><<<a.N*a.H, FA_BACK_WARPS*WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
     } else {
-        fa_back_q<T, 1><<<a.N*a.H, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+        fa_back_q<T, 1, Width><<<a.N*a.H, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
     }
     if (L > 0) {
         fa_back_kv<T><<<L*a.Hkv, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+    }
+}
+
+template <typename T>
+static void fa_back_launch(const fa_back_args & a, const ggml_tensor * dst, cudaStream_t stream) {
+    // A constant width lets CUDA keep the Q pass accumulators in registers.
+    // Unequal Q and V widths require independent loop bounds.
+    if (a.D == 256 && a.Dv == 256) {
+        fa_back_launch_width<T, 256>(a, dst, stream);
+    } else {
+        fa_back_launch_width<T, 0>(a, dst, stream);
     }
 }
 
