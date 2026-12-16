@@ -157,9 +157,12 @@ llama_persona_move llama_memory_hybrid_idx::persona_pool_load_from(llama_seq_id 
 // sequence at most one partial pool beside them. Counted per sequence there, Qwen4 at a 1,048,576-cell pool of 20
 // minds reserved the list twenty times over: 89,662 MiB of Metal against 21,642 at one (pool_quote, the M5, 2026-12-11
 // 22:2xZ), and creation was refused asking 78,424,251,968 bytes of compute (22:11Z).
+// A paged cache holds kv_size as address space: its pools are counted over the rows its minds have reached (the
+// attention's reserve, llama-kv-cache-pages.cpp), or a 1M window's 262,144 pools were scored by each of a ubatch's
+// 2,048 tokens, 2 GiB of f32 a stream (the M5, 2026-12-16 05:1xZ: Metal compute 3,867 MiB at one stream, 7,466 at two).
 uint32_t llama_memory_hybrid_idx::kpool_count_max() const {
     const auto *   idx   = get_mem_idx();
-    const uint64_t whole = idx->get_size() / get_kpool();
+    const uint64_t whole = idx->persona_reserve_n_kv(idx->get_size()) / get_kpool();
     const uint64_t max   = idx->get_n_stream() == 1
         ? whole + idx->get_n_seq_max()
         : whole * idx->get_n_seq_max();
