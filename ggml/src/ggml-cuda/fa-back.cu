@@ -42,7 +42,7 @@ static __device__ __forceinline__ float fa_back_mask(const fa_back_args & a, con
     return __half2float(((const half *) (mask + i*a.nbm1 + (h % a.nem2)*a.nbm2))[j]);
 }
 
-// A single query exposes only H warps. Divide its window across a block, with
+// Small batches expose few query warps. Split each window across a block, with
 // partial sums in shared memory only. Wider batches parallelize over queries.
 constexpr int FA_BACK_WARPS = 16;
 constexpr int FA_BACK_SPLIT_D = 256;
@@ -284,8 +284,10 @@ static void fa_back_launch(const fa_back_args & a, const ggml_tensor * dst, cuda
     const int L = a.M - a.kv0;
     fa_back_scale<<<1, FA_BACK_SCALE_NT, 0, stream>>>(a, d, out);
     // Q writes each row's lse and D; KV reads them: same stream, in order
-    if (a.N == 1 && a.D <= FA_BACK_SPLIT_D && a.M >= FA_BACK_WARPS*WARP_SIZE) {
-        fa_back_q<T, FA_BACK_WARPS><<<a.H, FA_BACK_WARPS*WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+    // On SM120 with 32 heads the split won at 2 and 4 queries but lost at 8.
+    const bool split_q = a.N == 1 || (a.N <= 4 && a.N*a.H <= 128);
+    if (split_q && a.D <= FA_BACK_SPLIT_D && a.M >= FA_BACK_WARPS*WARP_SIZE) {
+        fa_back_q<T, FA_BACK_WARPS><<<a.N*a.H, FA_BACK_WARPS*WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
     } else {
         fa_back_q<T, 1><<<a.N*a.H, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
     }
