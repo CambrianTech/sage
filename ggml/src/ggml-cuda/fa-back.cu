@@ -1,7 +1,7 @@
 // FLASH_ATTN_BACK: the gradients of FLASH_ATTN_EXT, recomputing the scores instead of keeping them, so
 // the memory is the gradients alone. A port of Metal's per-row path (kernels/fa_back.metal,
 // kernel_flash_attn_back_{scale,q,kv}) and the CPU reference (ggml-cpu ops.cpp
-// ggml_compute_forward_flash_attn_back_f32): one warp per row, each lane holding every 32nd element.
+// ggml_compute_forward_flash_attn_back_f32): one or more warps per row, each lane holding every 32nd element.
 //   pass Q, per query row and head: the row's log-sum-exp over the window, then in one more sweep
 //          D = sum_j p_j dp_j, A = sum_j p_j dp_j k_j and B = sum_j p_j k_j, so dq = scale (A - D B);
 //          lse and D go to the scratch after dV for the KV pass.
@@ -42,10 +42,16 @@ static __device__ __forceinline__ float fa_back_mask(const fa_back_args & a, con
     return __half2float(((const half *) (mask + i*a.nbm1 + (h % a.nem2)*a.nbm2))[j]);
 }
 
-template <typename T>
+// A single query exposes only H warps. Divide its window across a block, with
+// partial sums in shared memory only. Wider batches parallelize over queries.
+constexpr int FA_BACK_WARPS = 16;
+constexpr int FA_BACK_SPLIT_D = 256;
+
+template <typename T, int W>
 static __global__ void fa_back_q(const fa_back_args a, const char * q, const char * k, const char * v, const char * mask,
         const char * d, char * dst) {
-    const int lane = threadIdx.x;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
     const int i  = blockIdx.x % a.N;
     const int h  = blockIdx.x / a.N;
     const int hk = h / (a.H / a.Hkv);
@@ -65,7 +71,7 @@ static __global__ void fa_back_q(const fa_back_args a, const char * q, const cha
     // the log-sum-exp, online
     float m = -INFINITY;
     float l = 0.0f;
-    for (int j = 0; j < a.M; ++j) {
+    for (int j = warp; j < a.M; j += W) {
         const float mj = fa_back_mask(a, mask, j, i, h);
         if (mj == -INFINITY) {
             continue;
@@ -80,12 +86,30 @@ static __global__ void fa_back_q(const fa_back_args a, const char * q, const cha
         l = l*expf(m - mn) + expf(s - mn);
         m = mn;
     }
+    if constexpr (W > 1) {
+        __shared__ float maxima[W], sums[W];
+        if (lane == 0) {
+            maxima[warp] = m;
+            sums[warp] = l;
+        }
+        __syncthreads();
+        for (int w = 0; w < W; ++w) {
+            m = fmaxf(m, maxima[w]);
+        }
+        // A fully masked query has no finite maximum. Keep its lse at -inf.
+        if (m != -INFINITY) {
+            l = 0.0f;
+            for (int w = 0; w < W; ++w) {
+                l += sums[w]*expf(maxima[w] - m);
+            }
+        }
+    }
     const float lse = m == -INFINITY ? -INFINITY : m + logf(l);
 
     // D, A and B in one sweep
     float dd = 0.0f;
     if (lse != -INFINITY) {
-        for (int j = 0; j < a.M; ++j) {
+        for (int j = warp; j < a.M; j += W) {
             const float mj = fa_back_mask(a, mask, j, i, h);
             if (mj == -INFINITY) {
                 continue;
@@ -111,6 +135,28 @@ static __global__ void fa_back_q(const fa_back_args a, const char * q, const cha
         }
     }
 
+    if constexpr (W > 1) {
+        __shared__ float ds[W], as[W][FA_BACK_SPLIT_D], bs[W][FA_BACK_SPLIT_D];
+        if (lane == 0) {
+            ds[warp] = dd;
+        }
+        for (int c = 0; c < nq; ++c) {
+            as[warp][lane + WARP_SIZE*c] = ac[c];
+            bs[warp][lane + WARP_SIZE*c] = bc[c];
+        }
+        __syncthreads();
+        if (warp != 0) {
+            return;
+        }
+        // Reduce in a fixed order. Only this warp publishes dQ and the KV scratch.
+        for (int w = 1; w < W; ++w) {
+            dd += ds[w];
+            for (int c = 0; c < nq; ++c) {
+                ac[c] += as[w][lane + WARP_SIZE*c];
+                bc[c] += bs[w][lane + WARP_SIZE*c];
+            }
+        }
+    }
     float * dq = (float *) dst + ((size_t) h*a.N + i)*a.D;
     for (int c = 0; c < nq; ++c) {
         dq[lane + WARP_SIZE*c] = a.scale*(ac[c] - dd*bc[c]);
@@ -212,7 +258,7 @@ static __global__ void fa_back_scale(const fa_back_args a, const char * d, char 
 }
 
 bool ggml_cuda_flash_attn_back_supported(const ggml_tensor * op) {
-    // one warp per row: head sizes a multiple of 32, at most FA_BACK_MAX_D (Metal's rule exactly, so a
+    // head sizes a multiple of 32, at most FA_BACK_MAX_D (Metal's rule exactly, so a
     // node that has either native kernel takes the same graph)
     const ggml_tensor * q = op->src[0];
     const ggml_tensor * k = op->src[1];
@@ -238,7 +284,11 @@ static void fa_back_launch(const fa_back_args & a, const ggml_tensor * dst, cuda
     const int L = a.M - a.kv0;
     fa_back_scale<<<1, FA_BACK_SCALE_NT, 0, stream>>>(a, d, out);
     // Q writes each row's lse and D; KV reads them: same stream, in order
-    fa_back_q<T><<<a.N*a.H, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+    if (a.N == 1 && a.D <= FA_BACK_SPLIT_D && a.M >= FA_BACK_WARPS*WARP_SIZE) {
+        fa_back_q<T, FA_BACK_WARPS><<<a.H, FA_BACK_WARPS*WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+    } else {
+        fa_back_q<T, 1><<<a.N*a.H, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
+    }
     if (L > 0) {
         fa_back_kv<T><<<L*a.Hkv, WARP_SIZE, 0, stream>>>(a, q, k, v, mask, d, out);
     }
