@@ -48,20 +48,25 @@ void ggml_metal_queue_hold(id<MTLCommandQueue> queue, void * rset, bool hold) {
         if (queue == nil || rset == NULL) {
             return;
         }
-        id<MTLResidencySet> held = held_by(queue);
-        if (held == nil) {
-            return;
-        }
-        for (id<MTLAllocation> allocation in ((id<MTLResidencySet>) rset).allAllocations) {
-            if (hold) {
-                [held addAllocation:allocation];
-            } else {
-                [held removeAllocation:allocation];
+        // In a pool of its own: `allAllocations` is an autoreleased array that retains every buffer in it, and the
+        // engine's thread has no pool, so outside one the array is never released and neither is any page buffer it
+        // names (the M5, 2026-12-17: each mind that bound and left kept 1.68 GB on the device, 13.5 GB after eight).
+        @autoreleasepool {
+            id<MTLResidencySet> held = held_by(queue);
+            if (held == nil) {
+                return;
             }
-        }
-        [held commit];
-        if (hold) {
-            [held requestResidency];
+            for (id<MTLAllocation> allocation in ((id<MTLResidencySet>) rset).allAllocations) {
+                if (hold) {
+                    [held addAllocation:allocation];
+                } else {
+                    [held removeAllocation:allocation];
+                }
+            }
+            [held commit];
+            if (hold) {
+                [held requestResidency];
+            }
         }
     }
 #else
