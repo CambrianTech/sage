@@ -335,6 +335,11 @@ extern "C" {
     // ("" when it did not refuse): a node the device backend cannot run, or the memory gate.
     GGML_API const char * ggml_opt_refusal(ggml_opt_context_t opt_ctx);
 
+    // Whether the last evaluation's update left a value that is not finite and was put back: the parameters, moments
+    // and step count are bit for bit what they were, its gradients are dropped, and ggml_opt_refusal names the tensor.
+    // The evaluation's forward pass stands. Graphs built per step only (ggml_opt_prepare_alloc).
+    GGML_API bool ggml_opt_update_undone(ggml_opt_context_t opt_ctx);
+
     // Caps what a graph may add on each non-CPU device, over and above the device's own free
     // figure (0 = no cap). For callers that know physical memory better than the driver does: on
     // Windows (WDDM) a CUDA device reports nearly the whole card free beside other processes, and

@@ -388,6 +388,75 @@ static void run_manual(bool abandon_first_chunk = false, bool revoke_after_commi
     ggml_backend_free(cpu);
 }
 
+// what this catches: an update whose gradient is not finite, or is finite and overflows when AdamW squares it, left in
+// the parameters or the moments (the M5, 2026-12-17: every tensor of a shadow NaN at its first step). Refused, it leaves
+// the weight, both moments and the step count bit for bit as they were, her last update still savable, and the next
+// good update lands where it does for a learner that never met the bad ones.
+static void run_update_undone(bool use_gpu) {
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t gpu = use_gpu ? ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr) : nullptr;
+    CHECK(cpu && (!use_gpu || gpu));
+    ggml_backend_t backends[] = { gpu ? gpu : cpu, cpu };
+
+    // the weight after each update of the gradients `xs` (the loss is the sum of w x, so x is the gradient)
+    auto learn = [&](std::initializer_list<float> xs) {
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, gpu ? 2 : 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
+        ggml_init_params sp = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx_static = ggml_init(sp);
+        ggml_tensor * w = ggml_new_tensor_1d(ctx_static, GGML_TYPE_F32, 1);
+        ggml_set_name(w, "weight");
+        ggml_set_param(w);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_static, backends[0]);
+        float now = 1.0f;
+        ggml_backend_tensor_set(w, &now, 0, sizeof(float));
+        ggml_opt_params params = ggml_opt_default_params(sched, GGML_OPT_LOSS_TYPE_SUM);
+        params.optimizer    = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+        params.get_opt_pars = adam_pars;
+        ggml_opt_context_t opt_ctx = ggml_opt_init(params);
+        std::vector<uint8_t> state;
+        for (const float x_val : xs) {
+            ggml_init_params cp = { GGML_DEFAULT_GRAPH_SIZE * ggml_tensor_overhead() + 4 * ggml_graph_overhead_custom(GGML_DEFAULT_GRAPH_SIZE, true), nullptr, true };
+            ggml_context * ctx_compute = ggml_init(cp);
+            ggml_tensor * x  = ggml_new_tensor_1d(ctx_compute, GGML_TYPE_F32, 1);
+            ggml_tensor * wx = ggml_mul(ctx_compute, w, x);
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx_compute, GGML_DEFAULT_GRAPH_SIZE, true);
+            ggml_build_forward_expand(gf, wx);
+            ggml_opt_prepare_alloc(opt_ctx, ctx_compute, gf, x, wx);
+            CHECK(ggml_opt_alloc(opt_ctx, true));
+            ggml_backend_tensor_set(x, &x_val, 0, sizeof(float));
+            const int64_t steps = ggml_opt_committed_steps(opt_ctx);
+            ggml_opt_eval(opt_ctx, nullptr);
+            ggml_free(ctx_compute);
+            float after;
+            ggml_backend_tensor_get(w, &after, 0, sizeof(float));
+            const bool good = std::isfinite(x_val) && std::isfinite(x_val * x_val);
+            if ((ggml_opt_refusal(opt_ctx)[0] == '\0') != good) {
+                fprintf(stderr, "gradient %g: weight %g -> %g, refusal \"%s\"\n", x_val, now, after, ggml_opt_refusal(opt_ctx));
+                exit(1);
+            }
+            CHECK(ggml_opt_update_undone(opt_ctx) == !good);
+            CHECK(ggml_opt_committed_steps(opt_ctx) == steps + good);
+            // the write carries the gradient too, which an undone update has dropped: the moments are read by the next step
+            const auto saved = saved_state(opt_ctx);
+            CHECK(!saved.empty() && (state.empty() || saved.size() == state.size()));
+            if (!good) { CHECK(memcmp(&after, &now, sizeof(float)) == 0); }
+            state = saved;
+            now = after;
+        }
+        ggml_opt_free(opt_ctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx_static);
+        ggml_backend_sched_free(sched);
+        return now;
+    };
+    const float clean = learn({ 2.0f, 3.0f, -1.0f });
+    const float met   = learn({ 2.0f, NAN, 3.0f, 1e25f, INFINITY, -1.0f });
+    CHECK(memcmp(&clean, &met, sizeof(float)) == 0 && "the moments and the step count are those of the good updates alone");
+    if (gpu) { ggml_backend_free(gpu); }
+    ggml_backend_free(cpu);
+    printf("PASS an update that is not finite is undone whole (%s)\n", use_gpu ? "gpu" : "cpu");
+}
+
 // what this catches: the CPU backend refusing the learn graph's loss. The loss labels each row by index (I32), with
 // per-row weights; upstream's supports_op takes only F32 inputs for it (#33190), so on a node whose learn graph runs
 // on the CPU no backend took the node and the scheduler aborted (IntelMac, 2026-12-10, continuum card c03134d0).
@@ -933,6 +1002,8 @@ int main() {
         printf("PASS CUDA staged measurement matches both backend allocations\n");
         printf("PASS CUDA optimizer continuation commits once across periods 1/2/3\n");
     }
+    run_update_undone(false);
+    if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) { run_update_undone(true); }
     run_cpu_takes_the_indexed_loss();
     run(1);
     run(2);

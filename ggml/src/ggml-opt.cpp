@@ -120,6 +120,9 @@ struct ggml_opt_context {
     struct ggml_tensor * label_weights      = nullptr;
     // ggml_opt_prepare_alloc_head: the outputs' row slices, in row order (empty: one outputs)
     std::vector<struct ggml_tensor *> output_slices;
+    // Continuum: every parameter and moment as it stood before the running update, held only while it runs
+    std::vector<std::pair<struct ggml_tensor *, std::vector<float>>> before_update;
+    bool update_undone = false; // the last evaluation's update was not finite and was put back; its forward stands
 
     int64_t iter               = 1;
     int32_t opt_period         = 1;
@@ -2102,6 +2105,51 @@ bool ggml_opt_alloc_for_restore(ggml_opt_context_t opt_ctx) {
     return allocated;
 }
 
+// Continuum: an update is whole or it did not happen. AdamW writes the parameters and both moments in place, so one
+// gradient that is not finite (or whose square overflows) ruins all three for good: the M5, 2026-12-17, every tensor
+// of a 35B shadow NaN at its first step. What the update changes is read to the host before it runs.
+static void opt_update_begin(ggml_opt_context_t opt_ctx) {
+    opt_ctx->before_update.clear();
+    auto keep = [&](ggml_tensor * t) {
+        GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t));
+        std::vector<float> values((size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, values.data(), 0, ggml_nbytes(t));
+        opt_ctx->before_update.emplace_back(t, std::move(values));
+    };
+    for (int i = 0; i < opt_ctx->gf->n_nodes; ++i) {
+        ggml_tensor * node = opt_ctx->gf->nodes[i];
+        if (!(node->flags & GGML_TENSOR_FLAG_PARAM)) { continue; }
+        keep(node);
+        for (auto * moments : { &opt_ctx->param_m, &opt_ctx->param_v }) {
+            if (const auto it = moments->find(node); it != moments->end()) { keep(it->second); }
+        }
+    }
+}
+
+// The first tensor the finished update left with a value that is not finite; null when there is none.
+static const ggml_tensor * opt_update_broken(ggml_opt_context_t opt_ctx) {
+    std::vector<float> after;
+    for (const auto & [t, before] : opt_ctx->before_update) {
+        after.resize(before.size());
+        ggml_backend_tensor_get(t, after.data(), 0, ggml_nbytes(t));
+        if (!std::all_of(after.begin(), after.end(), [](float x) { return std::isfinite(x); })) { return t; }
+    }
+    return nullptr;
+}
+
+// Put back, bit for bit, what the update changed, and drop the gradients it was made from.
+static void opt_update_undo(ggml_opt_context_t opt_ctx) {
+    for (const auto & [t, before] : opt_ctx->before_update) {
+        ggml_backend_tensor_set(t, before.data(), 0, ggml_nbytes(t));
+    }
+    opt_ctx->before_update.clear();
+    for (auto & entry : opt_ctx->param_grad_acc) { ggml_set_zero(entry.second); }
+    // loss_grad_acc stays: it is the loss's own gradient, the constant every backward starts from
+    opt_ctx->period_fresh  = true;
+    opt_ctx->opt_i         = 0;
+    opt_ctx->update_undone = true;
+}
+
 enum ggml_status ggml_opt_eval_step(ggml_opt_context_t opt_ctx, ggml_opt_result_t result,
         int max_nodes, bool * complete) {
     GGML_ASSERT(complete);
@@ -2152,13 +2200,26 @@ enum ggml_status ggml_opt_eval_step(ggml_opt_context_t opt_ctx, ggml_opt_result_
         }
     }
 
+    if (!pending && opt_ctx->allocated_graph == opt_ctx->gb_opt && !opt_ctx->static_graphs) { opt_update_begin(opt_ctx); }
     opt_ctx->evaluation_attempted = true;
+    opt_ctx->update_undone = false;
     opt_ctx->checkpoint_ready = false;
     bool graph_complete = max_nodes == 0;
     const enum ggml_status status = max_nodes == 0
         ? ggml_backend_sched_graph_compute(opt_ctx->backend_sched, opt_ctx->allocated_graph_copy)
         : ggml_backend_sched_graph_step(opt_ctx->backend_sched, opt_ctx->allocated_graph_copy, max_nodes, &graph_complete);
     if (status == GGML_STATUS_SUCCESS && !graph_complete) { return status; }
+    if (const ggml_tensor * broken = status == GGML_STATUS_SUCCESS ? opt_update_broken(opt_ctx) : nullptr) {
+        opt_ctx->refusal = std::string("the update left \"") + broken->name + "\" with values that are not finite: it was "
+            "undone, and the parameters, moments and step count are as they were before it";
+        GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
+        opt_update_undo(opt_ctx);
+        opt_ctx->checkpoint_ready = opt_ctx->checkpoint_trusted && opt_ctx->checkpoint_committed; // the last update still stands
+        opt_disarm_evaluation(opt_ctx);
+        *complete = true;
+        return GGML_STATUS_FAILED;
+    }
+    opt_ctx->before_update.clear();
     opt_ctx->checkpoint_trusted &= status == GGML_STATUS_SUCCESS;
     opt_ctx->checkpoint_ready = opt_ctx->checkpoint_trusted && opt_ctx->allocated_graph == opt_ctx->gb_opt;
     opt_ctx->checkpoint_committed = opt_ctx->checkpoint_trusted && (opt_ctx->checkpoint_committed || opt_ctx->checkpoint_ready);
@@ -2445,6 +2506,10 @@ GGML_API const char * ggml_opt_optimizer_name(enum ggml_opt_optimizer_type o) {
         default:
             return "undefined";
     };
+}
+
+bool ggml_opt_update_undone(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->update_undone;
 }
 
 const char * ggml_opt_refusal(ggml_opt_context_t opt_ctx) {

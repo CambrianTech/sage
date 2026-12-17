@@ -725,8 +725,14 @@ bool llama_context::opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const l
     ggml_opt_eval(opt_ctx, opt_result_active);
     ggml_free(ctx_compute_opt);
     if (const char * why = ggml_opt_refusal(opt_ctx); why[0] != '\0') {
-        // the backend failed the graph (ggml_opt_eval): the run fails, as a refused graph does
+        if (opt_lesson_open && ggml_opt_update_undone(opt_ctx)) {
+            // a lesson riding a decode: its update was put back and nothing committed, and the decode's own rows were
+            // computed whole. The lesson ends; the decode stands (a hybrid's recurrent state cannot give rows back)
+            opt_failure = why;
+            return opt_lesson(0);
+        }
         opt_fail(why);
+        // the backend failed the graph (ggml_opt_eval): the run fails, as a refused graph does
         return false;
     }
     if (xc != nullptr && !res->t_walk_state.empty()) {
