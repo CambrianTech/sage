@@ -399,10 +399,13 @@ kernel void kernel_flash_attn_back_stats(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (own) {
             for (int c = 0; c < FAB_BC && j0 + c < je; ++c) {
-                const float sc = ss[tiitg*FAB_BC + c]*args.scale + fa_back_mask(args, mask, j0 + c, i, h);
-                if (sc == -INFINITY) {
+                // the mask alone says a key is out: its score is computed with the tile, and a cache row nothing was
+                // written to holds anything, NaN included (the M5's 35B, 2026-12-17: a first step all NaN)
+                const float mj = fa_back_mask(args, mask, j0 + c, i, h);
+                if (mj == -INFINITY) {
                     continue;
                 }
+                const float sc = ss[tiitg*FAB_BC + c]*args.scale + mj;
                 const float mn = max(m, sc);
                 const float r  = exp(m - mn);
                 const float e  = exp(sc - mn);
@@ -476,12 +479,31 @@ static inline void fab_probs(constant ggml_metal_kargs_flash_attn_back & args, d
     float p = 0.0f;
     float ds = 0.0f;
     if (in && j < je && slse[r] != -INFINITY) {
-        const float sc = ss[r*FAB_BC + c]*args.scale + fa_back_mask(args, mask, j, i, h);
-        p  = sc == -INFINITY ? 0.0f : exp(sc - slse[r]);
-        ds = p*(sdp[r*FAB_BC + c] - slse[FAB_BR + r])*args.scale;
+        const float mj = fa_back_mask(args, mask, j, i, h);
+        if (mj != -INFINITY) {
+            p  = exp(ss[r*FAB_BC + c]*args.scale + mj - slse[r]);
+            ds = p*(sdp[r*FAB_BC + c] - slse[FAB_BR + r])*args.scale;
+        }
     }
     sp [r*FAB_BC + c] = (half) p;
     sds[r*FAB_BC + c] = (half) ds;
+}
+
+// Before dS K: a staged key no row of the block takes a gradient from is zeroed, since a masked key's row may hold NaN
+// and 0 x NaN is NaN. Thread t owns key t % FAB_BC and an eighth of its columns.
+static inline void fab_drop_unread_keys(threadgroup half * sk, threadgroup const half * sds, int D, ushort tid) {
+    const int key  = tid % FAB_BC;
+    const int cols = D / (FAB_NSG*32/FAB_BC);
+    bool read = false;
+    for (int r = 0; r < FAB_BR; ++r) {
+        read = read || sds[r*FAB_BC + key] != 0.0h;
+    }
+    if (!read) {
+        threadgroup half * row = sk + key*D + (tid / FAB_BC)*cols;
+        for (int c = 0; c < cols; ++c) {
+            row[c] = 0.0h;
+        }
+    }
 }
 
 template <typename T>
@@ -631,6 +653,8 @@ kernel void kernel_flash_attn_back_dq(
         fab_scores(sq, sdo, sk, sv, ss, sdp, D, sgitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         fab_probs(args, mask, ss, sdp, slse, sp, sds, t0, hk, j0, tiitg, je);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        fab_drop_unread_keys(sk, sds, D, tiitg);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // dQ[8 x CW] += dS[8 x 16] K[16 x CW]
         simdgroup_half8x8 ms, mk;

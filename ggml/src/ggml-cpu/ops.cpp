@@ -9894,7 +9894,9 @@ static void ggml_compute_forward_flash_attn_back_f32(
             for (int64_t j = 0; j < M; ++j) {
                 k_row(j, hk, kr);
                 for (int64_t b = 0; b < nb; ++b) {
-                    s[b*M + j] = dot(qb + b*D, kr, D)*scale + ggml_fa_back_mask(mask, j, i0 + b, h);
+                    // a masked key is never scored: a cache row nothing was written to holds anything, NaN included
+                    const float mj = ggml_fa_back_mask(mask, j, i0 + b, h);
+                    s[b*M + j] = mj == -INFINITY ? -INFINITY : dot(qb + b*D, kr, D)*scale + mj;
                 }
             }
             for (int64_t b = 0; b < nb; ++b) {

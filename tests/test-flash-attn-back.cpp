@@ -19,7 +19,7 @@
 #include <string>
 #include <vector>
 
-struct shape { int64_t d, h, hkv, m, n; int tile; int64_t filled = 0; }; // filled: the cache rows written so far (0: all of them)
+struct shape { int64_t d, h, hkv, m, n; int tile; int64_t filled = 0; bool stale = false; }; // filled: the cache rows written so far (0: all of them); stale: the rest hold NaN
 
 // d(sum(out * w)) / d{q, k, v}, read in logical order
 static bool grads(ggml_backend_t be, bool flash, const shape & s, ggml_type kv_type, std::vector<float> (&g)[3]) {
@@ -73,6 +73,11 @@ static bool grads(ggml_backend_t be, bool flash, const shape & s, ggml_type kv_t
                 e = ggml_fp16_to_fp32(ggml_fp32_to_fp16(e)); // F16-exact, so both paths see one value
             }
         }
+        if (flash && s.stale && (t == k || t == v)) { // the reference reads the same cache with those rows clean
+            for (size_t e = 0; e < x.size(); ++e) {
+                if ((int64_t) (e / s.d) % s.m >= s.filled) { x[e] = NAN; }
+            }
+        }
         ggml_backend_tensor_set(t, x.data(), 0, x.size()*sizeof(float));
     }
     // causal over the LAST n positions, the way a chunk sits after its context
@@ -116,6 +121,9 @@ int main() {
         { 256, 16, 2,   256, 1, GGML_FA_BACK_NATIVE, 64 },
         { 256, 16, 2,   768, 1, GGML_FA_BACK_NATIVE, 64 },
         { 256, 16, 2, 15616, 1, GGML_FA_BACK_NATIVE, 64 },
+        { 256, 16, 2,   256, 64, GGML_FA_BACK_NATIVE, 64 },
+        { 256, 16, 2,   256, 64, GGML_FA_BACK_NATIVE, 64, true },
+        { 256, 16, 2,   256,  1, GGML_FA_BACK_NATIVE, 64, true },
     };
     const double max_rel = 1e-4;
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -141,16 +149,17 @@ int main() {
                 for (int i = 0; i < 3; ++i) {
                     double md = 0.0, mr = 0.0;
                     for (size_t j = 0; j < ref[i].size(); ++j) {
-                        md = std::fmax(md, std::fabs(got[i][j] - ref[i][j]));
+                        const double off = std::fabs(got[i][j] - ref[i][j]);
+                        md = std::isnan(off) ? INFINITY : std::fmax(md, off); // fmax passes over a NaN
                         mr = std::fmax(mr, std::fabs(ref[i][j]));
                     }
                     worst = std::fmax(worst, md / mr);
                 }
                 // Metal's one-op backward stages q, k, v and dO as half, whose rounding is 4.9e-4
                 const bool ok = worst < (s.tile == GGML_FA_BACK_NATIVE ? 1e-3 : max_rel);
-                printf("  %-8s d=%lld h=%lld/%lld m=%lld n=%lld tile=%d %s: max rel %.2e %s\n", ggml_backend_name(be),
+                printf("  %-8s d=%lld h=%lld/%lld m=%lld n=%lld tile=%d%s %s: max rel %.2e %s\n", ggml_backend_name(be),
                        (long long) s.d, (long long) s.h, (long long) s.hkv, (long long) s.m, (long long) s.n, s.tile,
-                       ggml_type_name(kv), worst, ok ? "OK" : "FAILED");
+                       s.stale ? " stale" : "", ggml_type_name(kv), worst, ok ? "OK" : "FAILED");
                 failures += ok ? 0 : 1;
                 ggml_backend_free(be);
             }
