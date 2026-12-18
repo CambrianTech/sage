@@ -3875,6 +3875,14 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
         return 0;
     }
 
+    // Continuum fork: the sparse path dequantizes inline in the vec kernel at every batch size (its choice reads the
+    // op's parameters, its mask and its types, never the batch), so its K is never dequantized whole and a scratch
+    // reserved for it is never read: on the M5 at Q4_0, four streams of 262,144 rows, 5.0 GB of compute and 0.47 GB
+    // in each mind's kept graph (2026-12-18)
+    if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+        return 0;
+    }
+
     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 
     const size_t k_size = ggml_metal_op_flash_attn_ext_kv_f16_k_size(op);
