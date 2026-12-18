@@ -92,6 +92,8 @@ struct ggml_opt_context {
     std::unordered_map<const struct ggml_tensor *, struct ggml_tensor *> param_v;
     std::unordered_set<const struct ggml_tensor *> checkpoint_parameters;
     struct ggml_tensor * loss_grad_acc = nullptr;
+    // a restored block whose saved bytes had lost dL/dL: its steps since then moved nothing (ggml_opt_seed_restored_loss)
+    bool restored_seed_lost = false;
     bool accumulators_created          = false;
 
     // ggml_opt_set_next_step: a caller-driven period, for the next graph only
@@ -591,6 +593,27 @@ static uint64_t ggml_opt_layout_mix(uint64_t hash, const ggml_tensor * t) {
     return hash;
 }
 
+// dL/dL of a restored block. Every backward pass starts from this tensor; a fresh block gets it from
+// ggml_graph_reset, a restored one is not reset (that would zero her moments and gradients), so it must hold 1 in the
+// bytes it was saved with. A block kept as an APFS clone did not: a clone carries nothing Metal wrote through the
+// block's mapping (the M5, 2026-12-18: five of seven minds restored a seed of 0.0), and every step after that was a
+// zero-gradient step that still counted. Only this one tensor is written; moments, gradients and iter are kept.
+static void ggml_opt_seed_restored_loss(ggml_opt_context_t opt_ctx) {
+    ggml_tensor * seed = opt_ctx->loss_grad_acc;
+    if (seed == nullptr || seed->buffer == nullptr) {
+        return; // no loss accumulator in this block: nothing a backward pass starts from here
+    }
+    const std::vector<float> one(ggml_nelements(seed), 1.0f);
+    std::vector<float> was(one.size());
+    ggml_backend_tensor_get(seed, was.data(), 0, ggml_nbytes(seed));
+    if (was == one) {
+        return;
+    }
+    opt_ctx->restored_seed_lost = true;
+    GGML_LOG_WARN("%s: the restored block's loss seed was %g, not 1: its steps since it was saved moved nothing; seeded\n", __func__, (double) was[0]);
+    ggml_backend_tensor_set(seed, one.data(), 0, ggml_nbytes(seed));
+}
+
 static bool ggml_opt_alloc_static(ggml_opt_context_t opt_ctx, ggml_cgraph * reset) {
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
     // where the trained parameters live: a step updates m and v in place beside them, and a step the scheduler ran on
@@ -642,6 +665,7 @@ static bool ggml_opt_alloc_static(ggml_opt_context_t opt_ctx, ggml_cgraph * rese
         ggml_backend_buft_name(buft), block.restored ? "restored" : "fresh");
     if (block.restored) {
         opt_ctx->iter = *block.steps + 1; // iter counts from 1 (ggml_opt_committed_steps)
+        ggml_opt_seed_restored_loss(opt_ctx);
     } else {
         ggml_graph_reset(reset);
         *block.steps = 0;
