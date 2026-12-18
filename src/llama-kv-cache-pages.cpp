@@ -35,6 +35,11 @@ bool llama_kv_cache::persona_paged() const {
     return !persona_pages.k.empty();
 }
 
+// What an owner prices a bind by before it happens: her rows reach whole pages of this many rows.
+uint32_t llama_kv_cache::persona_page_rows() const {
+    return persona_paged() ? persona_pages.rows : 0;
+}
+
 // The worst-case graph of a paged cache is reserved at the rows its minds have reached, whole pages, never at its
 // address space: reserved at a 1,048,576-token window a stream took 5.7 GB of Metal compute, 10.1 GB for one, though a
 // step's mask spans only the cells used (get_n_kv); minds near 300k paid for 1M (the M5, 2026-12-16 04:34Z,

@@ -1073,6 +1073,10 @@ extern "C" {
     // move copies rows between it and the stream (only the rows past those the stream still holds). The memory must
     // outlive her. layout_mismatch when bytes is short.
     LLAMA_API size_t  llama_persona_storage_bytes(const struct llama_context * ctx);
+    // Continuum fork (llama-kv-cache-pages.cpp): the rows of one page of a mind's storage on this context, where the
+    // device wraps her storage a page at a time as her rows reach it (a bind makes whole pages resident); 0 where it is
+    // wrapped whole. With storage_bytes and the context's rows per sequence, what her bind will take, before it.
+    LLAMA_API uint32_t llama_persona_page_rows(const struct llama_context * ctx);
     // Continuum fork (card f3f7b030): the cells of a unified pool no sequence holds now (0 for a context whose
     // sequences each have their own stream). Its owner reads this before a load, pages another mind out when her rows
     // need more, and so never issues a load that would answer LLAMA_PERSONA_STATUS_NO_FREE_CELL.

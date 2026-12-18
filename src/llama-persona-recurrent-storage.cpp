@@ -145,6 +145,10 @@ llama_rs_storage::~llama_rs_storage() {
     }
 }
 
+uint32_t llama_memory_hybrid::persona_page_rows() const {
+    return mem_attn->persona_page_rows(); // her recurrent rows are one cell, wrapped whole
+}
+
 // The hybrid: her attention storage first, her recurrent storage after it at a page boundary, in one run of memory.
 // A memory whose recurrent half has no storage (not the Core's one cell) moves her recurrent rows by copy.
 size_t llama_memory_hybrid::persona_storage_bytes() const {

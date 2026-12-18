@@ -230,6 +230,9 @@ struct llama_memory_i {
     // Continuum fork (UNIFIED-PAGING.md, slice 2): one mind's KV storage built over memory the caller owns (a mapped
     // file), so her KV is a block of the block layer; 0 bytes / unsupported where the memory has no attention storage
     virtual size_t persona_storage_bytes() const { return 0; }
+    // Continuum fork (llama-kv-cache-pages.cpp): the rows of one page of a mind's storage, where the device wraps it a
+    // page at a time as her rows reach each page; 0 where her storage is wrapped whole
+    virtual uint32_t persona_page_rows() const { return 0; }
     // Continuum fork (card f3f7b030): cells of a unified pool no sequence holds; 0 for a memory that is not one
     virtual uint32_t persona_pool_free_cells() const { return 0; }
     // Continuum fork (card f3f7b030): the rows a mind's storage holds in a unified pool, set by the owner of the
