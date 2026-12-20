@@ -1255,7 +1255,9 @@ extern "C" {
     // `rows_bytes`: the exact length to give, 0 for a memory that keeps no recurrent rows. `take_into` writes them at
     // `dst` (64-byte aligned, exactly `rows_bytes` long) and sets `written` to `len`, or to 0 when she holds no
     // recurrent state; any other outcome is a refusal that leaves no checkpoint. `rewind_from` reads them back from
-    // `src`. Neither keeps a pointer into the caller's memory after it returns.
+    // `src`: the same bytes, or `len` 0 for a checkpoint taken with no recurrent state (anything else is refused).
+    // The bytes between tensors are written as zeros, so what was taken reads back byte for byte and saves the same.
+    // Neither keeps a pointer into the caller's memory after it returns.
     LLAMA_API size_t  llama_persona_checkpoint_rows_bytes(const struct llama_context * ctx);
     LLAMA_API int32_t llama_persona_checkpoint_take_into(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * out, uint8_t * dst, size_t len, size_t * written);
     LLAMA_API int32_t llama_persona_checkpoint_rewind_from(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * in, const uint8_t * src, size_t len);

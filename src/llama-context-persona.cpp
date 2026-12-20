@@ -128,6 +128,12 @@ llama_persona_move llama_context::persona_checkpoint_into(llama_seq_id seq_id, l
     const bool stateless = took == llama_persona_move::done && !out.rs.has_state;
     persona_kept_unbind(out.rs.rows);
     if (whole) {
+        size_t off = 0;
+        for (size_t bytes : spans) { // the bytes between tensors are part of what is kept and saved: never left as found
+            const size_t span = persona_kept_span(bytes);
+            memset(dst + off + bytes, 0, span - bytes);
+            off += span;
+        }
         *written = len;
         return llama_persona_move::done;
     }
@@ -147,6 +153,9 @@ llama_persona_move llama_context::persona_rewind_from(llama_seq_id seq_id, llama
     }
     if (!in.taken) {
         return llama_persona_move::no_checkpoint;
+    }
+    if (!in.rs.has_state) { // taken with no recurrent state: `take_into` wrote nothing, so there is nothing to read
+        return len == 0 ? persona_rewind(seq_id, in, who) : llama_persona_move::layout_mismatch;
     }
     if (!persona_kept_bind(spans, in.rs.rows, const_cast<uint8_t *>(src), len)) { // viewed to be read only
         return llama_persona_move::layout_mismatch;
