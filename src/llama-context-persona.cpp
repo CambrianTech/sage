@@ -7,6 +7,7 @@
 #include "llama-persona.h"
 
 #include <algorithm>
+#include <cstring>
 #include <iterator>
 #include <new>
 #include <stdexcept>
