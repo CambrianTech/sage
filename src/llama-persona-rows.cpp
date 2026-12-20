@@ -8,30 +8,51 @@
 #include <cstring>
 #include <utility>
 
-llama_persona_rows::llama_persona_rows(llama_persona_rows && other) noexcept : buf(std::move(other.buf)), n(other.n) {
+llama_persona_rows::llama_persona_rows(llama_persona_rows && other) noexcept : buf(std::move(other.buf)), lent(other.lent), n(other.n) {
+    other.lent = nullptr;
     other.n = 0;
 }
 
 llama_persona_rows & llama_persona_rows::operator=(llama_persona_rows && other) noexcept {
     buf = std::move(other.buf);
+    lent = other.lent;
     n = other.n;
+    other.lent = nullptr;
     other.n = 0;
     return *this;
 }
 
 uint8_t * llama_persona_rows::base() const {
+    if (lent != nullptr) {
+        return lent;
+    }
     return buf ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(buf.get())) : nullptr;
 }
 
+void llama_persona_rows::bind(uint8_t * at, size_t bytes) {
+    buf.reset();
+    lent = bytes > 0 ? at : nullptr;
+    n = lent != nullptr ? bytes : 0;
+}
+
+void llama_persona_rows::unbind() {
+    lent = nullptr;
+    n = 0;
+}
+
 void llama_persona_rows::resize(size_t bytes, ggml_backend_buffer_type_t type) {
+    if (lent != nullptr && bytes == n) {
+        return; // the view already holds exactly this
+    }
     const size_t capacity = buf ? ggml_backend_buffer_get_size(buf.get()) : 0;
     const bool   other_type = type != nullptr && buf && ggml_backend_buffer_get_type(buf.get()) != type;
-    if (bytes <= capacity && !other_type) {
+    if (lent == nullptr && bytes <= capacity && !other_type) {
         n = bytes;
         return;
     }
     if (bytes == 0) {
-        n = 0; // nothing to hold: the buffer stays for her next rows
+        lent = nullptr; // a view of nothing is no view
+        n = 0;          // nothing to hold: an owned buffer stays for her next rows
         return;
     }
     ggml_backend_buffer_type_t into = type ? type : (buf ? ggml_backend_buffer_get_type(buf.get()) : ggml_backend_cpu_buffer_type());
@@ -42,11 +63,13 @@ void llama_persona_rows::resize(size_t bytes, ggml_backend_buffer_type_t type) {
         std::memcpy(ggml_backend_buffer_get_base(grown.get()), base(), kept);
     }
     buf = std::move(grown);
+    lent = nullptr;
     n = bytes;
 }
 
 void llama_persona_rows::swap(llama_persona_rows & other) noexcept {
     std::swap(buf, other.buf);
+    std::swap(lent, other.lent);
     std::swap(n, other.n);
 }
 

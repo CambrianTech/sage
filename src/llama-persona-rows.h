@@ -29,12 +29,23 @@ public:
     uint8_t *       data()       { return base(); }
     const uint8_t * data() const { return base(); }
     size_t size()  const { return n; }
-    size_t capacity() const { return buf ? ggml_backend_buffer_get_size(buf.get()) : 0; } // the host bytes she holds
+    size_t capacity() const { return buf ? ggml_backend_buffer_get_size(buf.get()) : 0; } // the host bytes it owns
     bool   empty() const { return n == 0; }
+
+    // Borrowed rows (UNIFIED-PAGING.md, "A kept point is a block"): view `bytes` at `at`, memory the caller owns (an
+    // extent of her slab), in place of a buffer of its own; the buffer it owned is freed, so a checkpoint whose rows
+    // lie in her slab holds no second copy. The caller keeps `at` valid until `unbind`, and settles her pending
+    // copies before either, as before any CPU write to her rows.
+    void bind(uint8_t * at, size_t bytes);
+    // End the view: empty, owning nothing, holding no pointer into the caller's memory.
+    void unbind();
+    bool bound() const { return lent != nullptr; }
 
     // Hold `bytes`, the first min(size(), bytes) kept. Its memory is `type` when given (nullptr: whatever it holds,
     // or the CPU's for a first buffer); a buffer too small or of another type is replaced by one twice as large or
     // `bytes`, the kept bytes copied once. The CPU writes here: the owner settles her pending copies first.
+    // Borrowed rows of another size leave the caller's memory for a buffer of their own (the kept bytes copied once,
+    // while the view is still valid): a view never grows into memory it was not given.
     void resize(size_t bytes, ggml_backend_buffer_type_t type = nullptr);
     void swap(llama_persona_rows & other) noexcept;
 
@@ -42,6 +53,7 @@ private:
     uint8_t * base() const;
 
     ggml_backend_buffer_ptr buf;
+    uint8_t *               lent = nullptr; // borrowed rows: the caller's memory, never freed here
     size_t                  n = 0;
 };
 

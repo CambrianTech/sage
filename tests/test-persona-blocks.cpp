@@ -239,7 +239,46 @@ static void kept_ranges_cut_by_writes() {
     fprintf(stderr, "kept ranges: middle, beside, load, whole and run-by-run writes cut as specified\n");
 }
 
+// what this catches: borrowed rows (a checkpoint written into her slab) that free or outlive the caller's memory, lose
+// the view when moved or swapped, count the caller's bytes as their own, or grow into memory they were not given.
+static void test_borrowed_rows() {
+    std::vector<uint8_t> extent(64, 0xAB);
+    llama_persona_rows rows;
+    rows.resize(16);
+    std::memset(rows.data(), 0x11, 16);
+    rows.bind(extent.data(), 48);
+    require(rows.bound() && rows.data() == extent.data() && rows.size() == 48, "bound rows view the caller's bytes");
+    require(rows.capacity() == 0, "bound rows own no host bytes: the buffer they held is freed");
+    rows.resize(48);
+    require(rows.bound() && rows.data() == extent.data(), "a resize to the size it views keeps the view");
+
+    llama_persona_rows moved(std::move(rows));
+    require(moved.bound() && moved.data() == extent.data() && moved.size() == 48, "a move carries the view");
+    require(!rows.bound() && rows.data() == nullptr && rows.empty(), "the moved-from rows hold no pointer");
+
+    llama_persona_rows owned;
+    owned.resize(8);
+    std::memset(owned.data(), 0x22, 8);
+    owned.swap(moved);
+    require(owned.bound() && owned.data() == extent.data() && owned.size() == 48, "a swap carries the view");
+    require(!moved.bound() && moved.size() == 8 && moved.data()[0] == 0x22, "and the owned rows the other way");
+
+    owned.data()[0] = 0x33;
+    owned.resize(56); // another size: leaves the caller's memory, the kept bytes copied once
+    require(!owned.bound() && owned.data() != extent.data() && owned.size() == 56, "a view never grows in place");
+    require(owned.data()[0] == 0x33 && owned.data()[47] == 0xAB, "its bytes went with it");
+    require(extent[48] == 0xAB && extent[63] == 0xAB, "and nothing was written past the view");
+
+    llama_persona_rows again;
+    again.bind(extent.data(), 32);
+    again.unbind();
+    require(!again.bound() && again.data() == nullptr && again.empty() && again.capacity() == 0, "unbound rows hold no pointer");
+    again.bind(extent.data(), 0);
+    require(!again.bound() && again.empty(), "a view of nothing is no view");
+}
+
 int main(int argc, char ** argv) {
+    test_borrowed_rows(); // needs no model
     common_params params;
     params.kv_unified      = false; // one attention stream per sequence
     params.n_parallel      = 2;
