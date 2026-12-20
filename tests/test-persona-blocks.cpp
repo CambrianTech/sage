@@ -1316,6 +1316,59 @@ int main(int argc, char ** argv) {
         std::remove(kept.c_str());
     }
 
+    // what this catches: a kept point whose rows lie in the caller's memory crossing a restart (UNIFIED-PAGING "A kept
+    // point is a block"). Its file is its header alone; read back it is taken, holds no rows, is refused by the
+    // ordinary rewind (which would otherwise write nothing over her cells and call it done), and rewinds from the
+    // caller's bytes to a continuation byte-identical to decoding in place.
+    if (const size_t n_rows = llama_persona_checkpoint_rows_bytes(f.ctx); n_rows > 0) {
+        auto st = [](int32_t s) { return (llama_persona_move) s; };
+        const std::string record = scratch("kept.cpb").string();
+        const std::string header = scratch("kept.ckh").string();
+        const llama_token other = 9 % f.n_vocab;
+        llama_memory_clear(llama_get_memory(f.ctx), true);
+        f.prompt(0, 1);
+        const std::vector<float> in_place = f.decode_one(0, other, f.n_prompt);
+
+        std::vector<uint8_t> room(n_rows + 64);
+        uint8_t * rows = room.data() + (64 - (uintptr_t) room.data() % 64) % 64;
+        llama_persona_checkpoint * cp = llama_persona_checkpoint_init();
+        require(cp != nullptr, "a kept point's header");
+        llama_memory_clear(llama_get_memory(f.ctx), true);
+        f.prompt(0, 1);
+        size_t written = 0;
+        require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, cp, rows, n_rows, &written)), llama_persona_move::done, "her rows into the caller's memory");
+        require(written == n_rows, "every row");
+        f.decode_one(0, 3 % f.n_vocab, f.n_prompt); // she goes on past it before the stop
+        llama_persona * saved = llama_persona_init(f.ctx, 0xA, 1);
+        require(saved != nullptr, "a persona to write");
+        require_move(st(llama_persona_save(f.ctx, 0, saved)), llama_persona_move::done, "she parks at the stop");
+        require_move(st(llama_persona_write_file(saved, record.c_str(), 21)), llama_persona_move::done, "her record");
+        require_move(st(llama_persona_checkpoint_write_file(saved, cp, header.c_str(), 21)), llama_persona_move::done, "her point's header beside her record");
+        require(std::filesystem::file_size(header) < 128, "the file is a header: none of her rows are in it");
+        llama_persona_free(saved);
+        llama_persona_checkpoint_free(cp);
+
+        llama_persona * back = llama_persona_init(f.ctx, 0xA, 1);
+        llama_persona_checkpoint * restored = llama_persona_checkpoint_init();
+        require(back != nullptr && restored != nullptr, "a fresh persona and header");
+        require_move(st(llama_persona_read_file(back, record.c_str(), 21)), llama_persona_move::done, "her record back");
+        require_move(st(llama_persona_checkpoint_read_file(back, header.c_str(), 22, restored)), llama_persona_move::file_mismatch, "another stop's generation is refused");
+        require_move(st(llama_persona_checkpoint_read_file(back, header.c_str(), 21, restored)), llama_persona_move::done, "her header back");
+        require(llama_persona_checkpoint_pos(restored) == f.n_prompt - 1, "it holds through her last prompt position");
+        require(llama_persona_checkpoint_bytes(restored) == 0, "and no rows of its own");
+        llama_memory_clear(llama_get_memory(f.ctx), true);
+        require_move(st(llama_persona_bind(f.ctx, 0, back)), llama_persona_move::done, "she binds from her record");
+        require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, restored)), llama_persona_move::layout_mismatch, "a header alone never rewinds her");
+        require(f.pos_max(0) == f.n_prompt, "the refusal leaves her as she was");
+        require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, restored, rows, n_rows)), llama_persona_move::done, "paired with her rows it rewinds her");
+        require(f.pos_max(0) == f.n_prompt - 1, "what she held past it is cut");
+        require_identical("a different continuation after a restart, rows from the caller's memory", in_place, f.decode_one(0, other, f.n_prompt));
+        llama_persona_checkpoint_free(restored);
+        llama_persona_free(back);
+        std::remove(record.c_str());
+        std::remove(header.c_str());
+    }
+
     fprintf(stderr, "test-persona-blocks: ok (%zu attention layers, %zu recurrent layers)\n", a.kv.k.size(), a.rs.rows.size() / llama_memory_recurrent::persona_parts);
     return 0;
 }

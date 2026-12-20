@@ -669,7 +669,23 @@ namespace {
 
 constexpr uint32_t CHECKPOINT_MAGIC   = 0x314B5043; // "CPK1"
 // 2: her pending replay count, rollback bound and every recurrent part (read_recurrent); 1 is read once as its migration
-constexpr uint32_t CHECKPOINT_VERSION = 2;
+// 3: says where her rows are. A kept point whose rows lie in the caller's memory (UNIFIED-PAGING.md, "A kept point is a
+//    block") is written as its header alone: has_state and everything a rewind checks, and no rows. Read back it is
+//    taken and holds none, so the ordinary rewind refuses it (its rows are not whole) until `rewind_from` is given them.
+constexpr uint32_t CHECKPOINT_VERSION = 3;
+
+// Whether a stateful checkpoint holds no rows of its own: taken by `take_into`, its rows are the caller's.
+bool rows_elsewhere(const llama_persona_checkpoint_blocks & c) {
+    if (!c.rs.has_state) {
+        return false;
+    }
+    for (const llama_persona_rows & row : c.rs.rows) {
+        if (row.bound() || !row.empty()) {
+            return false;
+        }
+    }
+    return true;
+}
 
 } // namespace
 
@@ -709,9 +725,13 @@ static int32_t checkpoint_write_file(const llama_persona * persona, const llama_
     w.put<uint8_t>(c.rs.has_state ? 1 : 0);
     w.put<llama_pos>(c.rs.pos);
     w.put<uint32_t>(c.rs.rs_idx);
+    const bool elsewhere = rows_elsewhere(c);
+    w.put<uint8_t>(elsewhere ? 1 : 0);
     w.put<uint32_t>(c.rs.rs_pend);
     w.put<uint32_t>(c.rs.rs_max);
-    w.rows(c.rs.rows);
+    if (!elsewhere) {
+        w.rows(c.rs.rows);
+    }
     return finish_write(b, w, tmp, path);
 }
 
@@ -740,6 +760,7 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
     const bool has_state   = r.get<uint8_t>() != 0;
     const llama_pos rs_pos = r.get<llama_pos>();
     const uint32_t rs_idx  = r.get<uint32_t>();
+    const bool elsewhere   = r.ok && version >= 3 && r.get<uint8_t>() != 0;
     if (!r.ok) {
         return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
@@ -751,8 +772,18 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
     // every row length from this memory's geometry (persona_prepare), never one the file claims
     std::vector<llama_persona_rows> rs_rows;
     uint32_t rs_pend = 0, rs_max = 0;
-    // the record's format each checkpoint version follows: 1 was written beside records 1-3, 2 beside 4
-    if (!read_recurrent(r, version >= 2 ? 4 : 3, has_state, b.geometry.rs_bytes, rs_rows, rs_pend, rs_max)) {
+    if (elsewhere) {
+        // a header alone: only a stateful point has rows to be elsewhere, and none follow it here
+        rs_pend = r.get<uint32_t>();
+        rs_max  = r.get<uint32_t>();
+        if (!r.ok) {
+            return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        }
+        if (!has_state) {
+            return mismatch;
+        }
+    // the record's format each checkpoint version follows: 1 was written beside records 1-3, 2 and 3 beside 4
+    } else if (!read_recurrent(r, version >= 2 ? 4 : 3, has_state, b.geometry.rs_bytes, rs_rows, rs_pend, rs_max)) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     // every check passed: bind it to her restored cells, as a take would have. Both allocations come first (a refusal
