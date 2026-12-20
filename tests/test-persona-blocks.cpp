@@ -953,6 +953,22 @@ int main(int argc, char ** argv) {
             require_identical(label, in_place, f.decode_one(0, other, f.n_prompt)); // ...and continues as if she never had
             require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, cp)), llama_persona_move::done, "rewind again before the next round");
         }
+        // what this catches: a context that keeps no recurrent rows at all (attention only) has no rows to lend
+        // room for: the borrowed take and rewind say `unsupported` and leave nothing taken, never a point that
+        // looks kept, and her ordinary checkpoint is untouched by the refusal. Such a context keeps its points with
+        // the ordinary take and rewind, as the rounds above did.
+        if (llama_persona_checkpoint_rows_bytes(f.ctx) == 0) {
+            llama_persona_checkpoint * none = llama_persona_checkpoint_init();
+            require(none != nullptr, "a header for a context with no recurrent rows");
+            size_t written = 7;
+            require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, none, nullptr, 0, &written)), llama_persona_move::unsupported, "a borrowed take where there are no rows to lend room for");
+            require(written == 0 && llama_persona_checkpoint_pos(none) == -1, "nothing written, nothing taken");
+            require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, cp, nullptr, 0)), llama_persona_move::unsupported, "a borrowed rewind where there are no rows");
+            require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, cp)), llama_persona_move::done, "her ordinary checkpoint still rewinds");
+            require_identical("a continuation after the refused borrowed calls, no recurrent rows", in_place, f.decode_one(0, other, f.n_prompt));
+            require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, cp)), llama_persona_move::done, "back to the checkpoint");
+            llama_persona_checkpoint_free(none);
+        }
         // what this catches: a kept point whose rows live in the caller's memory (UNIFIED-PAGING "A kept point is a
         // block") must rewind exactly as one holding its own buffers, keep no bytes of its own, never report rows
         // written that are not in the destination, and refuse a destination of any other length or alignment.
