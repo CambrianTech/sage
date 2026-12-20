@@ -142,6 +142,32 @@ static void require_identical(const char * what, const std::vector<float> & want
     }
     const bool identical = want.size() == got.size() && std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) == 0;
     fprintf(stderr, "%s: byte-identical=%d max|diff|=%g\n", what, identical ? 1 : 0, max_diff);
+    if (!identical) {
+        // max|diff| alone hides unequal lengths, a NaN (std::max keeps its first argument) and +0 against -0: say
+        // which of them this is, with the raw bits of the first value that differs
+        size_t first = std::min(want.size(), got.size());
+        size_t nonfinite_want = 0;
+        size_t nonfinite_got  = 0;
+        for (size_t i = std::min(want.size(), got.size()); i-- > 0;) {
+            if (std::memcmp(&want[i], &got[i], sizeof(float)) != 0) {
+                first = i;
+            }
+        }
+        for (float v : want) {
+            nonfinite_want += std::isfinite(v) ? 0 : 1;
+        }
+        for (float v : got) {
+            nonfinite_got += std::isfinite(v) ? 0 : 1;
+        }
+        fprintf(stderr, "  lengths: want %zu, got %zu; nonfinite: want %zu, got %zu\n", want.size(), got.size(), nonfinite_want, nonfinite_got);
+        if (first < std::min(want.size(), got.size())) {
+            uint32_t want_bits = 0;
+            uint32_t got_bits  = 0;
+            std::memcpy(&want_bits, &want[first], sizeof(want_bits));
+            std::memcpy(&got_bits, &got[first], sizeof(got_bits));
+            fprintf(stderr, "  first unequal index %zu: want %g (0x%08x), got %g (0x%08x)\n", first, want[first], want_bits, got[first], got_bits);
+        }
+    }
     require(identical, what);
 }
 
