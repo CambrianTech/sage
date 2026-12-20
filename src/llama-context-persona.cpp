@@ -90,6 +90,17 @@ static bool persona_kept_whole(const std::vector<size_t> & spans, const std::vec
     return true;
 }
 
+// Whether a checkpoint's rows are buffers of its own (the ordinary take). Viewing the caller's memory through such a
+// handle would free them, so a borrowed-rows call refuses it before it binds anything.
+static bool persona_kept_owns(const std::vector<llama_persona_rows> & rows) {
+    for (const llama_persona_rows & row : rows) {
+        if (!row.bound() && (row.capacity() > 0 || !row.empty())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void persona_kept_unbind(std::vector<llama_persona_rows> & rows) {
     for (llama_persona_rows & row : rows) {
         if (row.bound()) {
@@ -154,6 +165,14 @@ llama_persona_move llama_context::persona_rewind_from(llama_seq_id seq_id, llama
     }
     if (!in.taken) {
         return llama_persona_move::no_checkpoint;
+    }
+    // Every refusal that can be known without her rows comes before the view: binding frees a buffer the handle owns,
+    // so a refused call on a checkpoint of the ordinary take would otherwise destroy the checkpoint it refused.
+    if (in.owner.persona != who.persona || in.owner.epoch != who.epoch) {
+        return llama_persona_move::wrong_owner;
+    }
+    if (persona_kept_owns(in.rs.rows)) {
+        return llama_persona_move::layout_mismatch; // its rows are its own: it rewinds by the ordinary rewind
     }
     if (!in.rs.has_state) { // taken with no recurrent state: `take_into` wrote nothing, so there is nothing to read
         return len == 0 ? persona_rewind(seq_id, in, who) : llama_persona_move::layout_mismatch;

@@ -980,6 +980,27 @@ int main(int argc, char ** argv) {
                 require(memcmp(first.data(), dst, n_rows) == 0, "a rewind reads the kept bytes and changes none");
                 require(llama_persona_checkpoint_bytes(kept) == 0, "nor does a rewind leave the header holding rows");
                 require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows)), llama_persona_move::done, "back to the boundary for what follows");
+                // what this catches (Codex's review of 23b5b0919d): a rewind_from refused for its owner, or called on a
+                // checkpoint whose rows are its own, bound the caller's memory first and so freed the rows of the
+                // checkpoint it refused. Each is refused before anything is viewed, and the checkpoint still rewinds.
+                {
+                    llama_persona_checkpoint * own = llama_persona_checkpoint_init();
+                    require(own != nullptr, "a checkpoint holding its own rows");
+                    require_move(st(llama_persona_checkpoint_take(f.ctx, 0, 0xA, 1, own)), llama_persona_move::done, "the ordinary take");
+                    const size_t held = llama_persona_checkpoint_bytes(own);
+                    require(held > 0, "it holds its rows");
+                    f.decode_one(0, 3 % f.n_vocab, f.n_prompt);
+                    require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xB, 1, own, dst, n_rows)), llama_persona_move::wrong_owner, "another owner, refused before the view");
+                    require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, own, dst, n_rows)), llama_persona_move::layout_mismatch, "rows of its own never rewind from borrowed memory");
+                    require(llama_persona_checkpoint_bytes(own) == held, "the refused calls freed none of its rows");
+                    require(f.pos_max(0) == f.n_prompt, "and left her as she was");
+                    require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, own)), llama_persona_move::done, "it still rewinds");
+                    require_identical("a continuation after the refused borrowed rewinds", in_place, f.decode_one(0, other, f.n_prompt));
+                    require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, own)), llama_persona_move::done, "back to the boundary");
+                    require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xB, 1, kept, dst, n_rows)), llama_persona_move::wrong_owner, "a borrowed point under another owner");
+                    require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows)), llama_persona_move::done, "and it still rewinds under hers");
+                    llama_persona_checkpoint_free(own);
+                }
                 // what this catches (Codex's review of 81f3b1c495): a sequence with no recurrent state yet (nothing
                 // decoded) takes a checkpoint that wrote no rows, so it rewinds from no bytes; demanding the full
                 // spans it never wrote, or accepting bytes it never wrote, would each be wrong.
