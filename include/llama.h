@@ -1262,6 +1262,23 @@ extern "C" {
     LLAMA_API int32_t llama_persona_checkpoint_take_into(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * out, uint8_t * dst, size_t len, size_t * written);
     LLAMA_API int32_t llama_persona_checkpoint_rewind_from(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * in, const uint8_t * src, size_t len);
     LLAMA_API llama_pos llama_persona_checkpoint_pos(const struct llama_persona_checkpoint * checkpoint);
+    // What a taken checkpoint's header says, by value: whose it is, the recurrent layout it was taken under, where she
+    // was, and every recurrent field a rewind checks. It is what the caller binds a kept point's rows to (a digest
+    // over these values and the rows refuses rows paired with another header), so it reads the same from the handle
+    // that took it and from one read back from its file. Not in it: the lineage and mark of the cells it was taken
+    // from, which a restart replaces. Returns done, or no_checkpoint (and `out` untouched) when nothing is taken.
+    struct llama_persona_checkpoint_header {
+        uint64_t  persona;
+        uint64_t  epoch;
+        uint64_t  layout;
+        llama_pos pos;
+        llama_pos rs_pos;
+        uint32_t  rs_idx;
+        uint32_t  rs_pend;
+        uint32_t  rs_max;
+        bool      has_state;
+    };
+    LLAMA_API int32_t llama_persona_checkpoint_header_of(const struct llama_persona_checkpoint * checkpoint, struct llama_persona_checkpoint_header * out);
     LLAMA_API size_t    llama_persona_checkpoint_bytes(const struct llama_persona_checkpoint * checkpoint);
     // Her checkpoint across a restart, beside her record of the same stop's generation. A write takes only a checkpoint
     // still valid against the parked blocks it is written with (her owner, her cells' lineage, uncut at or below its

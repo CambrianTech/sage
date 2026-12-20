@@ -396,6 +396,23 @@ llama_pos llama_persona_checkpoint_pos(const llama_persona_checkpoint * checkpoi
     return checkpoint->blocks.taken ? checkpoint->blocks.pos : -1;
 }
 
+int32_t llama_persona_checkpoint_header_of(const llama_persona_checkpoint * checkpoint, llama_persona_checkpoint_header * out) {
+    const llama_persona_checkpoint_blocks & c = checkpoint->blocks;
+    if (!c.taken) {
+        return (int32_t) llama_persona_move::no_checkpoint;
+    }
+    out->persona   = c.owner.persona;
+    out->epoch     = c.owner.epoch;
+    out->layout    = c.rs_layout;
+    out->pos       = c.pos;
+    out->rs_pos    = c.rs.pos;
+    out->rs_idx    = c.rs.rs_idx;
+    out->rs_pend   = c.rs.rs_pend;
+    out->rs_max    = c.rs.rs_max;
+    out->has_state = c.rs.has_state;
+    return (int32_t) llama_persona_move::done;
+}
+
 // Her attention's storage and the indexer's pooled keys' (a memory without an indexer holds none there): one residency.
 int32_t llama_persona_set_resident(llama_persona * persona, bool resident) {
     llama_kv_storage * parts[] = { &persona->blocks.kv.storage, &persona->blocks.idx.storage };

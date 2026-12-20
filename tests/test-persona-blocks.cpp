@@ -1339,6 +1339,19 @@ int main(int argc, char ** argv) {
         size_t written = 0;
         require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, cp, rows, n_rows, &written)), llama_persona_move::done, "her rows into the caller's memory");
         require(written == n_rows, "every row");
+        // what this catches: a header that reads differently from the handle that took it and from its file (the
+        // caller's digest of a kept point would then refuse her own rows), or a getter that fills from nothing taken.
+        llama_persona_checkpoint_header taken_header = {};
+        require_move(st(llama_persona_checkpoint_header_of(cp, &taken_header)), llama_persona_move::done, "a taken point says its header");
+        require(taken_header.persona == 0xA && taken_header.epoch == 1 && taken_header.pos == f.n_prompt - 1 && taken_header.has_state, "whose it is and where she was");
+        {
+            llama_persona_checkpoint * none = llama_persona_checkpoint_init();
+            llama_persona_checkpoint_header untouched = {};
+            untouched.rs_idx = 77;
+            require_move(st(llama_persona_checkpoint_header_of(none, &untouched)), llama_persona_move::no_checkpoint, "nothing taken says nothing");
+            require(untouched.rs_idx == 77, "and writes nothing");
+            llama_persona_checkpoint_free(none);
+        }
         // the same point holding its own rows, to be written inline: the file a changed marker would misread
         const std::string inline_file = scratch("kept.ckp").string();
         llama_persona_checkpoint * own = llama_persona_checkpoint_init();
@@ -1395,6 +1408,14 @@ int main(int argc, char ** argv) {
         require_move(st(llama_persona_checkpoint_read_file(back, header.c_str(), 21, restored)), llama_persona_move::done, "her header back");
         require(llama_persona_checkpoint_pos(restored) == f.n_prompt - 1, "it holds through her last prompt position");
         require(llama_persona_checkpoint_bytes(restored) == 0, "and no rows of its own");
+        {
+            llama_persona_checkpoint_header read_header = {};
+            require_move(st(llama_persona_checkpoint_header_of(restored, &read_header)), llama_persona_move::done, "the header read back says itself");
+            require(read_header.persona == taken_header.persona && read_header.epoch == taken_header.epoch && read_header.layout == taken_header.layout &&
+                    read_header.pos == taken_header.pos && read_header.rs_pos == taken_header.rs_pos && read_header.rs_idx == taken_header.rs_idx &&
+                    read_header.rs_pend == taken_header.rs_pend && read_header.rs_max == taken_header.rs_max && read_header.has_state == taken_header.has_state,
+                    "field for field what the take said, across the write and the read");
+        }
         llama_memory_clear(llama_get_memory(f.ctx), true);
         require_move(st(llama_persona_bind(f.ctx, 0, back)), llama_persona_move::done, "she binds from her record");
         require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, restored)), llama_persona_move::layout_mismatch, "a header alone never rewinds her");
