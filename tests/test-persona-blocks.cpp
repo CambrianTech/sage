@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 #include <vector>
@@ -1338,6 +1339,11 @@ int main(int argc, char ** argv) {
         size_t written = 0;
         require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, cp, rows, n_rows, &written)), llama_persona_move::done, "her rows into the caller's memory");
         require(written == n_rows, "every row");
+        // the same point holding its own rows, to be written inline: the file a changed marker would misread
+        const std::string inline_file = scratch("kept.ckp").string();
+        llama_persona_checkpoint * own = llama_persona_checkpoint_init();
+        require(own != nullptr, "the same point with rows of its own");
+        require_move(st(llama_persona_checkpoint_take(f.ctx, 0, 0xA, 1, own)), llama_persona_move::done, "the ordinary take there");
         f.decode_one(0, 3 % f.n_vocab, f.n_prompt); // she goes on past it before the stop
         llama_persona * saved = llama_persona_init(f.ctx, 0xA, 1);
         require(saved != nullptr, "a persona to write");
@@ -1345,6 +1351,8 @@ int main(int argc, char ** argv) {
         require_move(st(llama_persona_write_file(saved, record.c_str(), 21)), llama_persona_move::done, "her record");
         require_move(st(llama_persona_checkpoint_write_file(saved, cp, header.c_str(), 21)), llama_persona_move::done, "her point's header beside her record");
         require(std::filesystem::file_size(header) < 128, "the file is a header: none of her rows are in it");
+        require_move(st(llama_persona_checkpoint_write_file(saved, own, inline_file.c_str(), 21)), llama_persona_move::done, "the same point's rows inline");
+        llama_persona_checkpoint_free(own);
         llama_persona_free(saved);
         llama_persona_checkpoint_free(cp);
 
@@ -1353,6 +1361,37 @@ int main(int argc, char ** argv) {
         require(back != nullptr && restored != nullptr, "a fresh persona and header");
         require_move(st(llama_persona_read_file(back, record.c_str(), 21)), llama_persona_move::done, "her record back");
         require_move(st(llama_persona_checkpoint_read_file(back, header.c_str(), 22, restored)), llama_persona_move::file_mismatch, "another stop's generation is refused");
+        // what this catches (Codex's review of 4c01b65893): a marker that is neither value read as a header, and an
+        // inline file whose marker was changed read as a header with its rows ignored. Each is refused before her
+        // cells are marked, takes nothing, and the true header still reads after.
+        {
+            const size_t marker = 4 + 4 + 8 + 8 + 8 + 8 + sizeof(llama_pos) + 1 + sizeof(llama_pos) + 4;
+            auto changed = [&](const std::string & from, const char * name, uint8_t to, bool one_more) {
+                std::vector<char> bytes;
+                {
+                    std::ifstream in(from, std::ios::binary);
+                    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                require(bytes.size() > marker, "the file reaches its marker");
+                bytes[marker] = (char) to;
+                if (one_more) {
+                    bytes.push_back(0);
+                }
+                const std::string path = scratch(name).string();
+                std::ofstream(path, std::ios::binary).write(bytes.data(), (std::streamsize) bytes.size());
+                return path;
+            };
+            const std::string wrong[] = {
+                changed(header, "kept.marker2", 2, false),      // not a value this writes
+                changed(inline_file, "kept.flipped", 1, false), // rows follow a header that says they do not
+                changed(header, "kept.longer", 1, true),        // a byte past the header
+            };
+            for (const std::string & path : wrong) {
+                require_move(st(llama_persona_checkpoint_read_file(back, path.c_str(), 21, restored)), llama_persona_move::file_mismatch, path.c_str());
+                require(llama_persona_checkpoint_pos(restored) == -1, "a refused file leaves nothing taken");
+                std::remove(path.c_str());
+            }
+        }
         require_move(st(llama_persona_checkpoint_read_file(back, header.c_str(), 21, restored)), llama_persona_move::done, "her header back");
         require(llama_persona_checkpoint_pos(restored) == f.n_prompt - 1, "it holds through her last prompt position");
         require(llama_persona_checkpoint_bytes(restored) == 0, "and no rows of its own");
@@ -1367,6 +1406,7 @@ int main(int argc, char ** argv) {
         llama_persona_free(back);
         std::remove(record.c_str());
         std::remove(header.c_str());
+        std::remove(inline_file.c_str());
     }
 
     fprintf(stderr, "test-persona-blocks: ok (%zu attention layers, %zu recurrent layers)\n", a.kv.k.size(), a.rs.rows.size() / llama_memory_recurrent::persona_parts);

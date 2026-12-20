@@ -121,6 +121,8 @@ struct reader {
         ok = ok && std::fread(&v, sizeof(T), 1, f) == 1;
         return v;
     }
+    // whether the file ends exactly here: nothing follows what was read
+    bool ended() { return ok && std::fgetc(f) == EOF && !std::ferror(f); }
     // exactly `n` bytes in one read (`n` from this memory's own bounds, never a length the file claims)
     bool raw(std::vector<uint8_t> & out, size_t n) {
         out.resize(n);
@@ -673,6 +675,8 @@ constexpr uint32_t CHECKPOINT_MAGIC   = 0x314B5043; // "CPK1"
 //    block") is written as its header alone: has_state and everything a rewind checks, and no rows. Read back it is
 //    taken and holds none, so the ordinary rewind refuses it (its rows are not whole) until `rewind_from` is given them.
 constexpr uint32_t CHECKPOINT_VERSION = 3;
+constexpr uint8_t  ROWS_HERE          = 0; // her rows follow in this file
+constexpr uint8_t  ROWS_ELSEWHERE     = 1; // the file ends after her header
 
 // Whether a stateful checkpoint holds no rows of its own: taken by `take_into`, its rows are the caller's.
 bool rows_elsewhere(const llama_persona_checkpoint_blocks & c) {
@@ -726,7 +730,7 @@ static int32_t checkpoint_write_file(const llama_persona * persona, const llama_
     w.put<llama_pos>(c.rs.pos);
     w.put<uint32_t>(c.rs.rs_idx);
     const bool elsewhere = rows_elsewhere(c);
-    w.put<uint8_t>(elsewhere ? 1 : 0);
+    w.put<uint8_t>(elsewhere ? ROWS_ELSEWHERE : ROWS_HERE);
     w.put<uint32_t>(c.rs.rs_pend);
     w.put<uint32_t>(c.rs.rs_max);
     if (!elsewhere) {
@@ -760,10 +764,14 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
     const bool has_state   = r.get<uint8_t>() != 0;
     const llama_pos rs_pos = r.get<llama_pos>();
     const uint32_t rs_idx  = r.get<uint32_t>();
-    const bool elsewhere   = r.ok && version >= 3 && r.get<uint8_t>() != 0;
+    const uint8_t where    = r.ok && version >= 3 ? r.get<uint8_t>() : ROWS_HERE;
     if (!r.ok) {
         return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
+    if (where != ROWS_HERE && where != ROWS_ELSEWHERE) {
+        return mismatch; // one byte, two meanings: any other value is not a file this wrote
+    }
+    const bool elsewhere = where == ROWS_ELSEWHERE;
     // hers, of this stop, for this memory, at a position her restored cells hold
     if (magic != CHECKPOINT_MAGIC || version < 1 || version > CHECKPOINT_VERSION || owner != b.owner || epoch != b.owner_epoch ||
         layout != b.rs_layout || written != generation || pos < 0 || b.seq < 0 || pos > b.kv.cells.seq_pos_max(b.seq)) {
@@ -779,8 +787,10 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
         if (!r.ok) {
             return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
-        if (!has_state) {
-            return mismatch;
+        // a header alone is a stateful point's, and it is the whole file: rows after it are an inline checkpoint
+        // whose marker was changed, never a header to pair with other bytes
+        if (!has_state || !r.ended()) {
+            return std::ferror(f) ? io_failed(b, LLAMA_PERSONA_IO_READ, errno) : mismatch;
         }
     // the record's format each checkpoint version follows: 1 was written beside records 1-3, 2 and 3 beside 4
     } else if (!read_recurrent(r, version >= 2 ? 4 : 3, has_state, b.geometry.rs_bytes, rs_rows, rs_pend, rs_max)) {
