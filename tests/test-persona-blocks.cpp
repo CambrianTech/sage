@@ -952,6 +952,37 @@ int main(int argc, char ** argv) {
             require_identical(label, in_place, f.decode_one(0, other, f.n_prompt)); // ...and continues as if she never had
             require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, cp)), llama_persona_move::done, "rewind again before the next round");
         }
+        // what this catches: a kept point whose rows live in the caller's memory (UNIFIED-PAGING "A kept point is a
+        // block") must rewind exactly as one holding its own buffers, keep no bytes of its own, never report rows
+        // written that are not in the destination, and refuse a destination of any other length or alignment.
+        {
+            const size_t n_rows = llama_persona_checkpoint_rows_bytes(f.ctx);
+            if (n_rows > 0) {
+                std::vector<uint8_t> room(n_rows + 128, 0xEE);
+                uint8_t * dst = room.data() + (64 - (uintptr_t) room.data() % 64) % 64;
+                llama_persona_checkpoint * kept = llama_persona_checkpoint_init();
+                require(kept != nullptr, "a kept point's header");
+                size_t written = 7;
+                require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, kept, dst, n_rows - 64, &written)), llama_persona_move::layout_mismatch, "a destination of another length");
+                require(written == 0, "a refused take reports nothing written");
+                require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, kept, dst + 1, n_rows, &written)), llama_persona_move::layout_mismatch, "a destination off its alignment");
+                require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows)), llama_persona_move::no_checkpoint, "a refused take leaves no checkpoint");
+                require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, kept, dst, n_rows, &written)), llama_persona_move::done, "her rows into the caller's memory");
+                require(written == n_rows, "every row was written where it was asked");
+                require(llama_persona_checkpoint_bytes(kept) == 0, "the header holds no rows of its own");
+                require(dst[n_rows] == 0xEE && dst[-1 + (dst == room.data() ? 1 : 0)] == 0xEE, "nothing was written past the destination");
+                const std::vector<uint8_t> first(dst, dst + n_rows);
+                f.decode_one(0, 3 % f.n_vocab, f.n_prompt);
+                require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows - 64)), llama_persona_move::layout_mismatch, "a rewind from another length");
+                require(f.pos_max(0) == f.n_prompt, "a refused rewind leaves her as she was");
+                require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows)), llama_persona_move::done, "rewind from the caller's memory");
+                require_identical("a continuation after a rewind from the caller's memory", in_place, f.decode_one(0, other, f.n_prompt));
+                require(memcmp(first.data(), dst, n_rows) == 0, "a rewind reads the kept bytes and changes none");
+                require(llama_persona_checkpoint_bytes(kept) == 0, "nor does a rewind leave the header holding rows");
+                require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows)), llama_persona_move::done, "back to the boundary for what follows");
+                llama_persona_checkpoint_free(kept);
+            }
+        }
         // what this catches (Codex on #153): A's rows spliced onto B's KV when B reuses A's slot at the same layout and
         // position. B in the slot A was checkpointed in: refused as stale under A's owner, as wrong owner under B's,
         // and B continues exactly as in place.
