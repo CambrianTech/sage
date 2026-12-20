@@ -980,6 +980,16 @@ int main(int argc, char ** argv) {
                 require(memcmp(first.data(), dst, n_rows) == 0, "a rewind reads the kept bytes and changes none");
                 require(llama_persona_checkpoint_bytes(kept) == 0, "nor does a rewind leave the header holding rows");
                 require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows)), llama_persona_move::done, "back to the boundary for what follows");
+                // what this catches (Codex's review of 81f3b1c495): a sequence with no recurrent state yet (nothing
+                // decoded) takes a checkpoint that wrote no rows, so it rewinds from no bytes; demanding the full
+                // spans it never wrote, or accepting bytes it never wrote, would each be wrong.
+                llama_memory_clear(llama_get_memory(f.ctx), true);
+                written = 7;
+                require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, kept, dst, n_rows, &written)), llama_persona_move::done, "a checkpoint of a sequence that holds nothing");
+                require(written == 0, "it wrote no rows");
+                require(llama_persona_checkpoint_bytes(kept) == 0, "and holds none of its own");
+                require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows)), llama_persona_move::layout_mismatch, "bytes it never wrote are refused");
+                require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, 0)), llama_persona_move::done, "it rewinds from no bytes");
                 llama_persona_checkpoint_free(kept);
             }
         }
