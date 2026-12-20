@@ -243,6 +243,9 @@ struct llama_memory_i {
     // Continuum fork (llama-kv-cache-pages.cpp): a paged cache reserves its worst-case graph at the rows its minds have
     // reached, whole pages; true once when a step reached past that, and the context retakes the reserve before it builds
     virtual bool persona_reserve_outgrown() { return false; }
+    // Continuum (UNIFIED-PAGING.md, "A kept point is a block"): the bytes a checkpoint holds per recurrent tensor, in
+    // the order its rows are kept; the same for every sequence. False for a memory that keeps no recurrent rows.
+    virtual bool persona_checkpoint_spans(std::vector<size_t> & bytes) const { (void) bytes; return false; }
     // Continuum: a lesson's backward reads her row list, so its rows go in any free cells (llama-kv-cache-lesson.cpp)
     virtual void lesson_listed(bool listed) { (void) listed; }
     // Continuum fork (card f3f7b030, tiles): a mind's oldest rows out of a pool and back, while her newer rows stay

@@ -47,6 +47,115 @@ llama_persona_move llama_context::persona_rewind(llama_seq_id seq_id, const llam
     return llama_persona_move::done;
 }
 
+// A kept point's rows in the caller's memory (UNIFIED-PAGING.md, "A kept point is a block"). The tensors' rows lie one
+// after another in it, each at a 64-byte boundary; the handle views them only for the length of the call, so it holds
+// her header and no pointer into a slab that may move after.
+static const size_t persona_kept_align = 64;
+
+static size_t persona_kept_span(size_t bytes) {
+    return (bytes + persona_kept_align - 1) / persona_kept_align * persona_kept_align;
+}
+
+// View `at` as the checkpoint's rows, tensor by tensor. False, viewing nothing, unless `len` is exactly their bytes.
+static bool persona_kept_bind(const std::vector<size_t> & spans, std::vector<llama_persona_rows> & rows, uint8_t * at, size_t len) {
+    size_t total = 0;
+    for (size_t bytes : spans) {
+        total += persona_kept_span(bytes);
+    }
+    if (at == nullptr || len != total || (uintptr_t) at % persona_kept_align != 0) {
+        return false;
+    }
+    rows.resize(spans.size());
+    size_t off = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        rows[i].bind(at + off, spans[i]); // a checkpoint's rows queue no copies of their own: nothing to settle
+        off += persona_kept_span(spans[i]);
+    }
+    return true;
+}
+
+// Whether every tensor's rows still view their span of `at`: a row that left for a buffer of its own was not kept.
+static bool persona_kept_whole(const std::vector<size_t> & spans, const std::vector<llama_persona_rows> & rows, const uint8_t * at) {
+    if (rows.size() != spans.size()) {
+        return false;
+    }
+    size_t off = 0;
+    for (size_t i = 0; i < spans.size(); ++i) {
+        if (spans[i] > 0 && (!rows[i].bound() || rows[i].data() != at + off || rows[i].size() != spans[i])) {
+            return false;
+        }
+        off += persona_kept_span(spans[i]);
+    }
+    return true;
+}
+
+static void persona_kept_unbind(std::vector<llama_persona_rows> & rows) {
+    for (llama_persona_rows & row : rows) {
+        if (row.bound()) {
+            row.unbind();
+        }
+    }
+}
+
+size_t llama_context::persona_checkpoint_rows_bytes() const {
+    std::vector<size_t> spans;
+    if (!memory || !memory->persona_checkpoint_spans(spans)) {
+        return 0;
+    }
+    size_t total = 0;
+    for (size_t bytes : spans) {
+        total += persona_kept_span(bytes);
+    }
+    return total;
+}
+
+// The ordinary take, its rows written straight into `dst`: the take's own check reserves each tensor's rows at the
+// size already viewed, which keeps the view, and its commit copies into it. `written` is `len` when `dst` received
+// every row and 0 when she holds no recurrent state to keep. Anything else is refused and leaves no checkpoint: a row
+// that silently went to a buffer of its own is never reported as kept.
+llama_persona_move llama_context::persona_checkpoint_into(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out, const llama_persona_identity & who, uint8_t * dst, size_t len, size_t * written) {
+    out.taken = false;
+    *written = 0;
+    std::vector<size_t> spans;
+    if (!memory || !memory->persona_checkpoint_spans(spans)) {
+        return llama_persona_move::unsupported;
+    }
+    if (!persona_kept_bind(spans, out.rs.rows, dst, len)) {
+        return llama_persona_move::layout_mismatch;
+    }
+    const llama_persona_move took = persona_checkpoint(seq_id, out, who); // the commit's copies are synchronous: landed here
+    const bool whole = took == llama_persona_move::done && out.rs.has_state && persona_kept_whole(spans, out.rs.rows, dst);
+    const bool stateless = took == llama_persona_move::done && !out.rs.has_state;
+    persona_kept_unbind(out.rs.rows);
+    if (whole) {
+        *written = len;
+        return llama_persona_move::done;
+    }
+    if (stateless) {
+        return llama_persona_move::done; // a checkpoint with no rows: nothing was written, nothing is viewed
+    }
+    out.taken = false;
+    return took != llama_persona_move::done ? took : llama_persona_move::layout_mismatch;
+}
+
+// The ordinary rewind, reading her rows from `src` (the extent `persona_checkpoint_into` wrote, pinned by the caller
+// for this call). The writes back to her cells are synchronous, so `src` is not read after this returns.
+llama_persona_move llama_context::persona_rewind_from(llama_seq_id seq_id, llama_persona_checkpoint_blocks & in, const llama_persona_identity & who, const uint8_t * src, size_t len) {
+    std::vector<size_t> spans;
+    if (!memory || !memory->persona_checkpoint_spans(spans)) {
+        return llama_persona_move::unsupported;
+    }
+    if (!in.taken) {
+        return llama_persona_move::no_checkpoint;
+    }
+    if (!persona_kept_bind(spans, in.rs.rows, const_cast<uint8_t *>(src), len)) { // viewed to be read only
+        return llama_persona_move::layout_mismatch;
+    }
+    const llama_persona_move moved = persona_rewind(seq_id, in, who);
+    persona_kept_unbind(in.rs.rows);
+    return moved;
+}
+
 llama_persona_move llama_context::persona_prepare(llama_persona_blocks & blocks) const {
     return memory ? memory->persona_prepare(blocks) : llama_persona_move::unsupported;
 }
@@ -240,6 +349,18 @@ int32_t llama_persona_checkpoint_take(llama_context * ctx, llama_seq_id seq_id, 
 
 int32_t llama_persona_checkpoint_rewind(llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, const llama_persona_checkpoint * in) {
     return (int32_t) ctx->persona_rewind(seq_id, in->blocks, llama_persona_identity { persona_id, epoch });
+}
+
+size_t llama_persona_checkpoint_rows_bytes(const llama_context * ctx) {
+    return ctx->persona_checkpoint_rows_bytes();
+}
+
+int32_t llama_persona_checkpoint_take_into(llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, llama_persona_checkpoint * out, uint8_t * dst, size_t len, size_t * written) {
+    return (int32_t) ctx->persona_checkpoint_into(seq_id, out->blocks, llama_persona_identity { persona_id, epoch }, dst, len, written);
+}
+
+int32_t llama_persona_checkpoint_rewind_from(llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, llama_persona_checkpoint * in, const uint8_t * src, size_t len) {
+    return (int32_t) ctx->persona_rewind_from(seq_id, in->blocks, llama_persona_identity { persona_id, epoch }, src, len);
 }
 
 llama_pos llama_persona_checkpoint_pos(const llama_persona_checkpoint * checkpoint) {

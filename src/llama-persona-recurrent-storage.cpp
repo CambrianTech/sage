@@ -35,6 +35,15 @@ size_t llama_memory_recurrent::persona_rows_bytes(const ggml_tensor * t) const {
     return t ? ggml_row_size(t->type, t->ne[0]) * persona_groups() : 0;
 }
 
+bool llama_memory_recurrent::persona_checkpoint_spans(std::vector<size_t> & bytes) const {
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    bytes.resize(own.size());
+    for (size_t i = 0; i < own.size(); ++i) {
+        bytes[i] = persona_rows_bytes(own[i]);
+    }
+    return true;
+}
+
 void llama_memory_recurrent::persona_reserve(std::vector<llama_persona_rows> & rows, bool has_state) const {
     const std::vector<ggml_tensor *> & own = persona_tensors();
     rows.resize(own.size());

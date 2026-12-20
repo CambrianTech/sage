@@ -1251,7 +1251,14 @@ extern "C" {
     // (a llama_persona_move status). Whose prefix `her` may read is the caller's to decide: the checkpoint's owner is
     // not checked here, the cells are.
     LLAMA_API int32_t llama_persona_share(struct llama_context * ctx, llama_seq_id donor, llama_seq_id her, const struct llama_persona_checkpoint * head);
-    // The position a taken checkpoint holds through (-1 when none is taken), and the bytes its buffers hold allocated.
+    // A kept point's rows in the caller's memory (an extent of her slab) in place of buffers of the checkpoint's own.
+    // `rows_bytes`: the exact length to give, 0 for a memory that keeps no recurrent rows. `take_into` writes them at
+    // `dst` (64-byte aligned, exactly `rows_bytes` long) and sets `written` to `len`, or to 0 when she holds no
+    // recurrent state; any other outcome is a refusal that leaves no checkpoint. `rewind_from` reads them back from
+    // `src`. Neither keeps a pointer into the caller's memory after it returns.
+    LLAMA_API size_t  llama_persona_checkpoint_rows_bytes(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_persona_checkpoint_take_into(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * out, uint8_t * dst, size_t len, size_t * written);
+    LLAMA_API int32_t llama_persona_checkpoint_rewind_from(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * in, const uint8_t * src, size_t len);
     LLAMA_API llama_pos llama_persona_checkpoint_pos(const struct llama_persona_checkpoint * checkpoint);
     LLAMA_API size_t    llama_persona_checkpoint_bytes(const struct llama_persona_checkpoint * checkpoint);
     // Her checkpoint across a restart, beside her record of the same stop's generation. A write takes only a checkpoint

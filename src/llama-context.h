@@ -93,6 +93,10 @@ struct llama_context {
     llama_persona_move persona_bind(llama_seq_id seq_id, llama_persona_blocks & in, const llama_persona_identity & who);
     llama_persona_move persona_checkpoint(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out, const llama_persona_identity & who);
     llama_persona_move persona_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in, const llama_persona_identity & who);
+    // A kept point's rows in the caller's memory (an extent of her slab), llama-context-persona.cpp
+    size_t persona_checkpoint_rows_bytes() const;
+    llama_persona_move persona_checkpoint_into(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out, const llama_persona_identity & who, uint8_t * dst, size_t len, size_t * written);
+    llama_persona_move persona_rewind_from(llama_seq_id seq_id, llama_persona_checkpoint_blocks & in, const llama_persona_identity & who, const uint8_t * src, size_t len);
     llama_persona_move persona_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head); // llama-persona-share.cpp
     bool opt_state_write_initial(FILE * optimizer, const char * binding);
     bool opt_state_write(FILE * optimizer, const char * binding);

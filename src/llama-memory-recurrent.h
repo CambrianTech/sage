@@ -131,6 +131,7 @@ public:
     const std::vector<ggml_tensor *> & persona_tensors() const { return persona_list; }
     // bytes of her rows of `t` in every snapshot group (0 for nullptr), and her blocks' rows sized to them (0 without state)
     size_t persona_rows_bytes(const ggml_tensor * t) const;
+    bool   persona_checkpoint_spans(std::vector<size_t> & bytes) const override;
     void   persona_reserve(std::vector<llama_persona_rows> & rows, bool has_state) const;
     bool   persona_rows_whole(const std::vector<llama_persona_rows> & rows) const;
     // the shape a mind's storage takes: at one cell the tensors whole; at more, her one cell's rows of each state tensor in
