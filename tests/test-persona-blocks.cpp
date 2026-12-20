@@ -959,7 +959,7 @@ int main(int argc, char ** argv) {
             const size_t n_rows = llama_persona_checkpoint_rows_bytes(f.ctx);
             if (n_rows > 0) {
                 std::vector<uint8_t> room(n_rows + 128, 0xEE);
-                uint8_t * dst = room.data() + (64 - (uintptr_t) room.data() % 64) % 64;
+                uint8_t * dst = room.data() + 1 + (64 - (uintptr_t) (room.data() + 1) % 64) % 64; // a guard byte each side
                 llama_persona_checkpoint * kept = llama_persona_checkpoint_init();
                 require(kept != nullptr, "a kept point's header");
                 size_t written = 7;
@@ -970,7 +970,7 @@ int main(int argc, char ** argv) {
                 require_move(st(llama_persona_checkpoint_take_into(f.ctx, 0, 0xA, 1, kept, dst, n_rows, &written)), llama_persona_move::done, "her rows into the caller's memory");
                 require(written == n_rows, "every row was written where it was asked");
                 require(llama_persona_checkpoint_bytes(kept) == 0, "the header holds no rows of its own");
-                require(dst[n_rows] == 0xEE && dst[-1 + (dst == room.data() ? 1 : 0)] == 0xEE, "nothing was written past the destination");
+                require(dst[n_rows] == 0xEE && dst[-1] == 0xEE, "nothing was written outside the destination");
                 const std::vector<uint8_t> first(dst, dst + n_rows);
                 f.decode_one(0, 3 % f.n_vocab, f.n_prompt);
                 require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, kept, dst, n_rows - 64)), llama_persona_move::layout_mismatch, "a rewind from another length");
