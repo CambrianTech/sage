@@ -431,14 +431,33 @@ int main(int argc, char ** argv) {
             switch_to(fresh, A, b, B, "the fresh mind parks, B in");
             if (fresh.kv.storage.reached_bytes() > 0) { // her pages, or her whole storage's buffer, on the device
                 require(b.kv.storage.viewer != nullptr && fresh.kv.storage.viewer == nullptr, "B bound, she is parked");
-                require(fresh.kv.storage.set_resident(false), "her residency ends while she is parked");
-                require(!fresh.kv.storage.set_resident(false), "ending it again changes nothing");
-                fprintf(stderr, "core: her residency ended while parked: %.1f MB on the device (%s)\n", fresh.kv.storage.reached_bytes() / 1e6, fresh.kv.storage.pages.empty() ? "her whole storage" : "her reached pages");
+                llama_kv_storage & hers = fresh.kv.storage;
+                const uint32_t n = hers.page_count();
+                uint32_t reached = 0, first = n;
+                for (uint32_t p = 0; p < n; ++p) {
+                    if (hers.page_bytes(p) > 0) {
+                        ++reached;
+                        first = std::min(first, p);
+                    }
+                }
+                require(reached > 0 && first < n, "her reached pages have bytes on the device");
+                // what this catches (the M5, 2026-12-21 15:58Z): relief could only end her whole residency, so a 1 GB
+                // deficit let a 6.6 GB mind go and she refaulted all of it 1.7 s later. One page goes alone.
+                require(hers.set_pages_resident(first, 1, false) == 1, "one page of hers let go while she is parked");
+                require(!hers.page_resident(first), "that page is let go");
+                for (uint32_t p = 0; p < n; ++p) {
+                    require(p == first || hers.page_resident(p), "every other page stays resident");
+                }
+                require(hers.set_pages_resident(first, 1, false) == 0, "ending it again changes nothing");
+                require(hers.set_pages_resident(0, n, false) == reached - 1, "the rest of her reached pages go; unreached pages change nothing");
+                fprintf(stderr, "core: her residency ended a page at a time while parked: %u pages of %u reached, %.1f MB on the device\n", reached, n, hers.reached_bytes() / 1e6);
             } else {
                 fprintf(stderr, "core: the device does not view her storage here: no residency to end\n");
             }
             switch_to(b, B, fresh, A, "B out, the fresh mind back");
-            require(fresh.kv.storage.resident, "her bind requested her residency");
+            for (uint32_t p = 0; p < fresh.kv.storage.page_count(); ++p) {
+                require(fresh.kv.storage.page_resident(p), "her bind requested every page she had let go");
+            }
             f.require_continues("a fresh mind bound before her first token, parked and back", 0, ref_a);
             require_move(ctx.persona_save(0, fresh, A), llama_persona_move::done, "the fresh mind out");
             require(fresh.seq == 0, "her blocks carry the sequence she was saved from");

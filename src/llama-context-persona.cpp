@@ -413,17 +413,51 @@ int32_t llama_persona_checkpoint_header_of(const llama_persona_checkpoint * chec
     return (int32_t) llama_persona_move::done;
 }
 
-// Her attention's storage and the indexer's pooled keys' (a memory without an indexer holds none there): one residency.
-int32_t llama_persona_set_resident(llama_persona * persona, bool resident) {
+// Her attention's storage and the indexer's pooled keys' (a memory without an indexer holds none there): one residency
+// per page, so page `p` is her rows' run in both. Their pages are the same runs or the indexer holds none; anything else
+// is refused (-2), never a page of one paired with a different run of the other.
+namespace {
+int32_t persona_page_count(const llama_persona * persona) {
+    const uint32_t kv  = persona->blocks.kv.storage.page_count();
+    const uint32_t idx = persona->blocks.idx.storage.page_count();
+    if (kv != 0 && idx != 0 && kv != idx) {
+        return -2;
+    }
+    return (int32_t) std::max(kv, idx);
+}
+} // namespace
+
+int32_t llama_persona_pages(const llama_persona * persona, int32_t cap, uint64_t * bytes, bool * resident) {
+    const int32_t n = persona_page_count(persona);
+    if (n < 0 || cap < 0 || (cap > 0 && (bytes == nullptr || resident == nullptr))) {
+        return n < 0 ? n : -3;
+    }
+    const llama_kv_storage & kv  = persona->blocks.kv.storage;
+    const llama_kv_storage & idx = persona->blocks.idx.storage;
+    for (int32_t p = 0; p < std::min(n, cap); ++p) {
+        bytes[p]    = kv.page_bytes((uint32_t) p) + idx.page_bytes((uint32_t) p);
+        resident[p] = kv.page_resident((uint32_t) p) && idx.page_resident((uint32_t) p);
+    }
+    return n;
+}
+
+int32_t llama_persona_set_pages_resident(llama_persona * persona, int32_t first, int32_t count, bool resident) {
     llama_kv_storage * parts[] = { &persona->blocks.kv.storage, &persona->blocks.idx.storage };
     if (!resident && std::any_of(std::begin(parts), std::end(parts), [](const llama_kv_storage * s) { return s->viewer != nullptr; })) {
         return -1;
     }
-    bool changed = false;
-    for (llama_kv_storage * storage : parts) {
-        changed |= storage->set_resident(resident);
+    const int32_t n = persona_page_count(persona);
+    if (n < 0) {
+        return n;
     }
-    return changed ? 1 : 0;
+    if (first < 0 || count < 0 || first > n || count > n - first) {
+        return -3;
+    }
+    uint32_t changed = 0;
+    for (llama_kv_storage * storage : parts) {
+        changed = std::max(changed, storage->set_pages_resident((uint32_t) first, (uint32_t) count, resident));
+    }
+    return (int32_t) changed;
 }
 
 bool llama_context::last_graph_gpu(int64_t * busy_us, int64_t * span_us, int64_t * gap_us) const {
@@ -465,10 +499,6 @@ int32_t llama_last_graph_ops(const llama_context * ctx, llama_op_time * out, int
 
 bool llama_last_graph_gpu(const llama_context * ctx, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {
     return ctx->last_graph_gpu(busy_us, span_us, gap_us);
-}
-
-bool llama_persona_resident(const llama_persona * persona) {
-    return persona->blocks.kv.storage.resident && persona->blocks.idx.storage.resident;
 }
 
 size_t llama_persona_reached_bytes(const llama_persona * persona) {

@@ -9,7 +9,8 @@
 // memory is made resident whole: wrapping her whole window at a bind faulted in and wrote all of it (the M5, 12-12:
 // 7.1 GB per bind at a 1,048,576-token window). A page she has not reached reads one zero page, which only masked rows
 // ever read. A swap only rewrites table entries: a parked mind's pages stay resident until the memory owner ends their
-// residency (llama_persona_set_resident, UNIFIED-PAGING.md "The pager"), and a bind (persona_view) requests it again if it had not.
+// residency a page at a time (llama_persona_set_pages_resident, UNIFIED-PAGING.md "The pager"), and a bind (persona_view)
+// requests every page again that it had let go.
 //
 // The paged roots (each layer's K and V) hold no memory: ops read them through their tables alone (paged_at), so they
 // are address space (ggml_backend_buft_alloc_reserved), never allocated, cleared or resident. A stream no mind is bound
@@ -241,6 +242,7 @@ void llama_kv_cache::persona_reach(llama_kv_storage & storage, uint32_t from, ui
     to = std::min(to, n);
     if (storage.pages.empty()) {
         storage.pages.resize(size_t(n) * 2 * layers.size());
+        storage.n_pages = n;
     }
     const bool viewed = storage.viewer == this;
     for (size_t i = 0; i < layers.size(); ++i) {

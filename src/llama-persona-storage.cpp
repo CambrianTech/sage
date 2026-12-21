@@ -7,6 +7,7 @@
 #include "llama-kv-cache.h"
 #include "llama-persona-view.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -97,7 +98,7 @@ void llama_kv_cache::persona_view(uint32_t s, llama_kv_storage * storage) {
         storage = &persona_pages.scratch[s]; // a paged stream's own cells are not memory: it views its scratch
     }
     if (storage != nullptr) {
-        storage->set_resident(true); // a step reads her from here; the KV pager brings her in ahead, so this is its miss
+        storage->request_all(); // a step reads her from here; the KV pager brings her in ahead, so this is its miss
     }
     if (persona_paged()) {
         // a swap rewrites table entries and nothing else: her pages stay resident when she parks, so binding her again
@@ -201,7 +202,7 @@ llama_kv_storage llama_kv_cache::persona_scratch_storage(void * base, size_t byt
 llama_kv_storage::llama_kv_storage(llama_kv_storage && other) noexcept
     : ctxs(std::move(other.ctxs)), bufs(std::move(other.bufs)), k(std::move(other.k)), v(std::move(other.v)),
       pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), device_views(other.device_views),
-      resident(other.resident) {
+      n_pages(other.n_pages), let_go(std::move(other.let_go)) {
     GGML_ASSERT(other.viewer == nullptr && "a viewed storage never moves");
 }
 
@@ -215,7 +216,8 @@ llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexce
     dev   = other.dev;
     attached_bytes = other.attached_bytes;
     device_views   = other.device_views;
-    resident       = other.resident;
+    n_pages        = other.n_pages;
+    let_go         = std::move(other.let_go);
     return *this;
 }
 
@@ -225,15 +227,45 @@ size_t llama_kv_storage::reached_bytes() const {
     return bytes;
 }
 
-// Every device buffer over her storage made resident or let go at once; a page wrapped later is made resident as it
-// is wrapped, and only a bound mind's rows reach new pages.
-bool llama_kv_storage::set_resident(bool want) {
-    if (resident == want) {
-        return false;
+uint32_t llama_kv_storage::page_count() const {
+    if (dev == nullptr) {
+        return 0;
     }
-    each_device_buffer([&](ggml_backend_buffer_t buf) { ggml_backend_buffer_set_resident(buf, want); });
-    resident = want;
-    return true;
+    return pages.empty() ? uint32_t(!bufs.empty()) : n_pages;
+}
+
+size_t llama_kv_storage::page_bytes(uint32_t p) const {
+    size_t bytes = 0;
+    each_page_buffer(p, [&](ggml_backend_buffer_t buf) { bytes += ggml_backend_buffer_get_size(buf); });
+    return bytes;
+}
+
+bool llama_kv_storage::page_resident(uint32_t p) const {
+    return p >= let_go.size() || let_go[p] == 0;
+}
+
+// Each page's buffers made resident or let go together; a page her rows have not reached has none, so it changes
+// nothing. A page wrapped later is resident as it is wrapped, and only a bound mind's rows reach new pages.
+uint32_t llama_kv_storage::set_pages_resident(uint32_t first, uint32_t count, bool want) {
+    const uint32_t n = page_count();
+    const uint32_t end = first >= n ? first : first + std::min(count, n - first);
+    if (!want && let_go.size() < n) {
+        let_go.resize(n, 0);
+    }
+    uint32_t changed = 0;
+    for (uint32_t p = first; p < end; ++p) {
+        if (page_resident(p) == want || page_bytes(p) == 0) {
+            continue;
+        }
+        each_page_buffer(p, [&](ggml_backend_buffer_t buf) { ggml_backend_buffer_set_resident(buf, want); });
+        let_go[p] = want ? 0 : 1;
+        ++changed;
+    }
+    return changed;
+}
+
+bool llama_kv_storage::request_all() {
+    return set_pages_resident(0, page_count(), true) > 0;
 }
 
 llama_kv_storage::~llama_kv_storage() {

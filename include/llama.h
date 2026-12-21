@@ -1110,12 +1110,17 @@ extern "C" {
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
     // Whether the KV device views her storage where it lies (a move by pointer), or copies through it.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);
-    // Continuum fork (UNIFIED-PAGING.md, "The pager"): her storage's device residency, the memory owner's to set while she
-    // is parked. Ending it lets the OS page her reached pages out (to her file, where she maps one); requesting it makes
-    // them resident before a step reads them, and a bind requests it if the owner had not. Ending a bound mind's is
-    // refused (-1): a step reads her. 1 changed, 0 already so.
-    LLAMA_API int32_t llama_persona_set_resident(struct llama_persona * persona, bool resident);
-    LLAMA_API bool    llama_persona_resident(const struct llama_persona * persona);
+    // Continuum fork (UNIFIED-PAGING.md, "The pager"): her storage's device residency a page at a time, the memory owner's
+    // to set while she is parked. A page is one run of rows of every layer's K and V (the indexer's too), so relief lets
+    // go of what an arrival lacks and no more. Ending a page's residency lets the OS page it out (to her file, where she
+    // maps one); requesting it makes it resident before a step reads it, and a bind requests every page it had not.
+    // llama_persona_pages: how many pages she has (writing up to `cap` of them: each one's bytes, 0 where her rows have
+    // not reached it, and whether it is resident); -2 her attention's and indexer's pages are different runs, -3 no
+    // array for a nonzero cap.
+    // llama_persona_set_pages_resident: pages [first, first + count) kept or let go; the pages whose residency changed.
+    // Ending a bound mind's is refused (-1): a step reads her. -2 as above, -3 a range past her pages.
+    LLAMA_API int32_t llama_persona_pages(const struct llama_persona * persona, int32_t cap, uint64_t * bytes, bool * resident);
+    LLAMA_API int32_t llama_persona_set_pages_resident(struct llama_persona * persona, int32_t first, int32_t count, bool resident);
     // Continuum fork: the last graph this context's device completed, on the device's own clock: its work (busy, summed
     // over its command buffers), its span (first start to last end) and the device's idle gap before it, in us. Read
     // after the step landed (its logits read). False where no backend times its graphs (CPU; CUDA until it does).

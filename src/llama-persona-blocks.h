@@ -43,9 +43,14 @@ struct llama_kv_storage {
     // the device's own memory), so the stream views it; otherwise (a discrete GPU over her mapped file) it is her rows'
     // home on the host and a move copies rows between it and the stream (UNIFIED-PAGING.md, "One kind of block")
     bool device_views = false;
-    // whether her wrapped pages are resident for the device: the memory owner's to end while she is parked
-    // (UNIFIED-PAGING.md, "The pager"), never a swap's; a bind requests it again if the owner had not
-    bool resident = true;
+    // pages per stream where the cache pages (set when her rows first reach a page), so `pages` is [tensor * n_pages + p]
+    uint32_t n_pages = 0;
+    // per page `p` of a stream, whether the memory owner ended its residency while she is parked (UNIFIED-PAGING.md,
+    // "The pager"), never a swap's; a bind requests every page again that the owner had not. A page is let go or kept
+    // across every layer's K and V at once, so relief gives back what an arrival lacks and no more (the M5, 12-21: a
+    // whole 6.6 GB mind let go for a 1 GB deficit, refaulted 1.7 s later, 20 times a minute). Where the cache does not
+    // page, page 0 is her whole storage's buffer. Empty: nothing was ever let go.
+    std::vector<uint8_t> let_go;
     bool held() const { return !k.empty(); }
     // the device buffers over her storage: the pages her rows reached where the cache pages, else her whole storage's
     // buffer where the device views it (none where her rows are copied)
@@ -59,10 +64,38 @@ struct llama_kv_storage {
             }
         }
     }
+    // the device buffers of page `p`: its run of rows in every layer's K and V (her whole storage where unpaged)
+    template <typename Each> void each_page_buffer(uint32_t p, Each && each) const {
+        if (dev == nullptr) {
+            return;
+        }
+        if (pages.empty()) {
+            for (const auto & buf : bufs) {
+                if (p == 0 && buf != nullptr) {
+                    each(buf.get());
+                }
+            }
+            return;
+        }
+        for (size_t t = 0; n_pages != 0 && t < pages.size() / n_pages; ++t) {
+            const auto & buf = pages[t * n_pages + p];
+            if (buf != nullptr) {
+                each(buf.get());
+            }
+        }
+    }
     // the bytes of her storage the device has wrapped: what her residency pins
     size_t reached_bytes() const;
-    // her pages' residency ended (`false`) or requested (`true`); false when it was already so
-    bool set_resident(bool want);
+    // her pages as the memory owner keeps them: how many a stream has (1 where her storage is one buffer, 0 where the
+    // device does not view her), each one's bytes across every layer (0 where her rows have not reached it), and
+    // whether it is resident
+    uint32_t page_count() const;
+    size_t page_bytes(uint32_t p) const;
+    bool page_resident(uint32_t p) const;
+    // pages `[first, first + count)` made resident (`true`) or let go (`false`); the pages whose residency changed
+    uint32_t set_pages_resident(uint32_t first, uint32_t count, bool want);
+    // every page requested again (a bind reads all of her); whether any had been let go
+    bool request_all();
     bool viewed() const { return held() && device_views; }
     bool copied() const { return held() && !device_views; }
 
