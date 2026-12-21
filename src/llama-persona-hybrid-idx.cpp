@@ -45,6 +45,7 @@ void llama_memory_hybrid_idx::persona_commit_save(llama_seq_id seq_id, llama_per
     llama_memory_hybrid::persona_commit_save(seq_id, out);
     if (mem_idx != nullptr) {
         mem_idx->persona_commit_save(seq_id, out);
+        persona_layout_take(seq_id, out.idx_layout); // her layout and its pending stale position leave with her
         mem_idx_stale_set(seq_id, -1); // the sequence id she leaves holds no cells: its layout is regrouped from none
     }
 }
@@ -53,7 +54,11 @@ void llama_memory_hybrid_idx::persona_commit_load(llama_seq_id seq_id, llama_per
     llama_memory_hybrid::persona_commit_load(seq_id, slot, in);
     if (mem_idx != nullptr) {
         mem_idx->persona_commit_load(seq_id, slot, in);
-        mem_idx_stale_set(seq_id, -1); // her pools regroup from the cells she brought, never another mind's layout
+        // her own layout where her cells are where it names them (a viewed swap renumbers none); otherwise her pools
+        // regroup from the cells she brought, never another mind's layout
+        if (!persona_layout_give(seq_id, in.idx_layout)) {
+            mem_idx_stale_set(seq_id, -1);
+        }
     }
 }
 
@@ -111,6 +116,7 @@ llama_persona_move llama_memory_hybrid_idx::persona_attach_storage(llama_persona
     if (base == nullptr || bytes < at + idx) {
         return base == nullptr ? llama_persona_move::unsupported : llama_persona_move::layout_mismatch;
     }
+    blocks.idx_layout.drop(); // new storage under her: whatever layout she kept named the old rows
     const llama_persona_move attached = llama_memory_hybrid::persona_attach_storage(blocks, base, at);
     if (attached != llama_persona_move::done) {
         return attached;
@@ -136,6 +142,7 @@ llama_persona_move llama_memory_hybrid_idx::persona_pool_save_below(llama_seq_id
         return rows;
     }
     const llama_persona_move keys = mem_idx->persona_pool_save_below(seq_id, pos, out);
+    out.idx_layout.drop(); // her rows below pos left: a kept layout no longer names them
     mem_idx_stale_set(seq_id, -1);
     return keys;
 }
@@ -147,6 +154,7 @@ llama_persona_move llama_memory_hybrid_idx::persona_pool_load_from(llama_seq_id 
         return rows;
     }
     const llama_persona_move keys = mem_idx->persona_pool_load_from(seq_id, pos, in);
+    in.idx_layout.drop(); // her rows were replaced from pos: a kept layout no longer holds
     mem_idx_stale_set(seq_id, -1);
     return keys;
 }

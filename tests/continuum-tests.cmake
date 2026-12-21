@@ -151,6 +151,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf" --test-rs-seq 4
     )
     set_tests_properties(test-persona-blocks-indexer-rollback PROPERTIES FIXTURES_REQUIRED generate-models)
+    # the Core's switch on a memory that pools indexer keys (qwen4exp): her pool layout leaves and returns with her, so a
+    # bind regroups nothing, and an edit she left pending is still pending when she returns. 301 cells: her last pool is
+    # partial before the cut and after it (301 passes as 300, 302 and 303 did, M5 2026-12-21)
+    llama_test(
+        test-persona-blocks
+        NAME test-persona-blocks-indexer-core
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf" --test-core 301
+    )
+    set_tests_properties(test-persona-blocks-indexer-core PROPERTIES FIXTURES_REQUIRED generate-models)
 
 endif()
 # the tiled FLASH_ATTN_EXT backward gives plain attention's gradients on every backend (no model needed)

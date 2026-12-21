@@ -158,6 +158,11 @@ private:
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
 
+    // Continuum fork (llama-persona-hybrid-idx.cpp): a mind's pool layout and its pending stale position leave a slot
+    // with her and come back with her. give() restores them only where her cells are the slot's cells exactly.
+    void persona_layout_take(llama_seq_id seq_id, llama_persona_idx_layout & out);
+    bool persona_layout_give(llama_seq_id seq_id, llama_persona_idx_layout & in);
+
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 

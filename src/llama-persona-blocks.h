@@ -12,6 +12,7 @@
 #include "ggml-cpp.h"
 
 #include <cstdint>
+#include <utility>
 #include <set>
 #include <vector>
 
@@ -222,6 +223,24 @@ struct llama_persona_traffic {
     uint64_t move      = 0; // which of her moves this is (her blocks count them from 1): what its device time names
 };
 
+// Her indexer's pool layout as she left a slot (llama-persona-hybrid-idx.cpp): which of her cells make each pool, and
+// the stale position pending on it, so a bind that finds her cells where they were regroups and re-pools nothing. Moved
+// in and out by vector moves, so a commit allocates nothing; held only between her leaving a slot and binding again.
+struct llama_persona_idx_layout {
+    bool                                          held    = false;
+    llama_pos                                     pos_min = 0;
+    std::vector<std::pair<llama_pos, uint32_t>>   cells; // position and stream-local cell, sorted by position
+    std::vector<uint32_t>                         pools;
+    size_t                                        j_next  = 0;
+    llama_pos                                     stale   = 0;
+
+    void drop() {
+        held = false;
+        cells.clear();
+        pools.clear();
+    }
+};
+
 struct llama_persona_blocks {
     // what her last move left queued on the device (llama-persona-rows.h): declared first, so a move-assign settles it
     // before her old rows are replaced, and settled by the destructor before any row is freed
@@ -246,6 +265,11 @@ struct llama_persona_blocks {
     // the indexer's pooled keys (llama_memory_hybrid_idx: a third cache, attention-shaped): moved by the same verbs as
     // her attention, so her next ubatch finds every key she pooled. Unprepared (layout 0) in a memory without one.
     llama_kv_stream_blocks idx;
+    // her indexer's pool layout and its pending stale position (llama-persona-hybrid-idx.cpp), kept with her so a bind
+    // that finds her cells where they were regroups and re-pools nothing; none until she leaves a slot with one, and
+    // dropped whenever her rows are replaced (the M5, 2026-12-21: a first step past 200k ran 94 ms against 40 regrouping
+    // and re-pooling every block she had)
+    llama_persona_idx_layout idx_layout;
     llama_rs_seq_blocks    rs;
     llama_persona_traffic  moved; // her last move's copies (reset as each save or load begins)
     uint64_t               moves = 0; // her moves so far
