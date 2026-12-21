@@ -453,11 +453,16 @@ int32_t llama_persona_set_pages_resident(llama_persona * persona, int32_t first,
     if (first < 0 || count < 0 || first > n || count > n - first) {
         return -3;
     }
-    uint32_t changed = 0;
-    for (llama_kv_storage * storage : parts) {
-        changed = std::max(changed, storage->set_pages_resident((uint32_t) first, (uint32_t) count, resident));
+    // a page counts once whichever of her storages it changed in: the indexer may hold none of a page her rows reach
+    int32_t changed = 0;
+    for (int32_t p = first; p < first + count; ++p) {
+        uint32_t here = 0;
+        for (llama_kv_storage * storage : parts) {
+            here += storage->set_pages_resident((uint32_t) p, 1, resident);
+        }
+        changed += here > 0;
     }
-    return (int32_t) changed;
+    return changed;
 }
 
 bool llama_context::last_graph_gpu(int64_t * busy_us, int64_t * span_us, int64_t * gap_us) const {
