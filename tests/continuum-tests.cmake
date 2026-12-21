@@ -119,6 +119,14 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
     )
     set_tests_properties(test-persona-blocks-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # the Core's one stream over a window of three pages (page rows are gcd(window, 65536)): residency a page at a time
+    llama_test(
+        test-persona-blocks
+        NAME test-persona-blocks-core-pages
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf" --test-core 100 --core-window 768
+    )
+    set_tests_properties(test-persona-blocks-core-pages PROPERTIES FIXTURES_REQUIRED generate-models)
     llama_test(
         test-persona-blocks
         NAME test-persona-blocks-rollback

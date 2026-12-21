@@ -425,9 +425,7 @@ int main(int argc, char ** argv) {
             require_move(llama_get_memory(f.ctx)->persona_attach_storage(fresh, aligned(mem_c), attachable), llama_persona_move::done, "her storage attached");
             // what this catches (the M5, 2026-12-21 18:47Z): attached storage no page of which is wrapped yet read as one
             // resident page of her whole window, so a mind restored from her file was bound with no room made for her
-            if (fresh.kv.storage.by_page) {
-                require(fresh.kv.storage.page_count() == 0 && fresh.kv.storage.reached_bytes() == 0, "attached, not yet bound: the device holds nothing of hers");
-            }
+            const bool held_nothing = fresh.kv.storage.page_count() == 0 && fresh.kv.storage.reached_bytes() == 0;
             switch_to(b, B, fresh, A, "B out, a fresh mind in");
             f.prompt(0, 1);
             // what this catches (the M5, 2026-12-12 16:41Z): every parked mind's reached pages stayed resident until the
@@ -438,6 +436,8 @@ int main(int argc, char ** argv) {
                 require(b.kv.storage.viewer != nullptr && fresh.kv.storage.viewer == nullptr, "B bound, she is parked");
                 llama_kv_storage & hers = fresh.kv.storage;
                 const uint32_t n = hers.page_count();
+                // more than one page is storage read by page, whatever it says of itself: --core-window 768 gives three
+                require(n <= 1 || held_nothing, "attached, not yet bound: the device held nothing of hers");
                 uint32_t reached = 0, first = n;
                 for (uint32_t p = 0; p < n; ++p) {
                     if (hers.page_bytes(p) > 0) {
