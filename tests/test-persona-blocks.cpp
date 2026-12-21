@@ -394,9 +394,15 @@ int main(int argc, char ** argv) {
         require_move(ctx.persona_save(0, a, A), llama_persona_move::done, "A out to bring B in");
         f.prompt(0, 2);                                   // B in the emptied stream
         switch_to(b, B, a, A, "B out, A in");
+        // her prompt's end kept, so she is cut back to it as serving cuts her (a checkpoint rewind: a recurrent memory
+        // refuses a plain seq_rm no snapshot covers)
+        llama_persona_checkpoint * boundary = llama_persona_checkpoint_init();
+        require(boundary != nullptr, "a checkpoint at A's prompt end");
+        require_move((llama_persona_move) llama_persona_checkpoint_take(f.ctx, 0, A.persona, A.epoch, boundary), llama_persona_move::done, "A's prompt end kept");
         f.require_continues("A after B", 0, ref_a);
         // A decoded two tokens past her control; her control's next two were measured from n_prompt, so cut her back
-        llama_memory_seq_rm(llama_get_memory(f.ctx), 0, f.n_prompt, -1);
+        require_move((llama_persona_move) llama_persona_checkpoint_rewind(f.ctx, 0, A.persona, A.epoch, boundary), llama_persona_move::done, "A cut back to her prompt end");
+        llama_persona_checkpoint_free(boundary);
         switch_to(a, A, b, B, "A out, B in");
         // what this catches (the M5, 2026-12-21: a first step past 200k ran 94 ms against 40): a bind that regroups and
         // re-pools every pool of hers though her cells came back where they were. Where the memory pools indexer keys,
@@ -404,16 +410,24 @@ int main(int argc, char ** argv) {
         auto * pooled = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(f.ctx));
         const bool kpool = pooled != nullptr && pooled->get_mem_idx() != nullptr && pooled->get_kpool() > 0;
         if (kpool) {
-            require(b.idx_layout == nullptr, "B bound: her kept layout was given back");
+            require(!b.idx_layout.held, "B bound: her kept layout was given back");
             require(pooled->mem_idx_stale_get()[0] == llama_memory_hybrid_idx::POS_CLEAN, "B bound with her pools as she left them: nothing regroups");
-            require(a.idx_layout != nullptr, "A left with her layout");
+            require(a.idx_layout.held, "A left with her layout");
+            require(a.idx_layout.stale == f.n_prompt, "A left with the cut she made pending on her layout");
         }
         f.require_continues("B after A", 0, ref_b);
         switch_to(b, B, a, A, "B out, A in, for the timing");
         // what this catches (Codex): a bind restoring her layout clean over an edit she left pending. A was cut back to
         // n_prompt before she left, never decoded after: that edit is still to regroup when she returns
         if (kpool) {
-            require(pooled->mem_idx_stale_get()[0] != llama_memory_hybrid_idx::POS_CLEAN, "A returns with the edit she left pending");
+            require(pooled->mem_idx_stale_get()[0] == f.n_prompt, "A returns with the edit she left pending");
+        }
+        // what this catches: a carried layout that selects other pools than a full regroup would: after her cut and two
+        // switches, her next tokens equal her control (built in place from a clear memory, every pool grouped fresh)
+        f.require_continues("A after her pending cut was carried", 0, ref_a);
+        llama_memory_seq_rm(llama_get_memory(f.ctx), 0, f.n_prompt, -1);
+        if (kpool) {
+            fprintf(stderr, "core: pooled indexer layout kept across switches; her pending cut at %d carried\n", f.n_prompt);
         }
         switch_to(a, A, b, B, "A out, B in, for the timing");
         // the graph a move costs (measured last: a recurrent state cannot be cut back after): B's first token after

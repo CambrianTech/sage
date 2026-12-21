@@ -1044,45 +1044,52 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 }
 
 // Continuum fork (llama-persona-hybrid-idx.cpp): a mind's pool layout as it leaves a slot, with the stale position
-// pending on it, so a rewind or edit not yet regrouped is carried and never lost.
-struct llama_persona_idx_layout {
-    llama_memory_hybrid_idx::kpool_layout::seq seq;
-    llama_pos stale;
-};
-
-std::shared_ptr<llama_persona_idx_layout> llama_memory_hybrid_idx::persona_layout_take(llama_seq_id seq_id) {
+// pending on it, so a rewind or edit not yet regrouped is carried and never lost. Moves only: a commit allocates nothing.
+void llama_memory_hybrid_idx::persona_layout_take(llama_seq_id seq_id, llama_persona_idx_layout & out) {
+    out.drop();
     if (kpool_lay == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || kpool_lay->seqs[seq_id].cells.empty()) {
-        return nullptr;
+        return;
     }
-    auto taken = std::make_shared<llama_persona_idx_layout>();
-    taken->seq   = std::move(kpool_lay->seqs[seq_id]);
-    taken->stale = mem_idx_stale[seq_id];
-    kpool_lay->seqs[seq_id] = kpool_layout::seq();
-    return taken;
+    auto & sq   = kpool_lay->seqs[seq_id];
+    out.pos_min = sq.pos_min;
+    out.cells   = std::move(sq.cells);
+    out.pools   = std::move(sq.pools);
+    out.j_next  = sq.j_next;
+    out.stale   = mem_idx_stale[seq_id];
+    out.held    = true;
+    sq.cells.clear();
+    sq.pools.clear();
+    sq.j_next = 0;
 }
 
-bool llama_memory_hybrid_idx::persona_layout_give(llama_seq_id seq_id, std::shared_ptr<llama_persona_idx_layout> & layout) {
-    if (layout == nullptr || mem_idx == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+bool llama_memory_hybrid_idx::persona_layout_give(llama_seq_id seq_id, llama_persona_idx_layout & in) {
+    if (!in.held || kpool_lay == nullptr || mem_idx == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+        in.drop();
         return false;
     }
     const uint32_t n_stream_kv = mem_idx->get_n_stream();
     const bool     unified     = n_stream_kv == 1;
     if (!unified && seq_id >= (llama_seq_id) n_stream_kv) {
+        in.drop();
         return false;
     }
     const auto & sp = mem_idx->get_cells(unified ? 0 : seq_id).seq_pos_get(seq_id);
-    const auto & cells = layout->seq.cells;
-    // her layout names cells by their stream-local index: only where every one of hers is where it was does it hold
-    if (cells.size() != sp.size() || !std::equal(sp.begin(), sp.end(), cells.begin())) {
-        layout.reset();
+    // her layout names cells by their stream-local index: it holds where every cell of hers below her pending stale
+    // position is where it was (all of them when nothing is pending); past it the layout update re-reads her cells and
+    // regroups the whole sequence if they do not follow on
+    const auto kept    = std::lower_bound(in.cells.begin(), in.cells.end(), std::make_pair(in.stale, uint32_t(0)));
+    const auto kept_sp = sp.lower_bound(std::make_pair(in.stale, uint32_t(0)));
+    if (!std::equal(in.cells.begin(), kept, sp.begin(), kept_sp)) {
+        in.drop();
         return false;
     }
-    if (kpool_lay == nullptr) {
-        kpool_lay = std::make_unique<kpool_layout>();
-    }
-    kpool_lay->seqs[seq_id]      = std::move(layout->seq);
-    kpool_lay->seqs[seq_id].strm = unified ? 0 : mem_idx->get_stream(seq_id);
-    mem_idx_stale[seq_id]        = layout->stale; // hers alone, as she left it: a pending edit stays pending
-    layout.reset();
+    auto & sq = kpool_lay->seqs[seq_id];
+    sq.pos_min = in.pos_min;
+    sq.strm    = unified ? 0 : mem_idx->get_stream(seq_id);
+    sq.cells   = std::move(in.cells);
+    sq.pools   = std::move(in.pools);
+    sq.j_next  = in.j_next;
+    mem_idx_stale[seq_id] = in.stale; // hers alone, as she left it: a pending edit stays pending
+    in.drop();
     return true;
 }

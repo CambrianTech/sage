@@ -122,7 +122,6 @@ public:
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
     // position on, or all of it for an edit at or before the first position, see mem_idx_stale.
     struct kpool_layout;
-    friend struct ::llama_persona_idx_layout; // Continuum fork: her kept layout holds one sequence of it
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
@@ -161,8 +160,8 @@ private:
 
     // Continuum fork (llama-persona-hybrid-idx.cpp): a mind's pool layout and its pending stale position leave a slot
     // with her and come back with her. give() restores them only where her cells are the slot's cells exactly.
-    std::shared_ptr<llama_persona_idx_layout> persona_layout_take(llama_seq_id seq_id);
-    bool persona_layout_give(llama_seq_id seq_id, std::shared_ptr<llama_persona_idx_layout> & layout);
+    void persona_layout_take(llama_seq_id seq_id, llama_persona_idx_layout & out);
+    bool persona_layout_give(llama_seq_id seq_id, llama_persona_idx_layout & in);
 
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
