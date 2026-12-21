@@ -423,6 +423,11 @@ int main(int argc, char ** argv) {
             require_move(ctx.persona_prepare(fresh), llama_persona_move::done, "prepare a fresh mind");
             lazy_memory mem_c(storage + page);
             require_move(llama_get_memory(f.ctx)->persona_attach_storage(fresh, aligned(mem_c), attachable), llama_persona_move::done, "her storage attached");
+            // what this catches (the M5, 2026-12-21 18:47Z): attached storage no page of which is wrapped yet read as one
+            // resident page of her whole window, so a mind restored from her file was bound with no room made for her
+            if (fresh.kv.storage.by_page) {
+                require(fresh.kv.storage.page_count() == 0 && fresh.kv.storage.reached_bytes() == 0, "attached, not yet bound: the device holds nothing of hers");
+            }
             switch_to(b, B, fresh, A, "B out, a fresh mind in");
             f.prompt(0, 1);
             // what this catches (the M5, 2026-12-12 16:41Z): every parked mind's reached pages stayed resident until the

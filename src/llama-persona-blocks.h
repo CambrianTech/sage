@@ -43,6 +43,12 @@ struct llama_kv_storage {
     // the device's own memory), so the stream views it; otherwise (a discrete GPU over her mapped file) it is her rows'
     // home on the host and a move copies rows between it and the stream (UNIFIED-PAGING.md, "One kind of block")
     bool device_views = false;
+    // whether the device reads her a page at a time: `bufs` is then the host's buffer over her whole window, never the
+    // device's, and until her rows first reach a page (a mind restored from her file, not yet bound) the device holds
+    // nothing of hers. Counted as one resident page of her whole window, a restored mind's bind was priced at nothing
+    // and no room was made for it (the M5, 2026-12-21 18:47Z: 8 GB bound unpriced)
+    bool by_page = false;
+    bool unwrapped() const { return by_page && pages.empty(); }
     // pages per stream where the cache pages (set when her rows first reach a page), so `pages` is [tensor * n_pages + p]
     uint32_t n_pages = 0;
     // per page `p` of a stream, whether the memory owner ended its residency while she is parked (UNIFIED-PAGING.md,
@@ -55,7 +61,7 @@ struct llama_kv_storage {
     // the device buffers over her storage: the pages her rows reached where the cache pages, else her whole storage's
     // buffer where the device views it (none where her rows are copied)
     template <typename Each> void each_device_buffer(Each && each) const {
-        if (dev == nullptr) {
+        if (dev == nullptr || unwrapped()) {
             return;
         }
         for (const auto & buf : pages.empty() ? bufs : pages) {
@@ -66,7 +72,7 @@ struct llama_kv_storage {
     }
     // the device buffers of page `p`: its run of rows in every layer's K and V (her whole storage where unpaged)
     template <typename Each> void each_page_buffer(uint32_t p, Each && each) const {
-        if (dev == nullptr) {
+        if (dev == nullptr || unwrapped()) {
             return;
         }
         if (pages.empty()) {
@@ -149,6 +155,7 @@ struct llama_persona_tensors {
     std::vector<ggml_backend_buffer_ptr> bufs;
     std::vector<ggml_tensor *>           t;
     bool                                 device_views = false; // see llama_kv_storage::device_views
+    bool                                 by_page      = false; // see llama_kv_storage::by_page
     ggml_backend_dev_t                   dev = nullptr;        // by page: the device that wraps her pages (llama_kv_storage::dev)
 };
 

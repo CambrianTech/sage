@@ -82,6 +82,7 @@ llama_kv_storage split(llama_persona_tensors && built) {
     out.ctxs = std::move(built.ctxs);
     out.bufs = std::move(built.bufs);
     out.device_views = built.device_views;
+    out.by_page = built.by_page;
     out.dev = built.dev;
     for (size_t i = 0; i + 1 < built.t.size(); i += 2) {
         out.k.push_back(built.t[i]);
@@ -201,7 +202,7 @@ llama_kv_storage llama_kv_cache::persona_scratch_storage(void * base, size_t byt
 // while no stream views it (her blocks are built once, before any bind).
 llama_kv_storage::llama_kv_storage(llama_kv_storage && other) noexcept
     : ctxs(std::move(other.ctxs)), bufs(std::move(other.bufs)), k(std::move(other.k)), v(std::move(other.v)),
-      pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), device_views(other.device_views),
+      pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), device_views(other.device_views), by_page(other.by_page),
       n_pages(other.n_pages), let_go(std::move(other.let_go)) {
     GGML_ASSERT(other.viewer == nullptr && "a viewed storage never moves");
 }
@@ -216,6 +217,7 @@ llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexce
     dev   = other.dev;
     attached_bytes = other.attached_bytes;
     device_views   = other.device_views;
+    by_page        = other.by_page;
     n_pages        = other.n_pages;
     let_go         = std::move(other.let_go);
     return *this;
@@ -228,7 +230,7 @@ size_t llama_kv_storage::reached_bytes() const {
 }
 
 uint32_t llama_kv_storage::page_count() const {
-    if (dev == nullptr) {
+    if (dev == nullptr || unwrapped()) {
         return 0;
     }
     return pages.empty() ? uint32_t(!bufs.empty()) : n_pages;
