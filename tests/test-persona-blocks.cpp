@@ -757,6 +757,43 @@ int main(int argc, char ** argv) {
         require_move(st(llama_persona_bind(f.ctx, 0, p)), llama_persona_move::done, "bound into a stream the memory chose");
         f.require_continues("continues after an owned move through the public seam", 0, ref_a0);
 
+        // what this catches (slice B, a stream per room; Codex 2026-12-21): the one owner transition. Refused whole while
+        // she is bound and for any stamp that is not `from`'s, changing nothing; once parked and re-stamped, her old
+        // identity can no longer load her blocks or rewind her checkpoint, the new one can, and she continues exactly.
+        {
+            llama_memory_clear(llama_get_memory(f.ctx), true);
+            f.prompt(0, 1);
+            llama_persona_checkpoint * cp = llama_persona_checkpoint_init();
+            llama_persona_checkpoint * stranger = llama_persona_checkpoint_init();
+            require(cp != nullptr && stranger != nullptr, "two checkpoints");
+            require_move(st(llama_persona_checkpoint_take(f.ctx, 0, 0xA11CE, 7, cp)), llama_persona_move::done, "her checkpoint");
+            require_move(st(llama_persona_checkpoint_take(f.ctx, 0, 0xB0B, 7, stranger)), llama_persona_move::done, "a checkpoint stamped as another's");
+            const std::vector<float> in_place = f.decode_one(0, 9 % f.n_vocab, f.n_prompt);
+            llama_persona_checkpoint * hers[] = { cp };
+            llama_persona_checkpoint * mixed[] = { cp, stranger };
+            require_move(st(llama_persona_reown(p, 0xA11CE, 7, 0x5EA, 7, hers, 1)), llama_persona_move::bound, "never while her blocks are in a stream");
+            require_move(st(llama_persona_save(f.ctx, 0, p)), llama_persona_move::done, "parked");
+            require_move(st(llama_persona_reown(p, 0xB0B, 7, 0x5EA, 7, hers, 1)), llama_persona_move::wrong_owner, "not from another owner");
+            require_move(st(llama_persona_reown(p, 0xA11CE, 6, 0x5EA, 7, hers, 1)), llama_persona_move::wrong_owner, "not from a stale epoch");
+            require_move(st(llama_persona_reown(p, 0xA11CE, 7, 0xA11CE, 7, hers, 1)), llama_persona_move::wrong_owner, "not to herself");
+            require_move(st(llama_persona_reown(p, 0xA11CE, 7, 0x5EA, 7, mixed, 2)), llama_persona_move::wrong_owner, "not with a checkpoint that is not hers");
+            uint64_t who = 0, when = 0;
+            llama_persona_checkpoint_header header {};
+            require(llama_persona_owner(p, &who, &when) && who == 0xA11CE && when == 7, "every refusal left her stamp as it was");
+            require(llama_persona_checkpoint_header_of(cp, &header) == 0 && header.persona == 0xA11CE, "and her checkpoint's");
+            require_move(st(llama_persona_reown(p, 0xA11CE, 7, 0x5EA, 7, hers, 1)), llama_persona_move::done, "re-stamped as the stream's");
+            require(llama_persona_owner(p, &who, &when) && who == 0x5EA && when == 7, "her blocks are the stream's");
+            require(llama_persona_checkpoint_header_of(cp, &header) == 0 && header.persona == 0x5EA, "her checkpoint follows");
+            require_move(ctx.persona_load(0, 0, p->blocks, llama_persona_identity { 0xA11CE, 7 }), llama_persona_move::wrong_owner, "her old identity cannot load her");
+            require_move(st(llama_persona_bind(f.ctx, 0, p)), llama_persona_move::done, "she binds as the stream");
+            require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA11CE, 7, cp)), llama_persona_move::wrong_owner, "her old identity cannot rewind her");
+            require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0x5EA, 7, cp)), llama_persona_move::done, "the stream's can");
+            require_identical("continues exactly after the owner transition", in_place, f.decode_one(0, 9 % f.n_vocab, f.n_prompt));
+            require_move(st(llama_persona_reown(p, 0x5EA, 7, 0xA11CE, 7, hers, 1)), llama_persona_move::bound, "bound again, refused again");
+            llama_persona_checkpoint_free(stranger);
+            llama_persona_checkpoint_free(cp);
+        }
+
         // what this catches (the 5090, 2026-12-02: every switch copied all of her rows out and in, ~105 ms, 30% of the
         // Core): a save copies only the rows written since she was loaded; the rows the stream still holds as she was
         // loaded are kept, and she continues byte-identical to never having moved

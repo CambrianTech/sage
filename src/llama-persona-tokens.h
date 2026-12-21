@@ -126,6 +126,12 @@ public:
         return true;
     }
 
+    // Her history renamed from `from` to `to` by the one owner transition (llama_persona_reown), which checks first.
+    void reown(uint64_t to_persona, uint64_t to_epoch) {
+        persona_ = to_persona;
+        epoch_   = to_epoch;
+    }
+
     uint64_t persona() const { return persona_; }
     uint64_t epoch() const { return epoch_; }
     uint64_t frontier() const { return n_; }

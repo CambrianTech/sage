@@ -192,8 +192,11 @@ struct llama_persona_blocks {
     const char *           file_refused = nullptr;
     llama_seq_id           seq       = -1;
     // whose blocks these are: the owner of her token history when they were saved (persona + epoch), stamped by a
-    // completed save and checked by every load, native or public, before anything is written; never retagged
+    // completed save and checked by every load, native or public, before anything is written; retagged only by the one
+    // checked owner transition (llama_persona_reown), on parked blocks
     bool                   owned       = false;
+    // a completed load (or bind) placed her in a stream; a completed save took her out: the owner transition refuses while set
+    bool                   in_stream   = false;
     uint64_t               owner       = 0;
     uint64_t               owner_epoch = 0;
 
@@ -259,6 +262,7 @@ enum class llama_persona_move {
     io_error,           // her blocks' file could not be written or read whole
     file_mismatch,      // her blocks' file is not hers or not this memory's (owner, epoch, layout, sizes): nothing was read
     rows_out,           // a page fault: rows of hers this needs are out of the pool (llama_persona_pool_fault names them)
+    bound,              // her blocks are in a stream: an owner transition takes only parked blocks
 };
 
 // A copy of a bound persona at one of her positions, taken WITHOUT moving her: her recurrent rows (every snapshot

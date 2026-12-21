@@ -213,6 +213,7 @@ llama_persona_move llama_context::persona_save(llama_seq_id seq_id, llama_person
     out.owned       = true; // a completed save stamps her blocks with her owner
     out.owner       = who.persona;
     out.owner_epoch = who.epoch;
+    out.in_stream   = false;
     return llama_persona_move::done;
 }
 
@@ -236,6 +237,7 @@ llama_persona_move llama_context::persona_load(llama_seq_id seq_id, uint32_t str
         return checked;
     }
     memory->persona_commit_load(seq_id, slot, in);
+    in.in_stream = true;
     in.pending.seal();
     persona_moved();
     return llama_persona_move::done;
@@ -352,6 +354,37 @@ int32_t llama_persona_bind(llama_context * ctx, llama_seq_id seq_id, llama_perso
         ctx->routing_give(seq_id, std::move(persona->routing));
     }
     return (int32_t) moved;
+}
+
+// The one owner transition (a stream renamed, offline, once): every check first, then every stamp together, so a
+// refusal changes nothing. Her blocks, her history and each checkpoint given must all be `from`'s; her blocks parked.
+int32_t llama_persona_reown(llama_persona * persona, uint64_t from_persona, uint64_t from_epoch, uint64_t to_persona, uint64_t to_epoch,
+                            llama_persona_checkpoint * const * checkpoints, size_t n_checkpoints) {
+    llama_persona_blocks & b = persona->blocks;
+    if (b.in_stream) {
+        return (int32_t) llama_persona_move::bound;
+    }
+    const bool same = from_persona == to_persona && from_epoch == to_epoch;
+    if (same || !b.owned || b.owner != from_persona || b.owner_epoch != from_epoch ||
+        persona->tokens->persona() != from_persona || persona->tokens->epoch() != from_epoch) {
+        return (int32_t) llama_persona_move::wrong_owner;
+    }
+    for (size_t i = 0; i < n_checkpoints; ++i) {
+        const llama_persona_checkpoint_blocks & c = checkpoints[i]->blocks;
+        if (!c.taken) {
+            return (int32_t) llama_persona_move::no_checkpoint;
+        }
+        if (c.owner.persona != from_persona || c.owner.epoch != from_epoch) {
+            return (int32_t) llama_persona_move::wrong_owner;
+        }
+    }
+    b.owner       = to_persona;
+    b.owner_epoch = to_epoch;
+    persona->tokens->reown(to_persona, to_epoch);
+    for (size_t i = 0; i < n_checkpoints; ++i) {
+        checkpoints[i]->blocks.owner = llama_persona_identity { to_persona, to_epoch };
+    }
+    return (int32_t) llama_persona_move::done;
 }
 
 // Whose blocks these are, as stamped by the last completed save (false before any).

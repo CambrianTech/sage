@@ -1294,6 +1294,14 @@ extern "C" {
     // written. llama_persona_owner reads the stamp (false before a completed save).
     LLAMA_API bool llama_persona_owner(const struct llama_persona * persona, uint64_t * persona_id, uint64_t * epoch);
 
+    // The one owner transition, for a one-shot offline migration that renames the stream a mind's blocks belong to:
+    // parked blocks read back under `from`, her token history and every checkpoint given, all re-stamped as `to`'s
+    // together. Refused whole, changing nothing: bound while her blocks are in a stream; wrong_owner unless her blocks,
+    // her history and every checkpoint are `from`'s and `to` differs; no_checkpoint for one never taken. Every other move
+    // stays strict, so after it `from`'s identity cannot load or bind her. 0 when done.
+    LLAMA_API int32_t llama_persona_reown(struct llama_persona * persona, uint64_t from_persona, uint64_t from_epoch, uint64_t to_persona,
+                                          uint64_t to_epoch, struct llama_persona_checkpoint * const * checkpoints, size_t n_checkpoints);
+
     // Her token history, held in the persona beside her blocks (so it moves with them by reference, never copied):
     // one buffer of her token ids and one of her append receipts, grown by her owner. A request appends only its new ids, in
     // one validated transaction (see llama_persona_append). Owned once by her admitted owner; 0 when done.
