@@ -605,6 +605,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         }
     }
     // every check passed: commit
+    b.idx_layout.drop(); // her rows are replaced from the file: a layout she kept named the old ones (allocates nothing)
     b.pending.settle(); // her rows are replaced below: none of her old ones may still be in flight
     b.kv.n_rows = n_rows;
     b.kv.rows_id = 0;   // written by the CPU: no stream holds these rows

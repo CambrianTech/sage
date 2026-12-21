@@ -518,6 +518,21 @@ int main(int argc, char ** argv) {
             const int64_t t_write = ggml_time_us();
             require_move(st(llama_persona_write_file(saved, path.c_str(), 7)), llama_persona_move::done, "her file from her storage");
             const int64_t written_us = ggml_time_us() - t_write;
+            // what this catches (Codex, #205): her file read over blocks that still hold the pool layout she left a slot
+            // with. The read replaces her rows, so the layout goes with them, or a bind would take cells the file never
+            // wrote for hers; a read refused before it writes leaves her blocks, layout too, as they were.
+            if (kpool) {
+                require(saved->blocks.idx_layout.held, "she left the slot with her layout");
+                require(st(llama_persona_read_file(saved, path.c_str(), 8)) != llama_persona_move::done, "a file of another generation is refused");
+                require(saved->blocks.idx_layout.held, "a refused read leaves her layout as it was");
+                require_move(st(llama_persona_read_file(saved, path.c_str(), 7)), llama_persona_move::done, "her file read over her own blocks");
+                require(!saved->blocks.idx_layout.held, "a read that replaced her rows dropped the layout that named the old ones");
+                llama_memory_clear(llama_get_memory(f.ctx), true);
+                require_move(st(llama_persona_bind(f.ctx, 0, saved)), llama_persona_move::done, "she binds from her file over her own blocks");
+                require(pooled->mem_idx_stale_get()[0] == 0, "her pools regroup whole from the cells her file brought");
+                f.require_continues("her after her file over her own blocks", 0, ref_a);
+                require_move(st(llama_persona_save(f.ctx, 0, saved)), llama_persona_move::done, "she leaves the stream for the next read");
+            }
             llama_persona_free(saved);
             llama_persona * back = llama_persona_init(f.ctx, 0xC, 1);
             require(back != nullptr, "a fresh persona to read into");
