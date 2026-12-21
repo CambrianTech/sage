@@ -1042,3 +1042,47 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 }
+
+// Continuum fork (llama-persona-hybrid-idx.cpp): a mind's pool layout as it leaves a slot, with the stale position
+// pending on it, so a rewind or edit not yet regrouped is carried and never lost.
+struct llama_persona_idx_layout {
+    llama_memory_hybrid_idx::kpool_layout::seq seq;
+    llama_pos stale;
+};
+
+std::shared_ptr<llama_persona_idx_layout> llama_memory_hybrid_idx::persona_layout_take(llama_seq_id seq_id) {
+    if (kpool_lay == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || kpool_lay->seqs[seq_id].cells.empty()) {
+        return nullptr;
+    }
+    auto taken = std::make_shared<llama_persona_idx_layout>();
+    taken->seq   = std::move(kpool_lay->seqs[seq_id]);
+    taken->stale = mem_idx_stale[seq_id];
+    kpool_lay->seqs[seq_id] = kpool_layout::seq();
+    return taken;
+}
+
+bool llama_memory_hybrid_idx::persona_layout_give(llama_seq_id seq_id, std::shared_ptr<llama_persona_idx_layout> & layout) {
+    if (layout == nullptr || mem_idx == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+        return false;
+    }
+    const uint32_t n_stream_kv = mem_idx->get_n_stream();
+    const bool     unified     = n_stream_kv == 1;
+    if (!unified && seq_id >= (llama_seq_id) n_stream_kv) {
+        return false;
+    }
+    const auto & sp = mem_idx->get_cells(unified ? 0 : seq_id).seq_pos_get(seq_id);
+    const auto & cells = layout->seq.cells;
+    // her layout names cells by their stream-local index: only where every one of hers is where it was does it hold
+    if (cells.size() != sp.size() || !std::equal(sp.begin(), sp.end(), cells.begin())) {
+        layout.reset();
+        return false;
+    }
+    if (kpool_lay == nullptr) {
+        kpool_lay = std::make_unique<kpool_layout>();
+    }
+    kpool_lay->seqs[seq_id]      = std::move(layout->seq);
+    kpool_lay->seqs[seq_id].strm = unified ? 0 : mem_idx->get_stream(seq_id);
+    mem_idx_stale[seq_id]        = layout->stale; // hers alone, as she left it: a pending edit stays pending
+    layout.reset();
+    return true;
+}
