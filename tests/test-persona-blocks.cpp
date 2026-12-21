@@ -398,8 +398,23 @@ int main(int argc, char ** argv) {
         // A decoded two tokens past her control; her control's next two were measured from n_prompt, so cut her back
         llama_memory_seq_rm(llama_get_memory(f.ctx), 0, f.n_prompt, -1);
         switch_to(a, A, b, B, "A out, B in");
+        // what this catches (the M5, 2026-12-21: a first step past 200k ran 94 ms against 40): a bind that regroups and
+        // re-pools every pool of hers though her cells came back where they were. Where the memory pools indexer keys,
+        // B binds with the layout she left with and nothing pending, and A leaves with hers
+        auto * pooled = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(f.ctx));
+        const bool kpool = pooled != nullptr && pooled->get_mem_idx() != nullptr && pooled->get_kpool() > 0;
+        if (kpool) {
+            require(b.idx_layout == nullptr, "B bound: her kept layout was given back");
+            require(pooled->mem_idx_stale_get()[0] == llama_memory_hybrid_idx::POS_CLEAN, "B bound with her pools as she left them: nothing regroups");
+            require(a.idx_layout != nullptr, "A left with her layout");
+        }
         f.require_continues("B after A", 0, ref_b);
         switch_to(b, B, a, A, "B out, A in, for the timing");
+        // what this catches (Codex): a bind restoring her layout clean over an edit she left pending. A was cut back to
+        // n_prompt before she left, never decoded after: that edit is still to regroup when she returns
+        if (kpool) {
+            require(pooled->mem_idx_stale_get()[0] != llama_memory_hybrid_idx::POS_CLEAN, "A returns with the edit she left pending");
+        }
         switch_to(a, A, b, B, "A out, B in, for the timing");
         // the graph a move costs (measured last: a recurrent state cannot be cut back after): B's first token after
         // her switch (a graph built against the new storage) against her second (the graph reused); switched again first
