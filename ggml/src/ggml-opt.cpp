@@ -439,7 +439,13 @@ static void ggml_opt_checkpoint(ggml_context * ctx, ggml_cgraph * g, int n_fwd, 
         for (int k = 0; k < GGML_MAX_SRC && !reads_mutated; ++k) {
             reads_mutated = node->src[k] != nullptr && written_after(node->src[k], i);
         }
-        if (strncmp(ggml_get_name(node), prefix, plen) == 0 || (node->flags & GGML_TENSOR_FLAG_LOSS) ||
+        // A selection (the experts a router chose, an indexer's top keys) is a decision the forward made, not a value:
+        // recomputed, it is re-decided on activations that differ in the last bits, and the backward differentiates a
+        // network the forward never ran (Qwen4-35B-A3B on the M5, 2026-12-22: the fused forward and the unfused recompute
+        // chose different experts in 2.5-2.9% of rows, and the exact walk's step fell to cosine 0.9342). Kept, it is a
+        // few integers per row, and its readers in the forward and the backward read the same choice.
+        const bool selection = node->op == GGML_OP_ARGSORT || node->op == GGML_OP_TOP_K || node->op == GGML_OP_ARGMAX;
+        if (selection || strncmp(ggml_get_name(node), prefix, plen) == 0 || (node->flags & GGML_TENSOR_FLAG_LOSS) ||
                 (node->flags & GGML_TENSOR_FLAG_OUTPUT) || reads_mutated ||
                 (node->view_src != nullptr && written_after(node, i))) {
             keep.insert(node);
