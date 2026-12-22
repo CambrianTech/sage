@@ -442,8 +442,10 @@ static void ggml_opt_checkpoint(ggml_context * ctx, ggml_cgraph * g, int n_fwd, 
         // A selection (the experts a router chose, an indexer's top keys) is a decision the forward made, not a value:
         // recomputed, it is re-decided on activations that differ in the last bits, and the backward differentiates a
         // network the forward never ran (Qwen4-35B-A3B on the M5, 2026-12-22: the fused forward and the unfused recompute
-        // chose different experts in 2.5-2.9% of rows, and the exact walk's step fell to cosine 0.9342). Kept, it is a
-        // few integers per row, and its readers in the forward and the backward read the same choice.
+        // chose different experts in 2.5-2.9% of rows, and the exact walk's step fell to cosine 0.9342). Kept, its readers
+        // in the forward and the backward read the same choice. What is kept is the root, every candidate's id per row
+        // (an argsort is ne[0] wide; the top-k is a view of it), so its cost grows with the axis ranked: measured on the
+        // 35B's router (256 candidates) as 2507.2 MiB for the chunk graph against 2507.9 MiB re-deciding it.
         const bool selection = node->op == GGML_OP_ARGSORT || node->op == GGML_OP_TOP_K || node->op == GGML_OP_ARGMAX;
         if (selection || strncmp(ggml_get_name(node), prefix, plen) == 0 || (node->flags & GGML_TENSOR_FLAG_LOSS) ||
                 (node->flags & GGML_TENSOR_FLAG_OUTPUT) || reads_mutated ||
