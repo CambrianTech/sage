@@ -128,6 +128,9 @@ public:
     // file and the walk's accumulator follow, so no state of hers is left behind in a cell another mind takes next.
     // Built once at construction (a view rewires the tensors' data, never the tensors), so a commit reads it unallocated.
     static constexpr size_t persona_parts = 6;
+    // Maps a slot in persona_tensors() to its gradient source. A replay input
+    // travels with the cell but never carries an adjoint across tiles.
+    const ggml_tensor * persona_gradient_source(size_t slot) const;
     const std::vector<ggml_tensor *> & persona_tensors() const { return persona_list; }
     // bytes of her rows of `t` in every snapshot group (0 for nullptr), and her blocks' rows sized to them (0 without state)
     size_t persona_rows_bytes(const ggml_tensor * t) const;

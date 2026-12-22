@@ -19,13 +19,38 @@ uint32_t llama_memory_recurrent::persona_groups() const {
     return rs_replay ? 1 : 1 + n_rs_seq;
 }
 
+namespace {
+using memory = llama_memory_recurrent;
+enum class row_role { history, pending_input };
+struct recurrent_part {
+    std::vector<ggml_tensor *> memory::* layers;
+    row_role role;
+};
+
+// The order is the persisted cell layout. A new part declares its role here
+// so checkpoint custody and gradient allocation follow the same description.
+constexpr recurrent_part cell_layout[] = {
+    { &memory::r_l,    row_role::history },
+    { &memory::s_l,    row_role::history },
+    { &memory::p_l,    row_role::history },
+    { &memory::spk_l,  row_role::pending_input },
+    { &memory::spv_l,  row_role::pending_input },
+    { &memory::spgb_l, row_role::pending_input },
+};
+static_assert(sizeof(cell_layout)/sizeof(cell_layout[0]) == memory::persona_parts);
+}
+
+const ggml_tensor * llama_memory_recurrent::persona_gradient_source(size_t slot) const {
+    return cell_layout[slot % persona_parts].role == row_role::history ? persona_list[slot] : nullptr;
+}
+
 std::vector<ggml_tensor *> llama_memory_recurrent::persona_collect() const {
     std::vector<ggml_tensor *> own;
     own.reserve(persona_parts * r_l.size());
     const auto at = [](const std::vector<ggml_tensor *> & v, size_t il) { return il < v.size() ? v[il] : nullptr; };
     for (size_t il = 0; il < r_l.size(); ++il) {
-        for (ggml_tensor * t : { r_l[il], s_l[il], at(p_l, il), at(spk_l, il), at(spv_l, il), at(spgb_l, il) }) {
-            own.push_back(t);
+        for (const auto & part : cell_layout) {
+            own.push_back(at(this->*part.layers, il));
         }
     }
     return own;

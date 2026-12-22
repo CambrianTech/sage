@@ -70,6 +70,7 @@ llama_build_and_test(test-opt-dynamic-accum.cpp)
 llama_build_and_test(test-sched-measure.cpp)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-walk-plan.cpp)
+    llama_build_and_test(test-walk-recurrent.cpp)
     # the exact walk trains on the window's whole gradient whatever the chunking: run on a pure-attention AND a
     # hybrid model (-m), on a GPU backend as well as the CPU (a hybrid passed on the CPU while Metal tore its state)
     llama_build(test-walk-exact.cpp)

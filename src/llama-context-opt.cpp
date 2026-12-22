@@ -611,6 +611,11 @@ bool llama_context::opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const l
     opt_walk * walk = opt_walk_active;
     const llama_walk_chunk * xc = walk != nullptr ? walk->xc : nullptr;
 
+    if (xc && !walk->acc.resolve_states(*res, opt_failure)) {
+        opt_fail(opt_failure);
+        return false;
+    }
+
     struct ggml_context * ctx_compute_opt;
     {
         const size_t size_gf = ggml_graph_size(gf);
@@ -670,9 +675,10 @@ bool llama_context::opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const l
                 ggml_opt_accumulate_grad(opt_ctx, io.tv, io.av);
             }
         }
-        for (const auto & ws : res->t_walk_state) {
+        for (size_t i = 0; i < res->t_walk_state.size(); ++i) {
+            const auto & ws = res->t_walk_state[i];
             if (ws.tap) {
-                ggml_opt_accumulate_grad(opt_ctx, ws.tap, walk->acc.state.at(ws.cache));
+                ggml_opt_accumulate_grad(opt_ctx, ws.tap, walk->acc.gradient(i));
             }
         }
     }
@@ -713,8 +719,9 @@ bool llama_context::opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const l
     if (xc != nullptr) {
         // the later chunk's dL/d(entry state) is this chunk's exit gradient; then the
         // accumulator takes this chunk's own
-        for (const auto & ws : res->t_walk_state) {
-            ggml_tensor * a = walk->acc.state.at(ws.cache);
+        for (size_t i = 0; i < res->t_walk_state.size(); ++i) {
+            const auto & ws = res->t_walk_state[i];
+            ggml_tensor * a = walk->acc.gradient(i);
             if (ws.gs) {
                 GGML_ASSERT(ggml_nbytes(a) == ggml_nbytes(ws.gs));
                 ggml_backend_tensor_set(ws.gs, a->data, 0, ggml_nbytes(ws.gs));
