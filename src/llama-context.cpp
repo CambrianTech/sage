@@ -682,6 +682,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
 
         auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        if (!gf && fused_unsupported(probe.op)) { // Continuum (llama-context-supported.cpp): no backend computes it
+            enabled = false;
+            LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
+            return;
+        }
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -3177,6 +3182,7 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
+    if (gf && !graph_supported(gf)) { this->n_outputs = save_n_outputs; return nullptr; } // Continuum (llama-context-supported.cpp)
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {

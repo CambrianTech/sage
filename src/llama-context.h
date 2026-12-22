@@ -538,6 +538,10 @@ private:
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+    // Continuum (llama-context-supported.cpp): whether every node of gf has a backend, and whether the node that had none
+    // was the reserved graph's fused op
+    bool graph_supported(ggml_cgraph * gf);
+    bool fused_unsupported(llm_fused_op op) const;
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -752,6 +756,7 @@ private:
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+    const ggml_tensor * reserve_unsupported = nullptr; // Continuum: the node the last reserve found no backend for
 
     llm_graph_result * gf_res_prev_active = nullptr;
 

@@ -410,6 +410,9 @@ extern "C" {
 
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
+    // Continuum fork (ggml-backend-supported.cpp): the first node of graph no backend of sched computes, or NULL; ask before
+    // splitting or measuring a graph that may hold an op its devices cannot read
+    GGML_API struct ggml_tensor * ggml_backend_sched_unsupported_node(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
     // Get the number of splits of the last graph
     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
