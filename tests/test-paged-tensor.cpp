@@ -321,6 +321,63 @@ bool attention_back_through_pages(ggml_backend_t backend, ggml_backend_dev_t dev
                 ggml_type_name(type), (long long) page_rows, same ? "paged" : "FAILED", worst, a.size());
     return same;
 }
+// what this catches: a graph no backend can place reaching the scheduler's split, which asserts (ggml-backend.cpp
+// GGML_ASSERT(*cur_backend_id != -1)) instead of refusing. Flash attention through a row list over a paged K/V has no
+// backend (the CPU reads no page table; Metal reads paged K/V only without a row list), so a context's kv_rows probe
+// must learn that before it reserves. ggml_backend_sched_unsupported_node names that node, and passes the same
+// attention over the K/V in place and the paged K/V without a row list.
+bool placement_known_before_split(ggml_backend_t backend, ggml_backend_dev_t dev) {
+    const int64_t d = 128, h_kv = 2, h_q = 2, n_kv = 256, n_q = 1, n_list = 128;
+    paged_kv k(backend, GGML_TYPE_F16, d, h_kv, n_kv, 1, 64);
+    paged_kv v(backend, GGML_TYPE_F16, d, h_kv, n_kv, 1, 64);
+    if (!k.ok || !v.ok) {
+        std::printf("placement: unsupported on %s\n", ggml_backend_dev_name(dev));
+        return true;
+    }
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t backends[] = { backend, cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    auto unplaced = [&](bool paged, bool listed) {
+        ggml_init_params gp = { 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(gp);
+        ggml_tensor * kr = paged ? k.root : k.flat;
+        ggml_tensor * vr = paged ? v.root : v.flat;
+        const int64_t n_attend = listed ? n_list : n_kv;
+        ggml_tensor * kk = ggml_view_4d(ctx, kr, d, h_kv, n_kv, 1, kr->nb[1], kr->nb[2], kr->nb[3], 0);
+        ggml_tensor * vv = ggml_view_4d(ctx, vr, d, h_kv, n_kv, 1, vr->nb[1], vr->nb[2], vr->nb[3], 0);
+        ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, h_q, n_q, 1);
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_attend, n_q, 1, 1);
+        ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
+        ggml_tensor * kp = ggml_permute(ctx, kk, 0, 2, 1, 3);
+        ggml_tensor * vp = ggml_permute(ctx, vv, 0, 2, 1, 3);
+        ggml_tensor * o  = listed
+            ? ggml_flash_attn_ext_rows(ctx, qp, kp, vp, mask, ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_list, 1), 0.1f, 0.0f, 0.0f)
+            : ggml_flash_attn_ext(ctx, qp, kp, vp, mask, 0.1f, 0.0f, 0.0f);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, o);
+        const ggml_tensor * found = ggml_backend_sched_unsupported_node(sched, gf);
+        const int placed = found == nullptr ? 0 : found == o ? 1 : 2;
+        const bool device_reads = ggml_backend_supports_op(backend, o) || ggml_backend_supports_op(cpu, o);
+        ggml_free(ctx);
+        return std::pair<int, bool> { placed, device_reads };
+    };
+    // a backend that reads a row list through a page table (CUDA, fattn.cu) places it; Metal does not, and says so
+    const std::pair<int, bool> paged = unplaced(true, true);
+    const int  paged_listed      = paged.first;
+    const bool paged_listed_read = paged.second;
+    const int flat_listed = unplaced(false, true).first;
+    const int paged_plain = unplaced(true, false).first;
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(cpu);
+    const bool metal = std::strncmp(ggml_backend_dev_name(dev), "MTL", 3) == 0;
+    const bool ok = paged_listed == (paged_listed_read ? 0 : 1) && !(metal && paged_listed_read) && flat_listed == 0 && paged_plain == 0;
+    std::printf("placement on %s: %s, row list over paged K/V %s, over K/V in place %s, paged without a list %s\n",
+                ggml_backend_dev_name(dev), ok ? "known before split" : "FAILED",
+                paged_listed == 1 ? "named" : paged_listed_read ? "placed (read through the table)" : "MISSED", flat_listed == 0 ? "placed" : "WRONGLY NAMED",
+                paged_plain == 0 ? "placed" : "WRONGLY NAMED");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -464,6 +521,7 @@ int main() {
             ok = attention_back_through_pages(backend, dev, t, page_rows) && ok;
         }
     }
+    ok = placement_known_before_split(backend, dev) && ok;
     ggml_backend_free(backend);
     return ok ? 0 : 1;
 }

@@ -1877,6 +1877,10 @@ bool ggml_opt_measure_alloc(ggml_opt_context_t opt_ctx, bool backward,
     if (*host_bytes) { add(opt_ctx->ctx_cpu, cpu); }
     ggml_cgraph * graph = opt_ctx->build_type == GGML_OPT_BUILD_TYPE_OPT ? opt_ctx->gb_opt :
         opt_ctx->build_type == GGML_OPT_BUILD_TYPE_GRAD ? opt_ctx->gb_grad : opt_ctx->gf;
+    if (const ggml_tensor * unsupported = ggml_backend_sched_unsupported_node(sched, graph)) { // Continuum: refused, never the split's assert
+        opt_ctx->refusal = std::string("no backend computes ") + ggml_op_desc(unsupported) + " " + unsupported->name;
+        return false;
+    }
     ggml_backend_sched_reset(sched);
     ggml_backend_sched_measure_graph_external(sched, graph, graph_sizes, external.data(), owners.data(), external.size());
     ggml_backend_sched_reset(sched);
@@ -1985,35 +1989,19 @@ static bool opt_alloc(ggml_opt_context_t opt_ctx, bool backward, bool build_only
     if (backward) {
         ggml_backend_sched_t sched  = opt_ctx->backend_sched;
         ggml_backend_t       device = ggml_backend_sched_get_backend(sched, 0);
+        // Refuse only a node NO backend of the scheduler can run (ggml-backend-supported.cpp). A device "no" with
+        // another backend's "yes" falls back as it always has: Metal has no GET_ROWS_BACK and runs it on the CPU (the
+        // M5 2026-10-06, refused by the first version of this check).
         if (device != nullptr) {
-            ggml_cgraph * g = opt_ctx->allocated_graph_copy;
-            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
-                ggml_tensor * node = ggml_graph_node(g, i);
-                switch (node->op) {
-                    case GGML_OP_NONE: case GGML_OP_VIEW: case GGML_OP_RESHAPE:
-                    case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
-                        continue; // metadata, no kernel
-                    default:
-                        break;
-                }
-                // Refuse only a node NO backend of the scheduler can run. A device "no" with
-                // another backend's "yes" falls back as it always has: Metal has no GET_ROWS_BACK
-                // and runs it on the CPU (the M5 2026-10-06, refused by the first version of this
-                // check). supports_op is truthful, so a "yes" is a kernel that will not abort.
-                bool runnable = false;
-                for (int b = 0; b < ggml_backend_sched_get_n_backends(sched) && !runnable; ++b) {
-                    runnable = ggml_backend_supports_op(ggml_backend_sched_get_backend(sched, b), node);
-                }
-                if (!runnable) {
-                    const ggml_tensor * s0 = node->src[0];
-                    opt_ctx->refusal = std::string("the training graph has a node no backend can run (")
-                        + ggml_backend_name(device) + " included): " + ggml_op_desc(node) + " '" + node->name + "'"
-                        + (s0 ? std::string(" on '") + s0->name + "'" + (ggml_is_contiguous(s0) ? "" : " (a non-contiguous view)") : std::string())
-                        + "; nothing was allocated and serving is unaffected";
-                    GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
-                    opt_refused_unallocated(opt_ctx);
-                    return false;
-                }
+            if (const ggml_tensor * node = ggml_backend_sched_unsupported_node(sched, opt_ctx->allocated_graph_copy)) {
+                const ggml_tensor * s0 = node->src[0];
+                opt_ctx->refusal = std::string("the training graph has a node no backend can run (")
+                    + ggml_backend_name(device) + " included): " + ggml_op_desc(node) + " '" + node->name + "'"
+                    + (s0 ? std::string(" on '") + s0->name + "'" + (ggml_is_contiguous(s0) ? "" : " (a non-contiguous view)") : std::string())
+                    + "; nothing was allocated and serving is unaffected";
+                GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
+                opt_refused_unallocated(opt_ctx);
+                return false;
             }
         }
     }
