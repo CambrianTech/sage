@@ -1,6 +1,7 @@
 #include "llama-walk.h"
 
 #include "llama-cparams.h"
+#include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory-recurrent.h"
 
@@ -109,12 +110,22 @@ size_t llama_walk_acc::kv_bytes(const llama_hparams & hparams, uint32_t n_pos) {
     return bytes;
 }
 
+// Checkpoint payload, F32 adjoints and their keys all follow the memory owner's
+// layout. Qwen4's PLE convolution has a separate history alongside R and S.
+template<class F>
+static void gradient_rows(const llama_memory_recurrent * recr, F visit) {
+    if (recr) {
+        for (size_t slot = 0; slot < recr->persona_tensors().size(); ++slot) {
+            if (const auto * row = recr->persona_gradient_source(slot)) { visit(row); }
+        }
+    }
+}
+
 size_t llama_walk_acc::state_bytes(const llama_memory_recurrent * recr) {
     size_t bytes = 0;
-    if (recr != nullptr) {
-        for (size_t il = 0; il < recr->r_l.size(); ++il) {
-            bytes += recr->r_l[il] ? recr->r_l[il]->nb[1] : 0;
-            bytes += recr->s_l[il] ? recr->s_l[il]->nb[1] : 0;
+    if (recr) {
+        for (auto * row : recr->persona_tensors()) {
+            if (row) { bytes += row->nb[1]; }
         }
     }
     return bytes;
@@ -122,12 +133,27 @@ size_t llama_walk_acc::state_bytes(const llama_memory_recurrent * recr) {
 
 size_t llama_walk_acc::acc_bytes(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos) {
     size_t bytes = kv_bytes(hparams, n_pos);
-    for (uint32_t il = 0; recr != nullptr && il < hparams.n_layer(); ++il) {
-        if (hparams.is_recr(il)) {
-            bytes += (size_t) (hparams.n_embd_r() + hparams.n_embd_s())*sizeof(float);
-        }
-    }
+    gradient_rows(recr, [&](const ggml_tensor * row) { bytes += row->ne[0]*sizeof(float); });
     return bytes;
+}
+
+bool llama_walk_acc::resolve_states(const llm_graph_result & graph, std::string & why) {
+    resolved.clear();
+    for (const auto & ws : graph.t_walk_state) {
+        const auto it = state.find(ws.cache);
+        const auto * name = ws.cache ? ws.cache->name : "(null)";
+        if (it == state.end()) {
+            why = std::string("walk has no recurrent gradient for ") + name;
+            return false;
+        }
+        const auto count = ggml_nelements(it->second);
+        if ((ws.tap && ggml_nelements(ws.tap) != count) || (ws.gs && ggml_nelements(ws.gs) != count)) {
+            why = std::string("walk recurrent gradient shape mismatch for ") + name;
+            return false;
+        }
+        resolved.push_back(it->second);
+    }
+    return true;
 }
 
 void llama_walk_acc::shape(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos) {
@@ -136,14 +162,14 @@ void llama_walk_acc::shape(const llama_hparams & hparams, const llama_memory_rec
     v.assign(n_layer, nullptr);
     state.clear();
     state_ready = false;
-    ctx.reset(ggml_init({ 4*n_layer*ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true }));
+    resolved.clear();
+    const size_t slots = 2*n_layer + (recr ? recr->persona_tensors().size() : 0);
+    ctx.reset(ggml_init({ slots*ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true }));
+    gradient_rows(recr, [&](const ggml_tensor * row) {
+        state.emplace(row, ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, row->ne[0], 1));
+    });
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (hparams.is_recr(il)) {
-            // a recurrent layer has no K/V: its state carries the chain, one sequence's row
-            if (recr != nullptr) {
-                state[recr->r_l[il]] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_r(), 1);
-                state[recr->s_l[il]] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_s(), 1);
-            }
             continue;
         }
         k[il] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_k_gqa(il), n_pos);

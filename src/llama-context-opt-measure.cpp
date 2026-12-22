@@ -141,6 +141,10 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         size_t step_static = 0, step_host = 0;
         std::vector<size_t> step_sizes(n_backends, 0);
         if (graph && !res.t_loss_slices.empty()) {
+            if (tile && !acc.resolve_states(res, opt_failure)) {
+                ggml_backend_sched_reset(sched.get());
+                return false;
+            }
             const size_t count = ggml_graph_size(graph);
             ggml_context_ptr opt_meta(ggml_init({4*count*ggml_tensor_overhead() +
                 2*ggml_graph_overhead_custom(count, true), nullptr, true}));
@@ -157,9 +161,10 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
                         ggml_opt_accumulate_grad(probe, io.tv, io.av);
                     }
                 }
-                for (const auto & ws : res.t_walk_state) {
+                for (size_t i = 0; i < res.t_walk_state.size(); ++i) {
+                    const auto & ws = res.t_walk_state[i];
                     if (ws.tap) {
-                        ggml_opt_accumulate_grad(probe, ws.tap, acc.state.at(ws.cache));
+                        ggml_opt_accumulate_grad(probe, ws.tap, acc.gradient(i));
                     }
                 }
             }

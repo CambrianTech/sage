@@ -12,8 +12,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <vector>
+
+class llm_graph_result;
 
 struct llama_cparams;
 struct llama_hparams;
@@ -79,12 +82,13 @@ struct llama_walk_plan {
 // THE EXACT WALK's gradients, in host memory, each added into in place by the backward: per
 // attention layer dL/d(cached K) and dL/d(cached V) of the run being trained, [n_embd_*_gqa,
 // position - its start] F32 (null for a recurrent layer), which the graph reads through cparams
-// while bound (never past the accumulator's life); per recurrent state tensor (a layer's conv
-// state r_l and its recurrent state s_l) dL/d(the state entering the chunk trained last), which
+// while bound (never past the accumulator's life); per recurrent state tensor (including PLE history) dL/d(the state entering the chunk trained last), which
 // is what the chunk before it puts on the state it leaves (state_ready once one is in)
 struct llama_walk_acc {
     std::vector<ggml_tensor *> k, v;
-    std::unordered_map<const ggml_tensor *, ggml_tensor *> state;
+    // Resolve the entire graph before registering any gradients. Reuse the bindings across tiles.
+    bool resolve_states(const llm_graph_result & graph, std::string & why);
+    ggml_tensor * gradient(size_t index) const { return resolved[index]; }
     bool state_ready = false;
 
     llama_walk_acc() = default;
@@ -109,13 +113,15 @@ struct llama_walk_acc {
     void start_run(uint32_t base);
 
     // what init allocates: the K/V gradients of n_pos positions and, with a recurrent memory, one row of gradient
-    // for each recurrent layer's two states (they were allocated and not charged before); the walk's host price
+    // for each recurrent history with an adjoint; the walk's host price
     static size_t acc_bytes(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos);
     // the K/V part of it, and one sequence's recurrent state as a checkpoint holds it
     static size_t kv_bytes(const llama_hparams & hparams, uint32_t n_pos);
     static size_t state_bytes(const llama_memory_recurrent * recr);
 
 private:
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> state;
+    std::vector<ggml_tensor *> resolved;
     llama_cparams *         bound = nullptr;
     uint32_t                base  = 0;
     bool                    described = false; // shapes over one shared buffer: a price, never a run
