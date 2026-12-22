@@ -14,6 +14,8 @@
 #include "ggml-impl.h"
 
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -38,7 +40,26 @@ struct cpu_variant {
 
 namespace {
 
+// The validator's hook: GGML_CPU_VARIANT=<tag> runs that variant, so every copy in the binary can
+// be checked on one machine. It never runs a variant this CPU cannot execute (score 0 aborts).
+const cpu_variant & forced(const char * tag) {
+    for (const cpu_variant * variant : variants) {
+        if (std::strcmp(variant->tag, tag) == 0) {
+            const int score = variant->score();
+            if (score == 0) {
+                GGML_ABORT("GGML_CPU_VARIANT=%s: this CPU cannot run that variant", tag);
+            }
+            GGML_LOG_INFO("ggml-cpu: CPU kernels %s (score %d, forced by GGML_CPU_VARIANT)\n", tag, score);
+            return *variant;
+        }
+    }
+    GGML_ABORT("GGML_CPU_VARIANT=%s: no such variant in this binary", tag);
+}
+
 const cpu_variant & choose() {
+    if (const char * tag = std::getenv("GGML_CPU_VARIANT")) {
+        return forced(tag);
+    }
     const cpu_variant * best       = nullptr;
     int                 best_score = 0;
     for (const cpu_variant * variant : variants) {
