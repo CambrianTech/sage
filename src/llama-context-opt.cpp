@@ -559,7 +559,7 @@ bool llama_context::opt_walk::checkpoint(std::vector<uint8_t> & snap) {
 // prepare the ubatch at all (the 5090, 2026-10-10: "init_batch: failed to prepare attention
 // ubatches" after "retrying at 512").
 bool llama_context::opt_walk::rewind(uint32_t p_pop, const std::vector<uint8_t> & snap, uint32_t p_to) {
-    const bool popped = recr != nullptr ? (attn == nullptr || attn->seq_rm(seq, p_pop, -1)) : lctx.memory->seq_rm(seq, p_pop, -1);
+    const bool popped = recr != nullptr ? (attn == nullptr || lctx.memory->seq_rm_attention(seq, p_pop, -1)) : lctx.memory->seq_rm(seq, p_pop, -1);
     if (!popped) {
         LLAMA_LOG_ERROR("%s: could not pop the cache to [0, %u)\n", __func__, p_pop);
         lctx.opt_stop_requested.store(true);
