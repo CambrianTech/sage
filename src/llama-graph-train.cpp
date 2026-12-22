@@ -457,7 +457,10 @@ bool llm_graph_context::walk_keeps_f32() const {
 void llm_graph_context::train_fa_kv(ggml_tensor *& k, ggml_tensor *& v) const {
     // through her list the forward is serving's kernel on the cache as it is stored: a cast here would copy the whole
     // pool's view, every mind's cells
-    if (!walk_keeps_f32() || llm_graph_walk_listed(cparams)) {
+    // Paged flash attention reads the cache through its table in both directions.
+    // A plain cast cannot follow that table and would materialize the whole window.
+    const bool paged_native = cparams.fa_back_native && ggml_paged_root(k) && ggml_paged_root(v);
+    if (!walk_keeps_f32() || llm_graph_walk_listed(cparams) || paged_native) {
         return;
     }
     if (ggml_is_quantized(k->type)) {
