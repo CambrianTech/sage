@@ -3182,7 +3182,6 @@ ggml_cgraph * llama_context::graph_reserve(
     res->reset();
 
     auto * gf = model.build_graph(gparams);
-    if (gf && !graph_supported(gf)) { this->n_outputs = save_n_outputs; return nullptr; } // Continuum (llama-context-supported.cpp)
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -3202,6 +3201,8 @@ ggml_cgraph * llama_context::graph_reserve(
             graph_preprocess_fn(dev, gf);
         }
     }
+
+    if (!graph_supported(gf)) { return nullptr; } // Continuum (llama-context-supported.cpp): the graph the scheduler splits
 
     // initialize scheduler with the specified graph
     if (split_only) {

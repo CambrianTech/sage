@@ -192,6 +192,10 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
             opt_failure = "cannot measure serving workspace beside the retained learning graph";
             return false;
         }
+        if (const ggml_tensor * unsupported = ggml_backend_sched_unsupported_node(sched.get(), graph)) { // Continuum: refused, never the split's assert
+            opt_failure = std::string("no backend computes the serving workspace's ") + ggml_op_desc(unsupported) + " " + unsupported->name;
+            return false;
+        }
         std::vector<size_t> serving(n_backends, 0);
         ggml_backend_sched_measure_graph(sched.get(), graph, serving.data());
         ggml_backend_sched_reset(sched.get());

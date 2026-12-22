@@ -356,19 +356,24 @@ bool placement_known_before_split(ggml_backend_t backend, ggml_backend_dev_t dev
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, o);
         const ggml_tensor * found = ggml_backend_sched_unsupported_node(sched, gf);
-        const bool is_attention = found == o;
+        const int placed = found == nullptr ? 0 : found == o ? 1 : 2;
+        const bool device_reads = ggml_backend_supports_op(backend, o) || ggml_backend_supports_op(cpu, o);
         ggml_free(ctx);
-        return found == nullptr ? 0 : is_attention ? 1 : 2;
+        return std::pair<int, bool> { placed, device_reads };
     };
-    const int paged_listed = unplaced(true, true);
-    const int flat_listed  = unplaced(false, true);
-    const int paged_plain  = unplaced(true, false);
+    // a backend that reads a row list through a page table (CUDA, fattn.cu) places it; Metal does not, and says so
+    const std::pair<int, bool> paged = unplaced(true, true);
+    const int  paged_listed      = paged.first;
+    const bool paged_listed_read = paged.second;
+    const int flat_listed = unplaced(false, true).first;
+    const int paged_plain = unplaced(true, false).first;
     ggml_backend_sched_free(sched);
     ggml_backend_free(cpu);
-    const bool ok = paged_listed == 1 && flat_listed == 0 && paged_plain == 0;
+    const bool metal = std::strncmp(ggml_backend_dev_name(dev), "MTL", 3) == 0;
+    const bool ok = paged_listed == (paged_listed_read ? 0 : 1) && !(metal && paged_listed_read) && flat_listed == 0 && paged_plain == 0;
     std::printf("placement on %s: %s, row list over paged K/V %s, over K/V in place %s, paged without a list %s\n",
                 ggml_backend_dev_name(dev), ok ? "known before split" : "FAILED",
-                paged_listed == 1 ? "named" : "MISSED", flat_listed == 0 ? "placed" : "WRONGLY NAMED",
+                paged_listed == 1 ? "named" : paged_listed_read ? "placed (read through the table)" : "MISSED", flat_listed == 0 ? "placed" : "WRONGLY NAMED",
                 paged_plain == 0 ? "placed" : "WRONGLY NAMED");
     return ok;
 }
