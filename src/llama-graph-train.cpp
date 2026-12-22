@@ -18,6 +18,14 @@
 #include <vector>
 
 void llm_graph_input_training_rows::set_input(const llama_ubatch * ubatch) {
+    if (history_rows && history_rows->buffer) {
+        // The gradient horizon ends immediately before the first row of this tile.
+        const int64_t count = history_rows->ne[0];
+        GGML_ASSERT(ubatch->pos && ubatch->pos[0] >= count);
+        std::vector<int32_t> indices(count);
+        std::iota(indices.begin(), indices.end(), int32_t(ubatch->pos[0] - count));
+        ggml_backend_tensor_set(history_rows, indices.data(), 0, ggml_nbytes(history_rows));
+    }
     const auto map = ubatch->rows();
     if (public_rows) {
         GGML_ASSERT(public_rows->ne[0] == (int64_t) map.public_rows.size());
@@ -233,6 +241,14 @@ bool llm_graph_context::build_attn_train(
         const int64_t base = cparams.walk_acc_base;
         const int64_t g0   = std::min<int64_t>(std::max<int64_t>(cparams.walk_grad_from, base), n_past);
         llm_graph_result::walk_layer io = { il, (uint32_t) n_past, (uint32_t) g0 };
+        // GET_ROWS follows the page table and converts cache values to F32 in one operation.
+        // A pool supplies its physical row list. A paged stream supplies the positions [g0, n_past).
+        auto gather = [&](ggml_tensor * all, ggml_tensor * indices) {
+            const int64_t d = all->ne[0], heads = all->ne[1];
+            GGML_ASSERT(all->nb[1] == ggml_row_size(all->type, d));
+            auto * cache = ggml_view_2d(ctx0, all, d*heads, all->ne[2], all->nb[2], 0);
+            return ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, cache, indices), d, heads, indices->ne[0]);
+        };
         if (ggml_tensor * list = inp->self_attn_mask.rows) {
             // IN A POOL (llm_graph_walk_listed) her cells lie among other minds', so nothing here is a span of cells:
             // this chunk is stored as serving stores it, attention reads her cells through her list (position order,
@@ -251,16 +267,10 @@ bool llm_graph_context::build_attn_train(
             k = mctx_cur->get_k(ctx0, il, written_k);
             v = mctx_cur->get_v(ctx0, il, written_v);
             GGML_ASSERT(v->nb[1] <= v->nb[2] && "a flash-attention cache holds V untransposed");
-            // her cached positions [p0, p1) as F32 [D, Hkv, p1 - p0]: rows of the cache by her list (a quantized cache
-            // is dequantized by the gather, as the stream's cast does)
-            auto listed = [&](ggml_tensor * all, const ggml_tensor * cur, int64_t p0, int64_t p1) {
-                ggml_tensor * cache = ggml_view_2d(ctx0, all, cur->ne[0]*cur->ne[1], all->ne[2], all->nb[2], 0);
-                ggml_tensor * got   = ggml_get_rows(ctx0, cache, ggml_view_1d(ctx0, list, p1 - p0, p0*sizeof(int32_t)));
-                return ggml_reshape_3d(ctx0, got, cur->ne[0], cur->ne[1], p1 - p0);
-            };
             if (cparams.walk_exact && n_past > g0) {
-                io.tk = listed(mctx_cur->get_k(ctx0, il), k_cur, g0, n_past);
-                io.tv = listed(mctx_cur->get_v(ctx0, il), v_cur, g0, n_past);
+                auto * indices = ggml_view_1d(ctx0, list, n_past - g0, g0*sizeof(int32_t));
+                io.tk = gather(mctx_cur->get_k(ctx0, il), indices);
+                io.tv = gather(mctx_cur->get_v(ctx0, il), indices);
                 ggml_format_name(io.tk, "walk_tk-%d", il);
                 ggml_format_name(io.tv, "walk_tv-%d", il);
                 io.ak = walk_acc_rows(cparams.walk_acc_k[il], io.tk, g0 - base);
@@ -288,6 +298,16 @@ bool llm_graph_context::build_attn_train(
         };
         // the cached positions [p0, p1) as F32 [D, Hkv, p1 - p0]
         auto span = [&](ggml_tensor * all, int64_t p0, int64_t p1) {
+            if (ggml_paged_root(all)) {
+                auto *& indices = training_rows()->history_rows;
+                if (!indices) {
+                    indices = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, p1 - p0);
+                    ggml_set_input(indices);
+                    ggml_set_name(indices, "walk_history_rows");
+                }
+                GGML_ASSERT(indices->ne[0] == p1 - p0 && p1 == n_past);
+                return gather(all, indices);
+            }
             return ggml_cast(ctx0, ggml_view_3d(ctx0, all, all->ne[0], all->ne[1], p1 - p0, all->nb[1], all->nb[2], p0*all->nb[2]),
                     GGML_TYPE_F32);
         };

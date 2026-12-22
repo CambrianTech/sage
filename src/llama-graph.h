@@ -336,6 +336,7 @@ public:
 class llm_graph_input_training_rows : public llm_graph_input_i {
 public:
     void set_input(const llama_ubatch * ubatch) override;
+    ggml_tensor * history_rows = nullptr; // shared by every paged K/V tap in this tile
     ggml_tensor * public_rows = nullptr;
     ggml_tensor * label_rows = nullptr;
     ggml_tensor * shadow_rows = nullptr;
