@@ -649,6 +649,19 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
     ggml_tensor * embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
 
+    if (params->write_frame) {
+        auto * input = ggml_graph_get_tensor(gf, "inp_raw");
+        const auto device = ggml_backend_get_device(backends.backend);
+        if (!input || !device || !(input->flags & GGML_TENSOR_FLAG_INPUT)) {
+            return false;
+        }
+        const auto kind = ggml_backend_dev_type(device);
+        if (kind != GGML_BACKEND_DEVICE_TYPE_GPU && kind != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            return false;
+        }
+        ggml_backend_sched_set_tensor_backend(backends.sched.get(), input, backends.backend);
+    }
+
     if (!ggml_backend_sched_alloc_graph(backends.sched.get(), gf)) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
         return false;
@@ -796,8 +809,36 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         set_input_attn_mask(mask);
     };
 
-    // set input pixel values
-    if (!imgs.is_audio) {
+    // The Rust walk owns the immutable source lease throughout encode().
+    // No normal-path wait: graph_compute already joins every backend.
+    // If a writer enqueues work and we return or unwind before that join,
+    // retire just its backend before control can release the source.
+    struct frame_submission {
+        ggml_backend_t pending = nullptr;
+        ~frame_submission() {
+            if (pending) {
+                ggml_backend_synchronize(pending);
+            }
+        }
+    } submission;
+
+    // Fill the allocated graph input directly. A rejected lease never
+    // falls through to the host pixel packer or executes the graph.
+    if (params->write_frame) {
+        auto * dst = ggml_graph_get_tensor(gf, "inp_raw");
+        if (!dst || !(dst->flags & GGML_TENSOR_FLAG_INPUT) || !dst->buffer ||
+            ggml_backend_buft_get_device(ggml_backend_buffer_get_type(dst->buffer)) !=
+                ggml_backend_get_device(backends.backend) ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+            dst->ne[0] != image_size_width || dst->ne[1] != image_size_height ||
+            dst->ne[2] != 3 || dst->ne[3] != n_batch_cur) {
+            return false;
+        }
+        submission.pending = backends.backend;
+        if (!params->write_frame(params->frame_user, backends.backend, dst, hparams.image_mean, hparams.image_std)) {
+            return false;
+        }
+    } else if (!imgs.is_audio) {
         size_t nelem = 0;
         for (const auto & img : imgs.entries) {
             nelem += img.nx() * img.ny() * 3;
@@ -2614,6 +2655,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
     auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    submission.pending = nullptr;
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;

@@ -354,6 +354,18 @@ MTMD_API int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
 DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens),
            "use mtmd_encode_chunk() instead");
 
+// The caller owns the native frame lease. The writer borrows the graph's
+// normalized F32 [width,height,3,frames] tensor only during this call.
+// Finish the write or establish backend ordering before returning true.
+// Never retain the target or call back into this projector.
+struct ggml_tensor;
+struct ggml_backend;
+typedef bool (*mtmd_frame_writer)(void * user, struct ggml_backend * backend,
+                                  struct ggml_tensor * target,
+                                  const float mean[3], const float stddev[3]);
+MTMD_API int32_t mtmd_encode_frame(mtmd_context * ctx, const mtmd_input_chunk * shape,
+                                    mtmd_frame_writer write, void * user);
+
 // text chunk will be ignored silently, only media chunk will be encoded
 // the output is stored in ctx: do not call it from several threads at once
 // returns 0 on success

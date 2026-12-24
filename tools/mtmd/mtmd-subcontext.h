@@ -132,6 +132,8 @@ struct mtmd_subctx_kokoro_io {
 };
 
 struct mtmd_subctx_encode_params {
+    mtmd_frame_writer write_frame = nullptr;
+    void * frame_user = nullptr;
     int n_threads = 1;
     const mtmd_image_f32_batch * imgs = nullptr;
     std::vector<float> * out_embd = nullptr;
