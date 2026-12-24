@@ -67,6 +67,23 @@ struct ggml_metal_replay_counts {
 };
 GGML_BACKEND_API struct ggml_metal_replay_counts ggml_backend_metal_replay_counts(void);
 
+// Continuum fork: what residency costs, process-wide since start (ggml-metal-residency.h). A request is one
+// requestResidency made for the memory owner (ggml_metal_buffer_set_resident): it is synchronous on the caller and
+// nothing bounds it, so `in_flight_ns` is the number a watcher reads to see a caller stuck inside one (the M5,
+// 2026-12-24: one request held the persona scheduler for 27,690 s and no counter said so).
+struct ggml_metal_residency_counts {
+    uint64_t requests;       // residency requests made for the memory owner that returned
+    uint64_t request_bytes;  // bytes of the buffers those requests named
+    uint64_t request_ns;     // time inside those requests, summed
+    uint64_t request_ns_max; // the longest of them
+    uint64_t in_flight_ns;   // how long the newest request still inside the kernel has been there; 0 when none is
+    uint64_t ends;           // residencies ended by the memory owner
+    uint64_t registered;     // sets the keep-alive thread renews now
+    uint64_t renew_passes;   // keep-alive passes that renewed (one each time_per_loop while active)
+    uint64_t renewals;       // requestResidency calls those passes made, under the residency lock
+};
+GGML_BACKEND_API struct ggml_metal_residency_counts ggml_backend_metal_residency_counts(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1042,6 +1042,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                       for (int i = 0; i < (int) res->data.count; ++i) {
                           [res->data[i] requestResidency];
                       }
+                      ggml_metal_residency_renewed(res->data.count); // Continuum fork: counted (ggml-metal-residency.h)
 
                       atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 
@@ -1533,6 +1534,7 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
     [dev->rsets->lock lock];
 
     [dev->rsets->data addObject:rset];
+    ggml_metal_residency_registered(true); // Continuum fork: counted (ggml-metal-residency.h)
 
     [dev->rsets->lock unlock];
 }
@@ -1548,6 +1550,9 @@ void ggml_metal_device_rsets_rm(ggml_metal_device_t dev, ggml_metal_rset_t rset)
 
     [dev->rsets->lock lock];
 
+    if ([dev->rsets->data containsObject:rset]) {
+        ggml_metal_residency_registered(false); // Continuum fork: counted (ggml-metal-residency.h)
+    }
     [dev->rsets->data removeObject:rset];
 
     [dev->rsets->lock unlock];
@@ -2619,13 +2624,16 @@ void ggml_metal_buffer_set_resident(ggml_metal_buffer_t buf, bool resident) {
             return;
         }
         if (resident) {
+            const uint64_t began = ggml_metal_residency_request_began();
             [buf->rset requestResidency];
+            ggml_metal_residency_request_returned(began, buf->all_size);
             ggml_metal_device_rsets_add(buf->dev, buf->rset);
             ggml_metal_buffer_queue_held(buf, true);
         } else {
             ggml_metal_buffer_queue_held(buf, false);
             ggml_metal_device_rsets_rm(buf->dev, buf->rset);
             [buf->rset endResidency];
+            ggml_metal_residency_ended();
         }
     }
 #else
