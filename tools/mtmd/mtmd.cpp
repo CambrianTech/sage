@@ -2803,6 +2803,43 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
     return 1;
 }
 
+int32_t mtmd_encode_frame(mtmd_context * ctx, const mtmd_input_chunk * shape,
+                          mtmd_frame_writer write, void * user) {
+    if (!ctx || !shape || !write || !ctx->ctx_v ||
+        ctx->ctx_v->model.proj_type != PROJECTOR_TYPE_QWEN3VL ||
+        shape->type != MTMD_INPUT_CHUNK_TYPE_IMAGE || !shape->tokens_image) {
+        return 1;
+    }
+    const auto & image = *shape->tokens_image;
+    const auto & batch = image.batch_f32;
+    if (batch.is_audio || batch.entries.empty()) {
+        return 1;
+    }
+    for (const auto & frame : batch.entries) {
+        if (!frame.is_placeholder() || frame.nx() <= 0 || frame.ny() <= 0 ||
+            frame.nx() != batch.entries.front().nx() || frame.ny() != batch.entries.front().ny()) {
+            return 1;
+        }
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    try {
+        mtmd_subctx_encode_params params;
+        params.imgs = &batch;
+        params.n_threads = ctx->n_threads;
+        params.write_frame = write;
+        params.frame_user = user;
+        params.out_embd = &ctx->out_embd;
+        ctx->out_embd.resize((size_t)ctx->n_embd_out() * image.n_tokens());
+        if (ctx->ctx_v->encode(&params)) {
+            return 0;
+        }
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+    }
+    ctx->out_embd.clear();
+    return 1;
+}
+
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);

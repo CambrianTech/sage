@@ -24,6 +24,31 @@ GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
 
 GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Read-only, normalized, clamp-to-edge, linear-filtered UNORM8 textures.
+// 420 assumes centered chroma. yuv rows map [Y,U,V,1] to normalized RGB.
+// Texture handles and readiness events are local to the device and covered
+// by the caller's frame lease. No target survives this call.
+enum ggml_cuda_frame_layout {
+    GGML_CUDA_FRAME_RGBA,
+    GGML_CUDA_FRAME_BGRA,
+    GGML_CUDA_FRAME_NV12,
+    GGML_CUDA_FRAME_I420,
+};
+
+struct ggml_cuda_frame_view {
+    enum ggml_cuda_frame_layout layout;
+    int device;
+    uint64_t planes[3];
+    float left, top, right, bottom;
+    float yuv[3][4];
+    void * ready_event;
+};
+
+GGML_BACKEND_API bool ggml_backend_cuda_fit_frame(ggml_backend_t backend, struct ggml_tensor * target,
+        const struct ggml_cuda_frame_view * view, const float mean[3], const float stddev[3]);
+#endif
+
 // device buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
 
