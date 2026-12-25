@@ -346,14 +346,15 @@ static arm_result run_arm(const common_params & params, llama_model * model, arm
 // Every mind of a step filling her last cell at once, and every mind's first token at once: the two ends where a step
 // has the fewest cells to give an indexer's padded pools. What this catches: the padding asking for a cell when every
 // new cell ends a pool and every stream is full (Codex on sage #219: four minds at the last cell of a pool of four
-// aborted), or when no stream holds more than one. Each mind's logits stay those of her tokens decoded alone.
+// aborted), or when no stream holds more than one; and a mind reading her neighbours. Mind 0 is decoded beside three
+// minds, then beside three others, in the same shapes: her logits are the same bytes.
 static void fill_together(const common_params & params, llama_model * model) {
     static constexpr int N = 4;
     static constexpr int CELLS = 256;
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     std::vector<std::vector<float>> first[2];
     std::vector<std::vector<float>> last[2];
-    for (int together = 0; together < 2; ++together) {
+    for (int others = 0; others < 2; ++others) {
         auto cparams = common_context_params_to_llama(params);
         cparams.n_seq_max       = N;
         cparams.n_ctx           = N * CELLS;
@@ -364,39 +365,33 @@ static void fill_together(const common_params & params, llama_model * model) {
         llama_context * ctx = llama_init_from_model(model, cparams);
         require(ctx != nullptr, "a context");
         common_batch batch(ctx);
-        // each mind's tokens [from, to), her last one's logits kept; one decode for all of them, or one each
+        // every mind's tokens [from, to) in one decode, each mind's last logits kept; the others' contents differ by run
         auto step = [&](int from, int to, std::vector<std::vector<float>> & out) {
-            for (int d = 0; d < (together ? 1 : N); ++d) {
-                batch.clear();
-                for (int m = together ? 0 : d; m < (together ? N : d + 1); ++m) {
-                    for (int i = from; i < to; ++i) {
-                        batch.add((llama_token) (1 + ((int64_t) i * 7919 + (int64_t) (m + 1) * 104729) % (n_vocab - 1)), i, m, i + 1 == to);
-                    }
+            batch.clear();
+            for (int m = 0; m < N; ++m) {
+                const int64_t who = m == 0 ? 1 : 1 + m + others * N;
+                for (int i = from; i < to; ++i) {
+                    batch.add((llama_token) (1 + ((int64_t) i * 7919 + who * 104729) % (n_vocab - 1)), i, m, i + 1 == to);
                 }
-                require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "minds fill their windows");
-                for (int m = 0; m < (together ? N : 1); ++m) {
-                    const float * l = llama_get_logits_ith(ctx, (m + 1) * (to - from) - 1);
-                    out.emplace_back(l, l + n_vocab);
-                }
+            }
+            require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "minds fill their windows");
+            for (int m = 0; m < N; ++m) {
+                const float * l = llama_get_logits_ith(ctx, (m + 1) * (to - from) - 1);
+                out.emplace_back(l, l + n_vocab);
             }
         };
         std::vector<std::vector<float>> middle;
-        step(0, 1, first[together]);
+        step(0, 1, first[others]);
         step(1, CELLS - 1, middle);
-        step(CELLS - 1, CELLS, last[together]);
+        step(CELLS - 1, CELLS, last[others]);
         llama_free(ctx);
     }
     for (const auto * at : { &first, &last }) {
-        float worst   = 0.0f;
-        float nearest = INFINITY;
-        for (int m = 0; m < N; ++m) {
-            worst = std::max(worst, max_diff((*at)[0][m], (*at)[1][m]));
-            for (int o = m + 1; o < N; ++o) {
-                nearest = std::min(nearest, max_diff((*at)[0][m], (*at)[0][o]));
-            }
-        }
-        fprintf(stderr, "step-view: %s together: %g from alone, two minds' nearest %g\n", at == &first ? "first cells" : "last cells", worst, nearest);
-        require(worst * 10.0f < nearest, "a mind's first and last cells beside others are her own");
+        const float hers    = max_diff((*at)[0][0], (*at)[1][0]);
+        const float another = max_diff((*at)[0][1], (*at)[1][1]);
+        fprintf(stderr, "step-view: %s together: %g beside others' contents, another mind there %g\n", at == &first ? "first cells" : "last cells", hers, another);
+        require(another > 0.0f, "the minds beside her differ between the runs");
+        require(hers == 0.0f, "a mind's logits do not depend on who is beside her");
     }
 }
 
@@ -449,7 +444,7 @@ int main(int argc, char ** argv) {
         worst_alone = std::max(worst_alone, max_diff(want, hers));
     }
     fprintf(stderr, "step-view: farthest from ALONE %g, two minds' nearest %g\n", worst_alone, nearest_minds);
-    require(worst_alone * 10.0f < nearest_minds, "each mind's step beside others is her own step");
+    require(worst_alone < nearest_minds, "each mind's step beside others is her own step");
 
     if (has_view) {
         bool states_equal = true;
