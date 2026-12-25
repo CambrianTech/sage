@@ -2377,6 +2377,8 @@ int main(int argc, char ** argv) {
         llama_opt_learn_status progress;
         uint32_t tiled_units = 0, tiled_decoded = 0, tiled_most = 0; // every tiled step's work, for the receipt
         int yielded = 0;
+        int parks = 0;
+        llama_persona * parked = nullptr; // her lesson's sequence between two units (WALK_LIVE_PARK)
         int graph_neighbour_turns = 0;
         bool shifted_neighbour_pending = false;
         bool injected_graph_failure = false;
@@ -2401,6 +2403,26 @@ int main(int argc, char ** argv) {
                     fprintf(stderr, "FAILED: one tiled unit decoded %u rows, past its tile of %s\n", unit.decoded, getenv("WALK_LIVE_TILE_ROWS"));
                     ++failures;
                 }
+            }
+            // WALK_LIVE_PARK. What this catches: a walk that must hold the Core from its first tile to its update. On
+            // a Core of one cell another mind's step needs her sequence out, so between two units her lesson is parked
+            // (saved to her blocks, her stream left empty), another mind decodes in the stream she left and leaves it,
+            // and she is bound back before her next unit. The step, her cache and the neighbour are held to the same
+            // assertions as the walk that never left (the M5, 2026-12-25: one walk held the Core 241.7 s and three
+            // turns waited 216-285 s behind it).
+            if (progress == LLAMA_OPT_LEARN_MORE && tiled && getenv("WALK_LIVE_PARK")) {
+                if (parked == nullptr) { parked = llama_persona_init(ctx, 0xA11CE, 1); }
+                GGML_ASSERT(parked != nullptr);
+                const int32_t out = llama_persona_save(ctx, 0, parked);
+                if (out != 0) { fprintf(stderr, "FAILED: her lesson could not be parked between tiles: %s\n", llama_persona_status_name(out)); }
+                GGML_ASSERT(out == 0);
+                decode_span(ctx, 0, neighbour, 0, 24); // another mind's step in the stream she left
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+                const int32_t back = llama_persona_bind(ctx, 0, parked);
+                if (back != 0) { fprintf(stderr, "FAILED: her lesson could not return between tiles: %s\n", llama_persona_status_name(back)); }
+                GGML_ASSERT(back == 0);
+                llama_persona_settle(parked);
+                ++parks;
             }
             if (progress == LLAMA_OPT_LEARN_MORE) {
                 if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS") && yielded == 0) {
@@ -2474,6 +2496,10 @@ int main(int argc, char ** argv) {
             }
         } while (progress == LLAMA_OPT_LEARN_MORE);
         if (tiled_units > 0) { printf("  tiled units: %u, %u rows decoded, at most %u in one\n", tiled_units, tiled_decoded, tiled_most); }
+        if (getenv("WALK_LIVE_PARK")) {
+            printf("  parked between units: %d times\n", parks);
+            GGML_ASSERT(parks > 1 && "WALK_LIVE_PARK asks for a tiled walk (WALK_LIVE_TILES)");
+        }
         if (tile_result) { double loss = 0, unc = 0; ggml_opt_result_loss(tile_result, &loss, &unc); printf("  DEBUG tiled walk: training loss %f\n", loss); ggml_opt_result_free(tile_result); }
         GGML_ASSERT(yielded >= 1);
         if (injected_graph_failure) {
@@ -2759,6 +2785,7 @@ int main(int argc, char ** argv) {
             std::remove(checkpoint.c_str());
             printf("  generation restore: prepare refusal unchanged, aLoRA exact, addresses stable, changed weights restored, next step equivalent, quarantine recovered\n");
         }
+        if (parked != nullptr) { llama_persona_free(parked); } // after every read of her sequence: her blocks are what the stream views
         llama_free(ctx);
         const std::vector<float> after = adapter_params(adapter);
         llama_adapter_lora_free(adapter);
