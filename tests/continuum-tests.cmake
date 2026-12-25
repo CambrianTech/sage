@@ -90,6 +90,32 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build(test-output-ring.cpp)
     # one mind's decode step on the Core's own context (whole window, her storage mapped): -m a model
     llama_build(test-core-step.cpp)
+    # one compute serves a step's minds wherever their streams are (src/llama-kv-cache-step-view.cpp): on the generated
+    # hybrid, whose recurrent cells a step gathers (the mind outside the step whose cell it moves)
+    llama_build(test-step-view.cpp)
+    llama_test(
+        test-step-view
+        NAME test-step-view-hybrid
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
+    )
+    set_tests_properties(test-step-view-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # and on the generated Qwen4 (attention + indexer + recurrent): the indexer's cache is viewed at its attention's slots
+    llama_test(
+        test-step-view
+        NAME test-step-view-indexer
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf"
+    )
+    set_tests_properties(test-step-view-indexer PROPERTIES FIXTURES_REQUIRED generate-models)
+    # and where no backend reads page tables (the CPU): no view, so a step splits into runs of neighbouring streams
+    llama_test(
+        test-step-view
+        NAME test-step-view-copying
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf" -ngl 0 --device none
+    )
+    set_tests_properties(test-step-view-copying PROPERTIES FIXTURES_REQUIRED generate-models)
     llama_build_and_test(test-server-tokens-range.cpp)
     target_include_directories(test-server-tokens-range PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     target_link_libraries(test-server-tokens-range PRIVATE server-context)

@@ -116,6 +116,10 @@ public:
     llama_persona_move persona_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,
                                           llama_persona_slot & slot) const override;
     void persona_copy_with(const llama_persona_copier * copier) override;
+    // Continuum: its attention reads a step through the step view, its recurrent part fences the cells a step moves
+    void persona_fences_with(llama_device_fences * fences) override { mem_attn->persona_fences_with(fences); mem_recr->persona_fences_with(fences); }
+    void graph_streams(const llama_ubatch & ubatch, std::vector<uint32_t> & out) const override { mem_attn->graph_streams(ubatch, out); }
+    llama_step_view_stats persona_step_view_stats() const override { return mem_attn->persona_step_view_stats(); }
     void persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) override;
     void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) override;
     llama_persona_move persona_check_checkpoint(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out) const override;

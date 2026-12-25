@@ -5,6 +5,7 @@
 // pools from the cells she brought. Without this her keys stayed behind and that ubatch found none of her positions
 // (GGML_ASSERT(r >= 0) in kpool_build_state). Kept in its own file so upstream's memory merges without touching it.
 #include "llama-memory-hybrid-idx.h"
+#include "llama-device-fences.h"
 #include "llama-kv-cache.h"
 #include "llama-persona-view.h"
 
@@ -38,6 +39,29 @@ void llama_memory_hybrid_idx::persona_copy_with(const llama_persona_copier * cop
     llama_memory_hybrid::persona_copy_with(copier);
     if (mem_idx != nullptr) {
         mem_idx->persona_copy_with(copier);
+    }
+}
+
+// The step view (llama-kv-cache-step-view.cpp): the indexer's cache is stepped at the attention's own slot infos
+// (init_batch), so a step viewed by one is viewed by both, slot for slot, or by neither: where their views differ
+// (one of them does not page) neither is given the fences, and the split keeps its steps on neighbouring streams.
+void llama_memory_hybrid_idx::persona_fences_with(llama_device_fences * fences) {
+    persona_fences = fences;
+    get_mem_recr()->persona_fences_with(fences);
+    if (mem_idx != nullptr && mem_idx->persona_step_view_slots() != get_mem_attn()->persona_step_view_slots()) {
+        return;
+    }
+    get_mem_attn()->persona_fences_with(fences);
+    if (mem_idx != nullptr) {
+        mem_idx->persona_fences_with(fences);
+    }
+}
+
+// A sequence edited since its pools were last pooled is re-pooled by the next ubatch, whoever's it is: that graph
+// reads her keys and writes her pooled keys, so it is her work too, and her park waits for it.
+void llama_memory_hybrid_idx::persona_fence_repooled(llama_seq_id seq_id) const {
+    if (persona_fences != nullptr) {
+        persona_fences->touching_also(seq_id);
     }
 }
 

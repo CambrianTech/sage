@@ -126,6 +126,7 @@ ggml_backend_buffer_t llama_kv_cache::persona_alloc(ggml_context_ptr ctx, ggml_b
     if (!persona_pages.planned) {
         return ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
     }
+    persona_step_view_widen(ctx.get()); // the step view's streams: address space like the rest (llama-kv-cache-step-view.cpp)
     const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
     ggml_backend_buffer_t buf = ggml_backend_buft_alloc_reserved(buft, size);
     if (buf == nullptr) {
@@ -165,7 +166,7 @@ void llama_kv_cache::persona_pages_init() {
     const uint32_t rows = page_rows_of(get_size());
     persona_pages.rows     = rows;
     persona_pages.n_stream = get_size() / rows;
-    const uint32_t n_pages = n_stream * persona_pages.n_stream;
+    const uint32_t n_pages = (n_stream + persona_step_view_slots()) * persona_pages.n_stream; // the streams, then the step view's slots
     // the tables live on each layer's own backend buffer type, one context per type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_of;
     auto ctx_for = [&](const ggml_tensor * root) {
@@ -221,8 +222,20 @@ void llama_kv_cache::persona_pages_init() {
         persona_pages.scratch_memory.emplace_back(persona_scratch_memory(bytes), persona_scratch_free { bytes });
         persona_pages.scratch.push_back(persona_scratch_storage(persona_pages.scratch_memory.back().get(), bytes));
     }
+    persona_step_view_init(); // llama-kv-cache-step-view.cpp
     for (uint32_t s = 0; s < n_stream; ++s) {
         persona_view(s, nullptr);
+    }
+}
+
+// What a paged cache holds on the device itself: its page tables and the zero page. Its roots are address space, and
+// a mind's pages are her storage's, counted by the owner of her residency.
+void llama_kv_cache::persona_pages_breakdown(std::map<ggml_backend_buffer_type_t, size_t> & ret) const {
+    for (const auto & buf : persona_pages.bufs) {
+        ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+    }
+    if (persona_pages.zero != nullptr) {
+        ret[ggml_backend_buffer_get_type(persona_pages.zero.get())] += ggml_backend_buffer_get_size(persona_pages.zero.get());
     }
 }
 
@@ -259,6 +272,7 @@ void llama_kv_cache::persona_reach(llama_kv_storage & storage, uint32_t from, ui
         storage.n_pages = n;
     }
     const bool viewed = storage.viewer == this;
+    bool changed = false; // an entry of the stream viewing her was written
     for (size_t i = 0; i < layers.size(); ++i) {
         for (auto [root, table, hers, at] : { std::tuple { layers[i].k, persona_pages.k[i], storage.k[i], size_t(2 * i) },
                                               std::tuple { layers[i].v, persona_pages.v[i], storage.v[i], size_t(2 * i + 1) } }) {
@@ -279,9 +293,13 @@ void llama_kv_cache::persona_reach(llama_kv_storage & storage, uint32_t from, ui
                 if (viewed) {
                     const int64_t entry = page_entry(table, page.get(), memory);
                     ggml_backend_tensor_set(table, &entry, (size_t(storage.viewer_stream) * n + p) * sizeof(int64_t), sizeof(int64_t));
+                    changed = true;
                 }
             }
         }
+    }
+    if (changed) {
+        ++persona_pages.entries[storage.viewer_stream]; // a step view slot reading this stream is behind it now
     }
 }
 
@@ -301,8 +319,12 @@ void llama_kv_cache::persona_reach_written(const slot_info & sinfo) {
 }
 
 // Stream `s`'s entries in every layer's K and V placed at the pages of `storage` (a mind's, or the stream's scratch); a
-// page it has not reached reads the zero page.
+// page it has not reached reads the zero page. `s` past the cache's own streams is a slot of the step view
+// (llama-kv-cache-step-view.cpp), pointed at the storage one of them views.
 void llama_kv_cache::persona_point_pages(uint32_t s, llama_kv_storage & storage) {
+    if (s < n_stream) {
+        ++persona_pages.entries[s]; // a step view slot reading this stream is behind it now
+    }
     const uint32_t n = persona_pages.n_stream;
     std::vector<int64_t> entries(n);
     for (size_t i = 0; i < layers.size(); ++i) {

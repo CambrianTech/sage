@@ -85,6 +85,11 @@ public:
     llama_device_access persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const override;
     llama_device_access persona_load_access(const llama_persona_blocks & in) const override;
     void persona_copy_with(const llama_persona_copier * copier) override;
+    // Continuum: its indexer is stepped at its attention's slots, so the two view a step together or neither does
+    // (llama-persona-hybrid-idx.cpp)
+    void persona_fences_with(llama_device_fences * fences) override;
+    // a sequence whose stale pools the next graph re-pools, which its ubatch need not hold (kpool_build_state)
+    void persona_fence_repooled(llama_seq_id seq_id) const;
     void persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) override;
     void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) override;
     void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) override;
@@ -165,6 +170,8 @@ private:
 
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
+
+    llama_device_fences * persona_fences = nullptr; // Continuum: the context's owner of waiting on the device
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
 };
@@ -262,6 +269,9 @@ private:
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
+
+    // Continuum: the cells this ubatch's padded pools write, its own (llama-memory-hybrid-idx.cpp)
+    void kpool_pad_cells(const llama_ubatch & ubatch, uint32_t n_pads, std::vector<int64_t> & pads) const;
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;

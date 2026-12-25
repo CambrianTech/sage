@@ -58,6 +58,14 @@ void llama_device_fences::submitted(ggml_backend_sched_t sched) {
     } else {
         all_gen = gen;
     }
+    for (const llama_seq_id seq : also) {
+        seq_gen[seq] = gen;
+    }
+    also.clear();
+    if (reads_view) {
+        view_gen   = gen;
+        reads_view = false;
+    }
 }
 
 void llama_device_fences::wait_for(uint64_t gen) {
@@ -94,6 +102,18 @@ void llama_device_fences::before_cpu_all(llama_device_access access) {
         return;
     }
     wait_for(submitted_gen);
+}
+
+void llama_device_fences::touching_also(llama_seq_id seq) {
+    also.push_back(seq);
+}
+
+void llama_device_fences::touching_view() {
+    reads_view = true;
+}
+
+void llama_device_fences::before_cpu_view() {
+    wait_for(std::max(all_gen, view_gen));
 }
 
 void llama_device_fences::synchronized() {

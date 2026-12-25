@@ -96,7 +96,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, 0, get_mem_attn()->persona_seq_follows()); // Continuum: the sequences its attention reads in one compute
             }
 
             if (ubatch.n_tokens == 0) {
@@ -359,6 +359,8 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+
+    std::vector<int64_t> pads; // Continuum: the cells the entries past n_new re-pool, one each (kpool_pad_cells)
 };
 
 namespace {
@@ -709,6 +711,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         if (stale_from == llama_memory_hybrid_idx::POS_CLEAN) {
             continue;
         }
+        mem->persona_fence_repooled(s); // Continuum: this step's graph rewrites her pooled keys, whoever's step it is
 
         auto first = std::lower_bound(sq.pools.begin(), sq.pools.end(), stale_from,
                 [&](uint32_t j, llama_pos p) { return sq.cells[j + kpool - 1].first < p; });
@@ -758,7 +761,69 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
     const uint32_t n_pool_max = mem->kpool_count_max(); // Continuum (llama-persona-hybrid-idx.cpp)
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
-    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    const uint32_t want  = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    // Continuum: the padding never asks for more cells than the step has to give. A step with no new pool holds a
+    // cell that ends none (its own token's), so the list is never empty.
+    kpool_pad_cells(ubatch, want - st.n_new, st.pads);
+    st.n_new_g = st.n_new + (uint32_t) st.pads.size();
+    GGML_ASSERT(st.n_new_g > 0);
+}
+
+// Continuum fork: the cells a step's padded pools write, at most `n_pads`.
+//
+// The graph re-pools `n_new_g` entries so its shape holds as the real count moves. An entry past the real ones re-pools
+// one cell into that cell's own pooled slot, which nothing reads: only a complete pool's rep (its last cell) is read,
+// and no rep is taken. Upstream took the cache's lowest cells that are no rep, whoever's they are. With a stream per
+// mind, every step of every mind then wrote the first cells of stream 0: rows of a mind the step never named, whose
+// park does not wait for it (llama_device_fences), or, where stream 0 is empty, the zero page every unreached row
+// reads. Finding them zeroed a byte per cell of the whole cache on each step that padded.
+//
+// Here they are cells the step's own sequences hold, newest first, so a step writes only its own rows, on pages those
+// sequences have reached, and which rows never depends on where the other minds sit. A free cell is never taken: the
+// one after a full page is not hers yet. Every complete pool has kpool - 1 cells that are no rep, so a step falls
+// short only when its sequences hold next to nothing, and then its list is shorter: the shape settles within a few
+// tokens. Taking free cells instead ran out where kpool minds each filled their last cell (Codex, 2026-12-25).
+void llama_memory_hybrid_idx_context::kpool_pad_cells(const llama_ubatch & ubatch, uint32_t n_pads, std::vector<int64_t> & pads) const {
+    using layout_seq = llama_memory_hybrid_idx::kpool_layout::seq;
+
+    const auto &   lay     = mem->kpool_layout_get();
+    const auto *   idx     = mem->get_mem_idx();
+    const uint32_t kv_size = idx->get_size();
+    const uint32_t kpool   = mem->get_kpool();
+
+    // whether cell `r` of a sequence's cells (in their order) ends a complete pool: that pool's rep
+    auto ends_pool = [&](const layout_seq & sq, size_t r) {
+        auto next = std::upper_bound(sq.pools.begin(), sq.pools.end(), r);
+        return next != sq.pools.begin() && r == (size_t) *(next - 1) + kpool - 1;
+    };
+
+    pads.clear();
+    for (uint32_t u = 0; u < ubatch.n_seqs_unq && pads.size() < n_pads; ++u) {
+        const llama_seq_id s     = ubatch.seq_id_unq[u];
+        const auto &       sq    = lay.seqs[s];
+        const auto &       cells = idx->get_cells(s);
+        for (size_t r = sq.cells.size(); r-- > 0 && pads.size() < n_pads;) {
+            if (ends_pool(sq, r)) {
+                continue;
+            }
+            const auto [pos, cell] = sq.cells[r];
+            const int64_t at       = (int64_t) sq.strm*kv_size + cell;
+            if (cells.seq_count(cell) > 1) {
+                // a cell several sequences share: a rep in any is a rep, and it is taken once
+                bool taken = std::find(pads.begin(), pads.end(), at) != pads.end();
+                for (llama_seq_id o = 0; o < LLAMA_MAX_SEQ && !taken; ++o) {
+                    if (o != s && cells.seq_has(cell, o)) {
+                        const int64_t ro = kpool_rank(lay.seqs[o].cells, pos, cell);
+                        taken = ro >= 0 && ends_pool(lay.seqs[o], (size_t) ro);
+                    }
+                }
+                if (taken) {
+                    continue;
+                }
+            }
+            pads.push_back(at);
+        }
+    }
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -814,7 +879,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
-    const uint32_t n_stream_kv = mem->get_mem_idx()->get_n_stream();
 
     auto gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
         return (int64_t) sq.strm*kv_size + cell;
@@ -896,10 +960,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         std::fill(npos, npos + 4*n_new_g, 0);
     }
 
-    // the reps of all pools, the padded new entries must not write them
-    const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
-
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -911,9 +971,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
-            if (!is_rep.empty()) {
-                is_rep[gcell(sq, rep)] = 1;
-            }
 
             if (st.is_new[ip_all] == st.generation) {
                 GGML_ASSERT(i_new < n_new);
@@ -954,12 +1011,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
     if (n_new_g > n_new) {
-        int64_t pad_cell = 0;
-        for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (pad_cell < n_cells && is_rep[pad_cell]) {
-                ++pad_cell;
-            }
-            GGML_ASSERT(pad_cell < n_cells);
+        GGML_ASSERT(st.pads.size() == n_new_g - n_new);
+        for (uint32_t i = n_new; i < n_new_g; ++i) {
+            const int64_t pad_cell = st.pads[i - n_new]; // Continuum: a cell of the step's own (kpool_pad_cells)
             for (uint32_t k = 0; k < kpool; ++k) {
                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
             }

@@ -633,6 +633,10 @@ void llama_context::persona_moved() {
     gf_res_prev_active = nullptr;
 }
 
+uint64_t llama_get_graphs_submitted(const llama_context * ctx) {
+    return ctx->device_fences().graphs();
+}
+
 size_t llama_persona_storage_bytes(const llama_context * ctx) {
     const llama_memory_t memory = llama_get_memory(ctx);
     return memory ? memory->persona_storage_bytes() : 0;

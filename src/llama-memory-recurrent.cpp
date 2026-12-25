@@ -1796,6 +1796,7 @@ bool llama_memory_recurrent_context::apply() {
     }
 
     mem->find_slot(ubatches[i_next]);
+    mem->persona_fence_range(); // Continuum: the sequences outside the ubatch whose cells its graph rewrites
     batch_head = mem->head;
     batch_n = mem->n;
     batch_rs_z = mem->rs_z;
@@ -1927,6 +1928,20 @@ llama_device_access llama_memory_recurrent::persona_save_access(llama_seq_id seq
 
 void llama_memory_recurrent::persona_copy_with(const llama_persona_copier * copier) {
     persona_copier = copier;
+}
+
+// A step's graph rewrites every cell of its range (find_slot: `head`, `n`): its own sequences' states, and whichever
+// others' lie between them, gathered past the step's own and copied where they now sit. The next submitted graph is
+// those sequences' work too; one of the step's own is named again, which changes nothing.
+void llama_memory_recurrent::persona_fence_range() const {
+    if (persona_fences == nullptr) {
+        return;
+    }
+    for (uint32_t i = head; i < head + n; ++i) {
+        for (const llama_seq_id seq_id : cells[i].seq_id) {
+            persona_fences->touching_also(seq_id);
+        }
+    }
 }
 
 bool llama_memory_recurrent::persona_copies_queued() const {
