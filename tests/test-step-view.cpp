@@ -444,7 +444,7 @@ int main(int argc, char ** argv) {
         worst_alone = std::max(worst_alone, max_diff(want, hers));
     }
     fprintf(stderr, "step-view: farthest from ALONE %g, two minds' nearest %g\n", worst_alone, nearest_minds);
-    require(worst_alone < nearest_minds, "each mind's step beside others is her own step");
+    require(worst_alone * 10.0f < nearest_minds, "each mind's step beside others is her own step");
 
     if (has_view) {
         bool states_equal = true;
