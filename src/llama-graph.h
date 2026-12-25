@@ -964,8 +964,9 @@ struct llm_graph_params {
     const llama_adapter_lora * shadow = nullptr;
     uint32_t                   n_shadow_rows = 0;
     bool                       reserve_mixed_inputs = false;
-    // the physical attention stream of each of the ubatch's unique sequences (seq_id_unq order): the graph's K/V
-    // views are built at these streams, so a graph is reused only when they match
+    // the attention stream each of the ubatch's unique sequences is viewed at (seq_id_unq order): its physical stream,
+    // or a slot of the step view (llama_memory_i::graph_streams). The graph's K/V views are built at these streams, so
+    // a graph is reused only when they match
     std::vector<uint32_t> streams = {};
     // the ubatch's rows grouped by the adapter set each sequence wears (llama-adapter-seq.h); empty: the context's set
     llama_adapter_seq_groups seq_groups = {};

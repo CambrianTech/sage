@@ -1450,10 +1450,7 @@ void llama_context::opt_graph_params(llm_graph_params & params, const llama_ubat
         params.n_outputs = ubatch.n_tokens;
     }
     if (memory) {
-        params.streams.reserve(ubatch.n_seqs_unq);
-        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-            params.streams.push_back(memory->seq_stream(ubatch.seq_id_unq[s]));
-        }
+        memory->graph_streams(ubatch, params.streams); // the streams its K/V views are built at (the step view's slots too)
     }
 }
 

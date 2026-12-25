@@ -143,6 +143,10 @@ public:
     persona_slot persona_slot_tensors() const;
     void persona_view(llama_rs_storage * storage);
     void persona_copy_with(const llama_persona_copier * copier) override;
+    // Continuum: a step's graph rewrites every cell of its range, a sequence's outside its ubatch included (find_slot
+    // gathers the step's cells), so that sequence's next CPU access waits for the step too (llama-device-fences.h)
+    void persona_fences_with(llama_device_fences * fences) override { persona_fences = fences; }
+    void persona_fence_range() const;
     bool persona_copies_queued() const; // every state tensor's copy runs on its device's queue
     bool persona_clear_view(); // zero what the memory reads now, never a parked mind's storage
     size_t persona_storage_bytes() const override;
@@ -205,6 +209,7 @@ public:
 
 private:
     uint32_t protected_first = 0, protected_count = 0;
+    llama_device_fences * persona_fences = nullptr; // the context's owner of waiting on the device
 
     // this memory's persona layout fingerprint, computed once at construction (the allocation layout is immutable)
     uint64_t persona_layout_id = 0;

@@ -2478,6 +2478,23 @@ extern "C" {
     // The compute buffer bytes the kept graphs hold beside the context's own.
     LLAMA_API size_t llama_graph_slots_bytes(const struct llama_context * ctx);
 
+    // Every graph the context has submitted to its devices (Continuum): over a run of decodes, the computes each took.
+    // A decode of several minds is one compute when its memory can read them together, one per mind when it cannot.
+    LLAMA_API uint64_t llama_get_graphs_submitted(const struct llama_context * ctx);
+
+    // One compute serves a step's minds wherever their streams are (Continuum, llama-kv-cache-step-view.cpp): a step
+    // whose sequences' streams are not one ascending run of neighbours is read through the step view, a second address
+    // of the same K/V pages. `steps`: the ubatches read through it; `pointed`: its slots pointed at a mind's pages for
+    // them (none when the same minds step again); `waited`: the ubatches whose pointing waited for work still reading
+    // the view. All zero where the memory has no view (its K/V is not paged), and such a step is split into one
+    // compute per run of neighbours.
+    struct llama_step_view_stats {
+        uint64_t steps;
+        uint64_t pointed;
+        uint64_t waited;
+    };
+    LLAMA_API struct llama_step_view_stats llama_get_step_view_stats(const struct llama_context * ctx);
+
     // Name whom sequence `seq` serves (Continuum): her steps keep their graph in her own slot, so a
     // mind returning to a stream another mind used finds hers, and a change of her shape rebuilds only
     // hers. Name her when she is bound to the sequence; an unnamed sequence is keyed by its id.

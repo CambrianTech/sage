@@ -86,6 +86,7 @@ public:
     llama_kv_cache_iswa * get_mem_attn() const;
 
     uint32_t seq_stream(llama_seq_id seq_id) const override { return mem_attn->seq_stream(seq_id); }
+    void persona_fences_with(llama_device_fences * fences) override { mem_recr->persona_fences_with(fences); } // Continuum: the cells a step moves
     llama_memory_recurrent * get_mem_recr() const;
 
 private:
