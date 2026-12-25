@@ -85,3 +85,7 @@ bool llama_context::opt_reply_drained_away() {
     clear_pin();
     return true;
 }
+
+bool llama_opt_learn_open(const llama_context * ctx) {
+    return ctx->opt_reply != nullptr;
+}
