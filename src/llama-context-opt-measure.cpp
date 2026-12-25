@@ -41,12 +41,12 @@ static std::vector<priced_step> walk_steps(const llama_walk_plan & plan, bool re
 }
 
 // A measured graph is built from a reserved ubatch, whose rows carry no sequence (ubatch_reserve leaves seq_id null).
-// The graph reads each row's sequence (its adapter set, its memory), so every row is sequence 0 with its logits asked
-// for, as the live step it prices (the M5, 2026-11-29: the serving graph beside a retained learning graph left them
+// The graph reads each row's sequence (its adapter set, its memory), so every row is sequence 0, its logits asked for
+// where the live step it prices asks for them (the M5, 2026-11-29: the serving graph beside a retained learning graph left them
 // null, and a stream naming her genes made the adapter grouping read seq_id[i][0] through null, SIGSEGV).
-static void one_sequence_with_outputs(llama_ubatch & ubatch, uint32_t rows) {
+static void one_sequence(llama_ubatch & ubatch, uint32_t rows, bool logits) {
     for (uint32_t i = 0; i < rows; ++i) {
-        ubatch.output[i] = 1;
+        ubatch.output[i] = logits;
         ubatch.n_seq_id[i] = 1;
         ubatch.seq_id[i] = &ubatch.seq_id_unq[0];
     }
@@ -75,8 +75,10 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         ggml_backend_sched_t sched;
         uint32_t & outputs;
         uint32_t saved_outputs;
-        ~restore() { ggml_backend_sched_reset(sched); params = saved; outputs = saved_outputs; }
-    } guard{cparams, saved_cparams, sched.get(), n_outputs, saved_outputs};
+        int32_t & pin_n;
+        int32_t saved_pin_n;
+        ~restore() { ggml_backend_sched_reset(sched); params = saved; outputs = saved_outputs; pin_n = saved_pin_n; }
+    } guard{cparams, saved_cparams, sched.get(), n_outputs, saved_outputs, lived_routing.pin_n, lived_routing.pin_n};
     // Scope cleanup also invalidates reuse of scheduler-rewritten graph metadata.
     ggml_backend_sched_reset(sched.get());
     for (auto & res : gf_res_prev) { res->reset(); } // both result slots
@@ -92,6 +94,11 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     // step: no walk, no accumulator, nothing retained after it, so no second arena beside it
     const bool in_place = phases == opt_measure_phase::in_place_step;
     cparams.walk_active = tile;
+    if (lived_routing.capture && !in_place) {
+        // a lesson replays the experts she served its rows with, an input and a blend in every expert layer
+        // (llama_route_experts): the pin alone decides that shape, and nothing planned here reads the table
+        lived_routing.pin_n = (int32_t) std::max(reply_rows, 1u);
+    }
     std::vector<priced_step> steps;
     llama_walk_acc acc; // declared after the guard: unbound before the guard restores cparams
     const llama_memory_recurrent * recr = nullptr;
@@ -168,8 +175,9 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         // unweighted kernel, so measuring that other graph underprices host memory.
         std::vector<float> label_weights(chunk, 1.0f);
         ubatch.label_weight = label_weights.data();
-        // opt_learn_step requests public logits at every labelled row; reserving a batch leaves output flags zero
-        one_sequence_with_outputs(ubatch, chunk);
+        // a decode that learns publishes the logits of every labelled row; a tile publishes none (llama-walk.cpp)
+        one_sequence(ubatch, chunk, !tile);
+        n_outputs = tile ? 0 : chunk;
         if (tile || in_place) {
             // where its rows sit in the lesson: the cached positions it reads, and a tile's taps
             for (uint32_t d = 0; d < ubatch.n_pos; ++d) {
@@ -239,7 +247,7 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         llama_batch_allocr serving_batch(model.hparams.n_pos_per_embd());
         const auto serving_tokens = std::min(saved_cparams.n_ubatch, saved_cparams.n_ctx_seq);
         auto ubatch = serving_batch.ubatch_reserve(serving_tokens, 1);
-        one_sequence_with_outputs(ubatch, serving_tokens);
+        one_sequence(ubatch, serving_tokens, true);
         n_outputs = serving_tokens;
         const auto mctx = planned(lesson_rows, serving_tokens);
         if (!mctx) { return false; }

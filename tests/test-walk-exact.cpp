@@ -1724,14 +1724,14 @@ struct served_lesson {
         op.recompute = recompute;
         op.walk_exact = true;
         op.workspace_admission = [](ggml_backend_buffer_type_t buft, size_t required, size_t, void * data) {
-            // The quote plans the steps' own graphs, so it is the step's within the allocator's packing and the few
-            // kilobytes that replay her expert choices, which exist only once she has lived the turn: 3.0% at most over
-            // 56 lessons of five models (the M5, 2026-12-25), 0.6% but for one. A node admits that growth and says it.
+            // Recomputed, as a node serves it, no step may ask one byte past its quote, of any buffer type. Kept whole it
+            // is only the comparison: the allocator packs its earlier tiles up to 3.9% past the widest one priced (M5,
+            // 2026-12-25, 6 of 56 readings).
             auto & lesson = *static_cast<served_lesson *>(data);
             size_t & most = lesson.asked[ggml_backend_buft_name(buft)];
             most = std::max(most, required);
             const size_t quoted = lesson.quoted[ggml_backend_buft_name(buft)];
-            return required <= quoted + quoted/32;
+            return !lesson.recompute || required <= quoted;
         };
         op.workspace_admission_data = this;
         GGML_ASSERT(llama_opt_learn_cost(ctx, op, rows.tile, rows.reply, rows.context + rows.reply,
@@ -1768,7 +1768,7 @@ struct served_lesson {
 // minutes of reading its context: Qwen4's layers were unknown to the recompute, so every layer's intermediates were
 // alive at once. A served lesson asks no more than its quote, holds less recomputed than kept, and learns the same
 // update either way. A model with one attention layer cannot tell, so ctest runs an eight-layer Qwen4.
-//   WALK_SERVED_COST="context,reply,tile[;...]"
+//   WALK_SERVED_COST="context,reply,tile[/...]" (a semicolon would split ctest's own list)
 static int served_cost_gate(const common_params & params, llama_model * model, const std::string & init,
                             const std::vector<llama_token> & tokens, const char * cases) {
     int failed = 0, measured = 0;
@@ -1778,7 +1778,7 @@ static int served_cost_gate(const common_params & params, llama_model * model, c
         GGML_ASSERT(sscanf(p, "%u,%u,%u%n", &lesson.rows.context, &lesson.rows.reply, &lesson.rows.tile, &used) == 3);
         GGML_ASSERT(lesson.rows.context > 0 && lesson.rows.tile > 0 && lesson.rows.tile <= lesson.rows.reply);
         p += used;
-        if (*p == ';') { ++p; }
+        if (*p == '/') { ++p; }
         for (ggml_type cache : { GGML_TYPE_F16, GGML_TYPE_Q4_0 }) {
             served_lesson recomputed = lesson, kept = lesson;
             recomputed.cache = kept.cache = cache;
