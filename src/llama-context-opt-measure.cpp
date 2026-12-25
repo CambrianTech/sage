@@ -36,7 +36,10 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         return false;
     }
     synchronize();
-    auto mctx = memory->init_full_single_stream(lesson_rows);
+    // Every tile but the last attends to a window shorter than what her cache holds, through a copy of its mask trimmed
+    // to it. A lesson of whole cache steps has none in its last tile, so it is planned with the row that makes one.
+    const bool earlier_tiles = phases == opt_measure_phase::tile && tile_rows < reply_rows;
+    auto mctx = memory->init_full_single_stream(lesson_rows + (earlier_tiles ? 1 : 0));
     if (!mctx || llama_memory_status_is_fail(mctx->get_status())) {
         opt_failure = "cannot describe the served memory for learning preflight";
         return false;
