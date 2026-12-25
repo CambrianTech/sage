@@ -343,6 +343,63 @@ static arm_result run_arm(const common_params & params, llama_model * model, arm
     return r;
 }
 
+// Every mind of a step filling her last cell at once, and every mind's first token at once: the two ends where a step
+// has the fewest cells to give an indexer's padded pools. What this catches: the padding asking for a cell when every
+// new cell ends a pool and every stream is full (Codex on sage #219: four minds at the last cell of a pool of four
+// aborted), or when no stream holds more than one. Each mind's logits stay those of her tokens decoded alone.
+static void fill_together(const common_params & params, llama_model * model) {
+    static constexpr int N = 4;
+    static constexpr int CELLS = 256;
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    std::vector<std::vector<float>> first[2];
+    std::vector<std::vector<float>> last[2];
+    for (int together = 0; together < 2; ++together) {
+        auto cparams = common_context_params_to_llama(params);
+        cparams.n_seq_max       = N;
+        cparams.n_ctx           = N * CELLS;
+        cparams.n_batch         = 1024;
+        cparams.n_ubatch        = 1024;
+        cparams.kv_unified      = false;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        llama_context * ctx = llama_init_from_model(model, cparams);
+        require(ctx != nullptr, "a context");
+        common_batch batch(ctx);
+        // each mind's tokens [from, to), her last one's logits kept; one decode for all of them, or one each
+        auto step = [&](int from, int to, std::vector<std::vector<float>> & out) {
+            for (int d = 0; d < (together ? 1 : N); ++d) {
+                batch.clear();
+                for (int m = together ? 0 : d; m < (together ? N : d + 1); ++m) {
+                    for (int i = from; i < to; ++i) {
+                        batch.add((llama_token) (1 + ((int64_t) i * 7919 + (int64_t) (m + 1) * 104729) % (n_vocab - 1)), i, m, i + 1 == to);
+                    }
+                }
+                require(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "minds fill their windows");
+                for (int m = 0; m < (together ? N : 1); ++m) {
+                    const float * l = llama_get_logits_ith(ctx, (m + 1) * (to - from) - 1);
+                    out.emplace_back(l, l + n_vocab);
+                }
+            }
+        };
+        std::vector<std::vector<float>> middle;
+        step(0, 1, first[together]);
+        step(1, CELLS - 1, middle);
+        step(CELLS - 1, CELLS, last[together]);
+        llama_free(ctx);
+    }
+    for (const auto * at : { &first, &last }) {
+        float worst   = 0.0f;
+        float nearest = INFINITY;
+        for (int m = 0; m < N; ++m) {
+            worst = std::max(worst, max_diff((*at)[0][m], (*at)[1][m]));
+            for (int o = m + 1; o < N; ++o) {
+                nearest = std::min(nearest, max_diff((*at)[0][m], (*at)[0][o]));
+            }
+        }
+        fprintf(stderr, "step-view: %s together: %g from alone, two minds' nearest %g\n", at == &first ? "first cells" : "last cells", worst, nearest);
+        require(worst * 10.0f < nearest, "a mind's first and last cells beside others are her own");
+    }
+}
+
 int main(int argc, char ** argv) {
     common_params params;
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
@@ -353,6 +410,8 @@ int main(int argc, char ** argv) {
     require(model != nullptr, "a model (-m)");
     llama_adapter_lora * gene_a = fresh_adapter::make(model, params.model.path, 42, "step-view");
     llama_adapter_lora * gene_b = fresh_adapter::make(model, params.model.path, 7, "step-view");
+
+    fill_together(params, model);
 
     const arm_result alone    = run_arm(params, model, arm::alone, gene_a, gene_b);
     const arm_result in_place = run_arm(params, model, arm::in_place, gene_a, gene_b);

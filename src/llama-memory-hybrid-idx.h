@@ -271,7 +271,7 @@ private:
     size_t i_cur = 0;
 
     // Continuum: the cells this ubatch's padded pools write, its own (llama-memory-hybrid-idx.cpp)
-    std::vector<int64_t> kpool_pad_cells(const llama_ubatch & ubatch, uint32_t n_pads) const;
+    void kpool_pad_cells(const llama_ubatch & ubatch, uint32_t n_pads, std::vector<int64_t> & pads) const;
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;
