@@ -493,7 +493,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx())) {
-    kpool_reserve();
+    kpool_reserve(0);
 }
 
 // Continuum fork: the one-stream full context the learning measure (llama-context-opt-measure.cpp) and the planner
@@ -512,16 +512,14 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
     // one stream: the reserved graph is the sparse one, as the full context's (see its constructor)
     ns_ubatch(mem->get_mem_idx() == nullptr ? std::vector<uint32_t>() : std::vector<uint32_t>{ 1 }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr : mem->get_mem_idx()->init_full_single_stream(rows)) {
-    kpool_reserve();
+    kpool_reserve(rows);
 }
 
-void llama_memory_hybrid_idx_context::kpool_reserve() {
+void llama_memory_hybrid_idx_context::kpool_reserve(uint32_t rows) {
     if (kpool_track()) {
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
-        const uint64_t n_pool_max = mem->kpool_count_max(); // Continuum (llama-persona-hybrid-idx.cpp)
-        GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
-        st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
+        st.n_pool_real = mem->kpool_count_planned(rows, st.n_pool_real); // Continuum (llama-persona-hybrid-idx.cpp)
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);

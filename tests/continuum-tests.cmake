@@ -92,7 +92,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-generate-deep-model PROPERTIES FIXTURES_SETUP generate-deep-model)
     llama_test(test-walk-exact NAME test-walk-exact-served LABEL main ARGS -m "${DEEP_MODEL_DIR}/qwen4exp-moe.gguf" -ngl 99)
     set_tests_properties(test-walk-exact-served PROPERTIES FIXTURES_REQUIRED generate-deep-model
-        ENVIRONMENT "WALK_SERVED_COST=1024,128,128$<SEMICOLON>2048,512,64")
+        ENVIRONMENT "WALK_SERVED_COST=1024,128,128$<SEMICOLON>8192,512,512$<SEMICOLON>8192,512,64")
     llama_build(test-graph-slots.cpp)
     # one decode serves minds wearing different adapters, each on her own rows (src/llama-adapter-seq.h): -m a model
     llama_build(test-seq-adapters.cpp)

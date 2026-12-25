@@ -113,6 +113,7 @@ public:
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
     // the most pools the indexer cache can hold at once, over every sequence (llama-persona-hybrid-idx.cpp)
     uint32_t kpool_count_max() const;
+    uint32_t kpool_count_planned(uint32_t rows, uint32_t held) const; // Continuum: the pools a planned graph scores (llama-persona-hybrid-idx.cpp)
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
@@ -245,7 +246,7 @@ public:
 
 private:
     // a full-cache context's k-pool state: every pool the cache can hold is new, so the graph reserves the worst case
-    void kpool_reserve();
+    void kpool_reserve(uint32_t rows); // rows: the one sequence planned for, 0 for the whole cache
 
     llama_memory_hybrid_idx * mem = nullptr;
 

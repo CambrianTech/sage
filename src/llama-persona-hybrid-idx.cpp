@@ -177,3 +177,11 @@ uint32_t llama_memory_hybrid_idx::kpool_count_max() const {
     GGML_ASSERT(max <= UINT32_MAX - 64);
     return (uint32_t) max;
 }
+
+// The pools a planned graph scores. A lesson's (rows > 0) are its own sequence's: `rows` rows hold rows/kpool whole
+// pools, whatever the other minds hold. Counted over the cache it was priced for 256 pools before its context was read
+// and stepped with 2,240 (the M5, 2026-12-25: asked 102.4 MiB of 87.5 quoted, test-walk-exact-served), and it would be
+// priced for every mind's pools on a deep cache. The whole cache's are what it holds now or may hold.
+uint32_t llama_memory_hybrid_idx::kpool_count_planned(uint32_t rows, uint32_t held) const {
+    return rows > 0 ? rows / get_kpool() : std::max(held, kpool_count_max());
+}
