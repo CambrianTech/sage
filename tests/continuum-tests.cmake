@@ -2,6 +2,15 @@
 # host memory? `follows`, `stale` or `unsupported`; a switch between minds is zero bytes only where it follows.
 # Model-free (paged tensors, docs/continuum/ENHANCEMENTS.md): rows gathered through a page table whose page lives in
 # another buffer, byte-identical, and a swap is one entry
+# Model-free and Metal-free: the residency counts under the test's own clock (a request stuck inside the kernel is
+# counted with its age whatever returns after it; the keep-alive's count follows its list)
+add_executable(test-metal-residency-counts test-metal-residency-counts.cpp
+               ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal/ggml-metal-residency-counts.cpp)
+target_include_directories(test-metal-residency-counts PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include)
+target_compile_features(test-metal-residency-counts PRIVATE cxx_std_17)
+add_test(NAME test-metal-residency-counts COMMAND test-metal-residency-counts)
+set_tests_properties(test-metal-residency-counts PROPERTIES LABELS "main")
+
 add_executable(test-paged-tensor test-paged-tensor.cpp)
 target_link_libraries(test-paged-tensor PRIVATE ggml)
 add_test(NAME test-paged-tensor COMMAND test-paged-tensor)

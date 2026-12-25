@@ -14,8 +14,10 @@
 #import "ggml-metal-residency.h"
 
 #import "ggml-impl.h"
+#import "ggml-metal.h"
 
 #import <objc/runtime.h>
+#import <time.h>
 
 #if defined(__MAC_15_0) || defined(__IPHONE_18_0) || defined(__TVOS_18_0) || defined(__VISIONOS_2_0)
 static char held_key; // the queue's held set, by association: the queue owns it and releases it with itself
@@ -74,4 +76,21 @@ void ggml_metal_queue_hold(id<MTLCommandQueue> queue, void * rset, bool hold) {
     (void) rset;
     (void) hold;
 #endif
+}
+
+// the one clock the counts are read at: a request's start, its return and a reader's "now"
+static uint64_t residency_now(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+void ggml_metal_residency_request_began(struct ggml_metal_residency_request * request) {
+    ggml_metal_residency_counts_began(request, residency_now());
+}
+
+void ggml_metal_residency_request_returned(struct ggml_metal_residency_request * request, size_t bytes) {
+    ggml_metal_residency_counts_returned(request, residency_now(), bytes);
+}
+
+struct ggml_metal_residency_counts ggml_backend_metal_residency_counts(void) {
+    return ggml_metal_residency_counts_read(residency_now());
 }
