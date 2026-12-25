@@ -47,12 +47,41 @@ void llama_context::opt_reply_returned(llama_seq_id seq, uint64_t persona, uint6
     opt_reply->away = {};
 }
 
-// A step while its mind is away has no sequence to decode into: said, and the reply stays open for her return.
+// A step while its mind is away has no sequence to decode into: said by its own status (LLAMA_OPT_LEARN_AWAY), and the
+// reply stays open for her return. FAILED keeps its one meaning, a reply that has ended.
 bool llama_context::opt_reply_is_away() {
     if (!opt_reply || !opt_reply->away.gone) {
         return false;
     }
     opt_failure = "llama_opt_learn_step: the reply's mind is saved out: bind her before her next tile";
     LLAMA_LOG_ERROR("%s\n", opt_failure.c_str());
+    return true;
+}
+
+// A drain while she is away ends the reply here. A drained reply only restores her served tail, and there is no
+// sequence to restore: her owner empties what she holds past her served prefix, or re-prefills it, when it binds her
+// again. What ends is everything the context kept for the reply: the gradient its tiles accumulated (never applied;
+// moments and committed updates stay), the tiles, the pin's span, and the optimizer's custody, so the next lesson on
+// this context begins. A graph that already ran update nodes cannot be finished without her sequence: its effects are
+// uncertain and its shadow is quarantined, as for any graph that fails.
+bool llama_context::opt_reply_drained_away() {
+    if (!opt_reply || !opt_reply->away.gone) {
+        return false;
+    }
+    synchronize();
+    if (opt_reply->graph_preparing) {
+        ggml_opt_alloc_cancel(opt_ctx);
+    } else if (opt_reply->graph_meta) {
+        opt_failure = "a reply was drained while its mind was saved out, mid-graph; parameter effects uncertain; shadow quarantined";
+        LLAMA_LOG_ERROR("%s\n", opt_failure.c_str());
+        opt_shadow_quarantine();
+    }
+    if (!opt_reply->restoring) {
+        ggml_opt_reset(opt_ctx, false);
+    }
+    cparams.training    = false;
+    cparams.walk_active = false;
+    opt_reply.reset();
+    clear_pin();
     return true;
 }

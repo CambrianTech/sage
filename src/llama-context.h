@@ -360,6 +360,8 @@ struct llama_context {
     void opt_reply_left(llama_seq_id seq, uint64_t persona, uint64_t epoch);
     void opt_reply_returned(llama_seq_id seq, uint64_t persona, uint64_t epoch);
     bool opt_reply_is_away();
+    bool opt_reply_drained_away(); // a drain while she is away ends the reply there
+    void opt_shadow_quarantine();  // a graph whose parameter effects are uncertain: its shadow serves and learns no more
     void opt_reply_walk_seq(llama_seq_id seq); // the tiled walk's sequence (llama-context-learn-tiles.cpp, where opt_tiles is whole)
     struct opt_live_reply {
         llama_seq_id seq;
