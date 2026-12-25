@@ -387,11 +387,19 @@ static void fill_together(const common_params & params, llama_model * model) {
         llama_free(ctx);
     }
     for (const auto * at : { &first, &last }) {
-        const float hers    = max_diff((*at)[0][0], (*at)[1][0]);
-        const float another = max_diff((*at)[0][1], (*at)[1][1]);
-        fprintf(stderr, "step-view: %s together: %g beside others' contents, another mind there %g\n", at == &first ? "first cells" : "last cells", hers, another);
+        for (const auto & run : *at) {
+            require(run.size() == N, "every mind's logits were read");
+            for (const auto & logits : run) {
+                require(logits.size() == (size_t) n_vocab, "a mind's logits are the vocabulary's width");
+                require(std::all_of(logits.begin(), logits.end(), [](float l) { return std::isfinite(l); }), "a mind's logits are finite");
+            }
+        }
+        const auto & one     = (*at)[0][0];
+        const auto & two     = (*at)[1][0];
+        const float  another = max_diff((*at)[0][1], (*at)[1][1]);
+        fprintf(stderr, "step-view: %s together: %g beside others' contents, another mind there %g\n", at == &first ? "first cells" : "last cells", max_diff(one, two), another);
         require(another > 0.0f, "the minds beside her differ between the runs");
-        require(hers == 0.0f, "a mind's logits do not depend on who is beside her");
+        require(std::memcmp(one.data(), two.data(), one.size() * sizeof(float)) == 0, "a mind's logits are the same bytes whoever is beside her");
     }
 }
 
