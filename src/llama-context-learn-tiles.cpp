@@ -356,3 +356,10 @@ bool llama_opt_learn_windows(llama_context * ctx, const uint32_t * ends, uint32_
 }
 
 llama_opt_learn_unit llama_opt_learn_last_unit(const llama_context * ctx) { return ctx ? ctx->opt_last_unit : llama_opt_learn_unit{0, 0}; }
+
+// The tiled walk's sequence follows the reply's (llama-context-learn-park.cpp).
+void llama_context::opt_reply_walk_seq(llama_seq_id seq) {
+    if (opt_reply && opt_reply->tiles) {
+        opt_reply->tiles->walk.seq = seq;
+    }
+}

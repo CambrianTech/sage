@@ -350,6 +350,17 @@ struct llama_context {
 
     struct opt_tiles; // a live reply learning in tiles through the exact walk (llama-context-learn-tiles.cpp)
     struct opt_tiles_free { void operator()(opt_tiles * tiles) const; };
+    // Continuum (llama-context-learn-park.cpp): a reply open between two tiles leaves the context with its mind's
+    // blocks and returns on whichever sequence she is bound to next.
+    struct opt_reply_away {
+        bool         gone   = false;
+        bool         pinned = false; // her lived routing was pinned on the sequence she left
+        uint64_t     persona = 0, epoch = 0;
+    };
+    void opt_reply_left(llama_seq_id seq, uint64_t persona, uint64_t epoch);
+    void opt_reply_returned(llama_seq_id seq, uint64_t persona, uint64_t epoch);
+    bool opt_reply_is_away();
+    void opt_reply_walk_seq(llama_seq_id seq); // the tiled walk's sequence (llama-context-learn-tiles.cpp, where opt_tiles is whole)
     struct opt_live_reply {
         llama_seq_id seq;
         llama_pos prefix;
@@ -377,6 +388,7 @@ struct llama_context {
         bool drain_graph = false;
         bool restoring = false;
         std::unique_ptr<opt_tiles, opt_tiles_free> tiles; // set: the reply learns in tiles, one per step
+        opt_reply_away away; // Continuum: where the reply is while its mind is saved out (llama-context-learn-park.cpp)
         std::string failure;
         ~opt_live_reply() { if (batch.token) { llama_batch_free_impl(batch); } }
     };
