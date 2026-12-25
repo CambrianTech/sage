@@ -1754,6 +1754,32 @@ class peg_test_builder {
         test_peg_parser(tester_.tmpls_.get(), tester_.specials_, [this](peg_test_case & t) { t = tc_; },
                         tester_.detailed_debug_);
     }
+
+    // Continuum (common/chat-required-call.h): the grammar of this case constrains it from the first token,
+    // accepts the input up to `text` and refuses the token that starts it
+    void refused_at(const std::string & text) {
+        if (tc_.params.messages.empty()) {
+            tc_.params.messages = { message_user };
+        }
+        common_chat_session    session(tester_.tmpls_.get(), nullptr, tc_.params, common_chat_session_params());
+        common_params_sampling sampling;
+        session.apply_sampling(sampling);
+        if (session.grammar().empty() || sampling.grammar_lazy) {
+            throw std::runtime_error("expected a grammar that constrains from the first token");
+        }
+        const auto at = tc_.input.find(text);
+        if (at == std::string::npos) {
+            throw std::runtime_error("the input does not hold: " + text);
+        }
+        const std::string accepted = sampling.generation_prompt + tc_.input.substr(0, at);
+        const auto        grammar  = build_grammar(session.grammar());
+        const auto        tokens   = fake_tokenize(tester_.specials_, sampling.generation_prompt + tc_.input);
+        const auto        result   = match_string_detailed(tokens, grammar.get());
+        if (result.success || result.incomplete || result.matched_prefix != accepted) {
+            throw std::runtime_error("expected the grammar to refuse the input at: " + text +
+                                     "\n>>> Input: " + tc_.input + "\n>>> Matched prefix: " + result.matched_prefix);
+        }
+    }
 };
 
 peg_test_builder peg_tester::test(const std::string & input) {
@@ -2840,6 +2866,28 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
             .run();
 
+        // A required call admits no prose before it (common/chat-required-call.h): the call alone
+        tst.test(
+               "</think>\n\n"
+               "<tool_call>\n"
+               "<function=run_in_terminal>\n"
+               "<parameter=command>\n"
+               "pwd\n"
+               "</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({
+                run_in_terminal_tool
+        })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .expect_tool_calls({
+                { "run_in_terminal", R"({"command": "pwd"})", {} },
+            })
+            .run();
+
+        // and prose there is refused at its first token, where free text had no bound before the call
         tst.test(
                "</think>\n\n"
                "Let me inspect the current directory.\n"
@@ -2856,11 +2904,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 run_in_terminal_tool
         })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
-            .expect_content("Let me inspect the current directory.")
-            .expect_tool_calls({
-                { "run_in_terminal", R"({"command": "pwd"})", {} },
-            })
-            .run();
+            .refused_at("Let me inspect");
 
         tst.test(
                "I should inspect the directory.\n"
@@ -2946,6 +2990,30 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 })
                 .run();
 
+            // A required call admits no prose before it (common/chat-required-call.h): her reasoning, then the call
+            tst.test(
+                   "I need to run a terminal command.\n"
+                   "</think>\n\n"
+                   "<tool_call>\n"
+                   "<function=run_in_terminal>\n"
+                   "<parameter=command>\n"
+                   "pwd\n"
+                   "</parameter>\n"
+                   "</function>\n"
+                   "</tool_call>")
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .enable_thinking(true)
+                .tools({
+                    manage_todo_list_tool, run_in_terminal_tool
+            })
+                .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+                .messages({ user_start, assistant_todos, tool_result, user_continue })
+                .expect_reasoning("I need to run a terminal command.")
+                .expect_tool_calls({
+                    { "run_in_terminal", R"({"command": "pwd"})", {} },
+                })
+                .run();
+
             tst.test(
                    "I need to run a terminal command.\n"
                    "</think>\n\n"
@@ -2964,12 +3032,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             })
                 .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
                 .messages({ user_start, assistant_todos, tool_result, user_continue })
-                .expect_reasoning("I need to run a terminal command.")
-                .expect_content("Let me inspect the current directory.")
-                .expect_tool_calls({
-                    { "run_in_terminal", R"({"command": "pwd"})", {} },
-                })
-                .run();
+                .refused_at("Let me inspect");
 
             tst.test(
                    "</think>\n\n"
