@@ -2627,6 +2627,9 @@ extern "C" {
     // tail. Already committed optimizer steps remain committed. Call only between steps.
     // Returns false when no reply is active; repeated drain requests are harmless.
     LLAMA_API bool llama_opt_learn_drain(struct llama_context * ctx);
+    // Continuum (llama-context-learn-park.cpp): whether a live reply is open on this context. A drain while the
+    // reply's mind is saved out ends it there, so the caller that drained asks rather than assumes.
+    LLAMA_API bool llama_opt_learn_open(const struct llama_context * ctx);
     // True only while a further gradient chunk remains; restoration never needs a new grant.
     LLAMA_API bool llama_opt_learn_needs_gradient(const struct llama_context * ctx);
 
