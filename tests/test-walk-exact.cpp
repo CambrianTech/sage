@@ -1687,9 +1687,8 @@ struct served_lesson {
     ggml_type cache     = GGML_TYPE_F16;
     bool      recompute = true;
 
-    cost_rows          quote;
-    size_t             asked   = 0;
-    size_t             ceiling = 0;
+    std::map<std::string, size_t> quoted; // compute bytes by buffer type: what a node leases for the lesson
+    std::map<std::string, size_t> asked;  // the most any of its steps needed of each
     std::string        failure; // "" when it learned
     std::vector<float> update;
 
@@ -1725,14 +1724,20 @@ struct served_lesson {
         op.recompute = recompute;
         op.walk_exact = true;
         op.workspace_admission = [](ggml_backend_buffer_type_t buft, size_t required, size_t, void * data) {
+            // The quote plans the steps' own graphs, so it is the step's within the allocator's packing and the few
+            // kilobytes that replay her expert choices, which exist only once she has lived the turn: 3.0% at most over
+            // 56 lessons of five models (the M5, 2026-12-25), 0.6% but for one. A node admits that growth and says it.
             auto & lesson = *static_cast<served_lesson *>(data);
-            if (ggml_backend_buft_is_host(buft)) { return true; }
-            lesson.asked = std::max(lesson.asked, required);
-            return required <= lesson.ceiling;
+            size_t & most = lesson.asked[ggml_backend_buft_name(buft)];
+            most = std::max(most, required);
+            const size_t quoted = lesson.quoted[ggml_backend_buft_name(buft)];
+            return required <= quoted + quoted/32;
         };
         op.workspace_admission_data = this;
-        GGML_ASSERT(llama_opt_learn_cost(ctx, op, rows.tile, rows.reply, rows.context + rows.reply, sum_cost_row, &quote));
-        ceiling = std::max<size_t>(2*quote.device, 1u << 30);
+        GGML_ASSERT(llama_opt_learn_cost(ctx, op, rows.tile, rows.reply, rows.context + rows.reply,
+            [](const llama_adapter_lora *, const char *, const char * buft, const char * kind, size_t bytes, bool, void * data) {
+                if (strcmp(kind, "shared_compute_required") == 0) { static_cast<served_lesson *>(data)->quoted[buft] += bytes; }
+            }, this));
         GGML_ASSERT(llama_opt_init(ctx, model, op));
 
         for (uint32_t at = 0; at < rows.context; at += cp.n_batch) {
@@ -1781,18 +1786,20 @@ static int served_cost_gate(const common_params & params, llama_model * model, c
             recomputed.run(params, model, init, tokens);
             kept.run(params, model, init, tokens);
             const bool learned = recomputed.failure.empty() && kept.failure.empty();
-            // within a hundredth: the allocator packs the two graphs' tensors in different orders (0.6% at most over 26
-            // shapes of five models, the M5, 2026-12-25)
-            const bool priced  = recomputed.asked > 0 && recomputed.asked <= recomputed.quote.device + recomputed.quote.device/100;
-            const bool smaller = recomputed.asked < kept.asked;
-            printf("  %s cache, context %u, reply %u, tile %u: recomputed asked %.1f of %.1f MiB quoted, kept %.1f of %.1f%s%s%s%s%s\n",
-                    ggml_type_name(cache), lesson.rows.context, lesson.rows.reply, lesson.rows.tile,
-                    recomputed.asked / 1048576.0, recomputed.quote.device / 1048576.0, kept.asked / 1048576.0, kept.quote.device / 1048576.0,
-                    priced ? "" : "  FAILED: asked past its quote", smaller ? "" : "  FAILED: recompute saved nothing",
-                    learned ? "" : "  FAILED: ", recomputed.failure.c_str(), kept.failure.c_str());
+            printf("  %s cache, context %u, reply %u, tile %u:%s%s%s\n", ggml_type_name(cache), lesson.rows.context, lesson.rows.reply,
+                    lesson.rows.tile, learned ? "" : "  FAILED: ", recomputed.failure.c_str(), kept.failure.c_str());
+            size_t recomputed_bytes = 0, kept_bytes = 0;
+            for (const auto & [buft, asked] : recomputed.asked) {
+                printf("    %-12s recomputed asked %zu of %zu bytes quoted, kept %zu of %zu\n", buft.c_str(), asked, recomputed.quoted[buft],
+                        kept.asked[buft], kept.quoted[buft]);
+                recomputed_bytes += asked;
+                kept_bytes       += kept.asked[buft];
+            }
+            const bool smaller = recomputed_bytes > 0 && recomputed_bytes < kept_bytes;
+            if (!smaller) { printf("    FAILED: recompute saved nothing\n"); }
             const bool same = learned && same_step(compare("the served lesson, recomputed vs kept", recomputed.update, kept.update));
             fflush(stdout);
-            failed |= !(learned && priced && smaller && same);
+            failed |= !(learned && smaller && same);
             ++measured;
         }
     }

@@ -57,7 +57,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
-    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override;
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
     bool has_pending_update() const override { return mem_attn->has_pending_update() || mem_recr->has_pending_update(); }
@@ -143,7 +143,10 @@ public:
     explicit llama_memory_hybrid_context(llama_memory_status status);
 
     // init full
-    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem, bool single_stream = false, uint32_t rows = 0);
+    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem);
+
+    // Continuum: one sequence's planned step (init_full_single_stream)
+    llama_memory_hybrid_context(llama_memory_hybrid * mem, const llama_planned_step & step);
 
     // init update
     explicit llama_memory_hybrid_context(

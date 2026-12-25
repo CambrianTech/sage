@@ -178,10 +178,15 @@ uint32_t llama_memory_hybrid_idx::kpool_count_max() const {
     return (uint32_t) max;
 }
 
-// The pools a planned graph scores. A lesson's (rows > 0) are its own sequence's: `rows` rows hold rows/kpool whole
-// pools, whatever the other minds hold. Counted over the cache it was priced for 256 pools before its context was read
-// and stepped with 2,240 (the M5, 2026-12-25: asked 102.4 MiB of 87.5 quoted, test-walk-exact-served), and it would be
-// priced for every mind's pools on a deep cache. The whole cache's are what it holds now or may hold.
-uint32_t llama_memory_hybrid_idx::kpool_count_planned(uint32_t rows, uint32_t held) const {
-    return rows > 0 ? rows / get_kpool() : std::max(held, kpool_count_max());
+// The pools a planned graph scores and writes. A step's are its own sequence's: the whole pools up to its last row, and
+// of those only the ones its rows touch are written, as a decoded step counts them (kpool_build_sizes). Counted over the
+// cache, a lesson was priced for 256 pools before its context was read and stepped with 2,240 (the M5, 2026-12-25, an
+// eight-layer Qwen4: 102.4 MiB asked of 87.5 quoted). No one step: every pool the cache holds or may hold, all written.
+llama_memory_hybrid_idx::kpool_plan llama_memory_hybrid_idx::kpool_planned(const llama_planned_step & step, uint32_t held) const {
+    if (step.held == 0) {
+        const uint32_t pools = std::max(held, kpool_count_max());
+        return { pools, pools };
+    }
+    const uint32_t pools = step.end / get_kpool();
+    return { pools, std::min(pools, step.rows / get_kpool() + 1) };
 }

@@ -57,7 +57,7 @@ public:
     llama_memory_context_ptr init_full() override;
     // Continuum fork: the one-stream full context the learning measure and planner reserve on, with the indexer's
     // context beside the attention's, as every qwen4exp graph reads it (llama-memory-hybrid-idx.cpp)
-    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override;
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -113,7 +113,9 @@ public:
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
     // the most pools the indexer cache can hold at once, over every sequence (llama-persona-hybrid-idx.cpp)
     uint32_t kpool_count_max() const;
-    uint32_t kpool_count_planned(uint32_t rows, uint32_t held) const; // Continuum: the pools a planned graph scores (llama-persona-hybrid-idx.cpp)
+    // Continuum: the pools a planned graph scores, and those it writes (llama-persona-hybrid-idx.cpp)
+    struct kpool_plan { uint32_t pools; uint32_t written; };
+    kpool_plan kpool_planned(const llama_planned_step & step, uint32_t held) const;
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
@@ -199,7 +201,7 @@ public:
     explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
 
     // used to create a one-stream full-cache context of `rows` cells (Continuum fork: the learning measure and planner)
-    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t rows);
+    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, const llama_planned_step & step);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
@@ -246,7 +248,7 @@ public:
 
 private:
     // a full-cache context's k-pool state: every pool the cache can hold is new, so the graph reserves the worst case
-    void kpool_reserve(uint32_t rows); // rows: the one sequence planned for, 0 for the whole cache
+    void kpool_reserve(const llama_planned_step & step);
 
     llama_memory_hybrid_idx * mem = nullptr;
 

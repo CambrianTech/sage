@@ -300,6 +300,8 @@ uint32_t llm_graph_n_kv_rows(const llama_cparams & cparams, const llama_kv_cache
 bool llm_graph_walk_listed(const llama_cparams & cparams);
 // Continuum: whether a graph node is a layer's output, the rows its next layer reads: what a recomputed backward keeps
 bool llm_graph_is_layer_output(const ggml_tensor * node);
+// how many of the model's layers have an output the recompute knows in this graph
+uint32_t llm_graph_layers_named(ggml_cgraph * graph, uint32_t n_layer);
 // whether this context CAN walk through a list: a shared cache whose flash attention reads row lists, forward and back
 bool llm_graph_pool_walks(const llama_cparams & cparams);
 

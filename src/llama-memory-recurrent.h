@@ -44,7 +44,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
-    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override { (void) rows; return init_full(); } // recurrent state has no rows to bound
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
     bool has_pending_update() const override { return false; }
@@ -249,6 +249,11 @@ public:
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem);
 
+    // Continuum: one sequence's planned step: its own state gathered, nobody else's and none zeroed
+    llama_memory_recurrent_context(
+            llama_memory_recurrent * mem,
+            const llama_planned_step & step);
+
     // used to create a batch processing context from a batch
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem,
@@ -307,4 +312,5 @@ private:
     //
 
     const bool is_full = false;
+    const bool planned = false; // Continuum: a planned step has shapes and no batch
 };

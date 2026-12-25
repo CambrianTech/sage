@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <vector>
 
@@ -62,6 +64,18 @@ void llm_graph_input_training_rows::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_is_layer_output(const ggml_tensor * node) {
     const auto named = [&](const char * name) { return strncmp(ggml_get_name(node), name, strlen(name)) == 0; };
     return named("l_out") || named("l_last");
+}
+
+uint32_t llm_graph_layers_named(ggml_cgraph * graph, uint32_t n_layer) {
+    std::vector<bool> named(n_layer, false);
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const ggml_tensor * node = ggml_graph_node(graph, i);
+        const char * layer = llm_graph_is_layer_output(node) ? strrchr(node->name, '-') : nullptr;
+        if (layer != nullptr && (uint32_t) atoi(layer + 1) < n_layer) {
+            named[atoi(layer + 1)] = true;
+        }
+    }
+    return (uint32_t) std::count(named.begin(), named.end(), true);
 }
 
 bool llm_graph_context::uses_flash_attn(ggml_tensor * bias, ggml_tensor * bias_idxs, ggml_tensor * sinks, ggml_tensor * v_mla) const {

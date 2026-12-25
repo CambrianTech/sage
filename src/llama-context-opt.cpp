@@ -1207,7 +1207,7 @@ bool llama_context::opt_prepare_restore(const llama_batch & retained) {
     }
     // Use the same full-capacity single-stream planning view as admission. Never apply, decode, or
     // graph_reserve here: allocation does not insert cache cells or execute a retained sample.
-    auto planning = memory ? memory->init_full_single_stream(0) : llama_memory_context_ptr{};
+    auto planning = memory ? memory->init_full_single_stream({}) : llama_memory_context_ptr{};
     if (memory && (!planning || llama_memory_status_is_fail(planning->get_status()))) {
         opt_fail("restore memory planning refused");
         return false;
