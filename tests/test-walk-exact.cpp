@@ -2431,7 +2431,8 @@ int main(int argc, char ** argv) {
                 // is refused. The drain ends it there, nothing applied; she never returns; a second lesson learns.
                 if (getenv("WALK_LIVE_PARK_CANCEL")) {
                     const std::vector<float> before_cancel = adapter_params(adapter);
-                    GGML_ASSERT(llama_opt_learn_drain(ctx) && !ctx->opt_reply && "a drain while she is away ends the reply");
+                    GGML_ASSERT(llama_opt_learn_open(ctx) && "the reply is open while she is away");
+                    GGML_ASSERT(llama_opt_learn_drain(ctx) && !llama_opt_learn_open(ctx) && "a drain while she is away ends the reply, and says so");
                     GGML_ASSERT(adapter_params(adapter) == before_cancel && "a cancelled walk applied nothing");
                     cancelled_away = true;
                     break;
