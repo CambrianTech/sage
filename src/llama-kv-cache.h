@@ -438,7 +438,7 @@ private:
     llama_memory_bufs ctxs_bufs;
     std::vector<llama_persona_memory> persona_own;        // per layer K then V: the stream's own memory, before its first view
     std::vector<llama_kv_storage *> persona_viewed; // per stream: the mind's storage it views now, or nullptr
-    struct persona_scratch_free { void operator()(void * memory) const; };
+    struct persona_scratch_free { size_t bytes = 0; void operator()(void * memory) const; }; // unmaps the `bytes` mapped
     struct {
         bool                                 planned = false; // decided before the roots are allocated (persona_pages_plan)
         std::vector<ggml_context_ptr>        ctxs;
@@ -451,7 +451,8 @@ private:
         uint32_t                             reached  = 0; // the widest n_kv a step has needed
         ggml_backend_buffer_ptr              zero;         // the page a bound mind's unreached pages read: zeros
         // per stream: what it views while no mind is bound (a request no mind owns, a warmup), storage like hers over
-        // anonymous memory, reached a page at a time; it takes only the pages its rows reach
+        // anonymous memory the OS maps (zero where no row was written), reached a page at a time; it takes only the
+        // pages its rows reach
         std::vector<std::unique_ptr<void, persona_scratch_free>> scratch_memory;
         std::vector<llama_kv_storage>        scratch;
     } persona_pages;
