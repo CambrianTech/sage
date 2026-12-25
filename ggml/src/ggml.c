@@ -2193,6 +2193,8 @@ struct ggml_tensor * ggml_add_id(
 
 // ggml_acc
 
+#define GGML_ACC_OFFSET_LIMIT (1u << 30)
+
 static struct ggml_tensor * ggml_acc_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
@@ -2209,7 +2211,7 @@ static struct ggml_tensor * ggml_acc_impl(
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
 
-    GGML_ASSERT(offset < (size_t)(1 << 30));
+    GGML_ASSERT(offset < GGML_ACC_OFFSET_LIMIT);
     int32_t params[] = { nb1, nb2, nb3, offset, inplace ? 1 : 0 };
     ggml_set_op_params(result, params, sizeof(params));
 
@@ -7599,6 +7601,47 @@ static bool ggml_backward_reaches_src(const struct ggml_tensor * node, int j) {
 
 // Returns NULL, or why the gradients it formed break the backward's contract (each source that
 // needs a gradient receives one of its own shape): the graph is then refused, never computed.
+// VIEW gradients are F32, even for packed sources. Share the representability
+// check between graph admission and expansion, before any narrowing to ACC.
+struct ggml_view_gradient {
+    size_t offset, nb1, nb2, nb3;
+    bool rows, acc;
+    int before, after;
+};
+
+static const char * ggml_plan_view_gradient(const struct ggml_tensor * view, struct ggml_view_gradient * plan) {
+    const struct ggml_tensor * src = view->src[0];
+    const size_t block = ggml_type_size(src->type);
+    const size_t scale = sizeof(float) * ggml_blck_size(src->type);
+    size_t offset;
+    memcpy(&offset, view->op_params, sizeof(offset));
+    size_t * fields[] = { &plan->offset, &plan->nb1, &plan->nb2, &plan->nb3 };
+    for (int i = 0; i < 4; ++i) {
+        const size_t bytes = i == 0 ? offset : view->nb[i];
+        if (bytes % block || bytes / block > SIZE_MAX / scale) {
+            return "view gradient cannot address whole blocks";
+        }
+        *fields[i] = (bytes / block) * scale;
+    }
+    plan->acc = plan->offset < GGML_ACC_OFFSET_LIMIT && plan->nb1 <= INT32_MAX &&
+                plan->nb2 <= INT32_MAX && plan->nb3 <= INT32_MAX;
+    plan->rows = false;
+    // Padding full rows writes a first gradient once, without a full zero
+    // tensor. Row coordinates also cover views beyond ACC's byte limit.
+    if (ggml_is_matrix(src) && ggml_is_matrix(view) && ggml_is_contiguous(src) &&
+            ggml_is_contiguous(view) && src->ne[0] == view->ne[0] && src->ne[0] <= INT32_MAX &&
+            src->ne[1] <= INT32_MAX && src->nb[1] && offset % src->nb[1] == 0) {
+        const size_t first = offset / src->nb[1];
+        if (first > (size_t) src->ne[1] || view->ne[1] > src->ne[1] - (int64_t) first) {
+            return "view gradient rows outside source";
+        }
+        plan->rows = true;
+        plan->before = (int) first;
+        plan->after = (int) (src->ne[1] - first - view->ne[1]);
+    }
+    return plan->rows || plan->acc ? NULL : "strided view gradient exceeds ACC parameters";
+}
+
 static const char * ggml_compute_backward(
         struct ggml_context * ctx, struct ggml_cgraph * cgraph, int i, const bool * grads_needed) {
     struct ggml_tensor * tensor = cgraph->nodes[i];
@@ -7890,29 +7933,17 @@ static const char * ggml_compute_backward(
         } break;
         case GGML_OP_VIEW: {
             if (src0_needs_grads) {
-                size_t offset;
-
-                memcpy(&offset, tensor->op_params, sizeof(offset));
-
-                size_t nb1 = tensor->nb[1];
-                size_t nb2 = tensor->nb[2];
-                size_t nb3 = tensor->nb[3];
-
-                if (src0->type != GGML_TYPE_F32) {
-                    // The gradient is F32 even when the viewed source stores quantized blocks.
-                    size_t ng = sizeof(float) * ggml_blck_size(src0->type);
-                    size_t n0 = ggml_type_size(src0->type);
-                    GGML_ASSERT(offset % n0 == 0);
-                    GGML_ASSERT(nb1 % n0 == 0);
-                    GGML_ASSERT(nb2 % n0 == 0);
-                    GGML_ASSERT(nb3 % n0 == 0);
-                    offset = (offset / n0) * ng;
-                    nb1 = (nb1 / n0) * ng;
-                    nb2 = (nb2 / n0) * ng;
-                    nb3 = (nb3 / n0) * ng;
+                struct ggml_view_gradient layout;
+                const char * why = ggml_plan_view_gradient(tensor, &layout);
+                if (why) {
+                    return why;
                 }
-
-                ggml_acc_or_set(ctx, cgraph, isrc0, grad, nb1, nb2, nb3, offset);
+                if (layout.rows && (!layout.acc || !cgraph->grads[isrc0])) {
+                    ggml_add_or_set(ctx, cgraph, isrc0,
+                        ggml_pad_ext(ctx, grad, 0, 0, layout.before, layout.after, 0, 0, 0, 0));
+                } else {
+                    ggml_acc_or_set(ctx, cgraph, isrc0, grad, layout.nb1, layout.nb2, layout.nb3, layout.offset);
+                }
             }
         } break;
         case GGML_OP_PERMUTE: {
@@ -8499,6 +8530,15 @@ static struct ggml_tensor * ggml_backward_mark(const struct ggml_cgraph * cgraph
         }
         if (refused || (!flagged && !from_src)) {
             continue;
+        }
+        if (from_src && node->op == GGML_OP_VIEW) {
+            struct ggml_view_gradient layout;
+            const char * issue = ggml_plan_view_gradient(node, &layout);
+            if (issue) {
+                *why = issue;
+                refused = node;
+                break;
+            }
         }
         if (!ggml_node_has_backward(node)) {
             *why = "its op has no backward, or it is an in-place write";
