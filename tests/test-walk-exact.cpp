@@ -22,6 +22,7 @@
 #include "llama.h"
 #include "../src/llama-adapter.h"
 #include "../src/llama-context.h"
+#include "../src/llama-io.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-memory-recurrent.h"
@@ -2250,34 +2251,49 @@ int main(int argc, char ** argv) {
         // The indexer caches one pooled key per complete block, in the row of the block's last cell. The other rows' slots
         // are spare: a step pads its list of blocks by writing there (kpool_pad_cells), and whether it padded depends on
         // how many blocks it had to pool, so a restored sequence (which re-pools every block) and one that never left hold
-        // different spare bytes and the same cache. Poisoned here before a comparison, they are equal, and a step that ever
-        // read one would answer NaN.
-        auto poison_spare_slots = [&](llama_context * c, llama_seq_id sq) {
+        // different spare bytes and the same cache. Poisoned in the state just read they are equal, and a sequence restored
+        // from that state answers NaN the day a step reads one. Only these bytes are written: the cache's own memory may be
+        // reserved address space whose pages no host write may touch.
+        auto poison_spare_slots = [&](llama_context * c, llama_seq_id sq, std::vector<uint8_t> & st) {
             const auto * hyb = dynamic_cast<const llama_memory_hybrid_idx *>(llama_get_memory(c));
             const auto * idx = hyb ? hyb->get_mem_idx() : nullptr;
             const uint32_t kpool = idx ? hyb->get_kpool() : 0;
             if (kpool == 0) { return; }
-            llama_synchronize(c);
             const auto & cells = idx->get_cells(sq);
             std::vector<std::pair<llama_pos, uint32_t>> held;
             for (uint32_t i = 0; i < idx->get_size(); ++i) {
                 if (cells.seq_has(i, sq)) { held.emplace_back(cells.pos_get(i), i); }
             }
             std::sort(held.begin(), held.end());
-            const size_t strm = idx->get_n_stream() == 1 ? 0 : idx->seq_stream(sq);
-            for (const uint32_t il : idx->get_layer_ids()) {
-                ggml_tensor * k = idx->get_k_storage((int32_t) il);
-                for (size_t r = 0; r < held.size(); ++r) {
-                    if (r % kpool == kpool - 1) { continue; } // a complete block's pooled key
-                    const size_t row = (strm * idx->get_size() + held[r].second) * k->nb[1];
-                    ggml_backend_tensor_memset(k, 0x7e, row + k->nb[1] / 2, k->nb[1] / 2); // f16 0x7e7e is a NaN
+            std::vector<bool> spare(idx->get_size(), false);
+            for (size_t r = 0; r < held.size(); ++r) { spare[held[r].second] = r % kpool != kpool - 1; }
+            // the indexer's section is the state's suffix ([TAG_HYBRID_IDX_STATE]): the same write, its rows' places kept
+            struct places : llama_io_write_i {
+                struct rows { size_t at, first, count, size; };
+                std::vector<rows> found;
+                size_t n = 0;
+                void write(const void *, size_t size) override { n += size; }
+                void write_tensor(ggml_tensor * t, size_t offset, size_t size) override {
+                    GGML_ASSERT(offset % t->nb[1] == 0 && size % t->nb[1] == 0);
+                    found.push_back({ n, offset / t->nb[1], size / t->nb[1], t->nb[1] });
+                    n += size;
+                }
+                size_t n_bytes() override { return n; }
+            } io;
+            idx->state_write(io, sq, 0);
+            GGML_ASSERT(io.n <= st.size() && (held.empty() || io.found.size() >= idx->get_layer_ids().size()));
+            const size_t base = st.size() - io.n;
+            for (const auto & rows : io.found) {
+                for (size_t i = 0; i < rows.count; ++i) {
+                    if (!spare[rows.first + i]) { continue; } // a complete block's pooled key
+                    memset(st.data() + base + rows.at + i * rows.size + rows.size / 2, 0x7e, rows.size / 2); // f16 0x7e7e is a NaN
                 }
             }
         };
         auto seq_state = [&](llama_context * c, llama_seq_id sq) {
-            poison_spare_slots(c, sq);
             std::vector<uint8_t> st(llama_state_seq_get_size(c, sq));
             GGML_ASSERT(llama_state_seq_get_data(c, st.data(), st.size(), sq) == st.size());
+            poison_spare_slots(c, sq, st);
             return st;
         };
         const llama_token * neighbour = tokens.data() + WINDOW + 1; // other text, beyond her window
