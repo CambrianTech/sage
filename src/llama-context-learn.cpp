@@ -157,6 +157,7 @@ llama_opt_learn_status llama_context::opt_learn_step() {
         opt_fail("no live reply is active");
         return LLAMA_OPT_LEARN_FAILED;
     }
+    if (opt_reply_is_away()) { return LLAMA_OPT_LEARN_FAILED; } // Continuum: llama-context-learn-park.cpp
     auto & s = *opt_reply;
     if (!opt_tiles_past_ubatch()) { return LLAMA_OPT_LEARN_MORE; } // Continuum: a reply past one ubatch walks in tiles (llama-context-learn-tiles.cpp)
     if (s.graph_meta) {

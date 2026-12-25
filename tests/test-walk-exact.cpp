@@ -2514,6 +2514,7 @@ int main(int argc, char ** argv) {
         int yielded = 0;
         int parks = 0;
         llama_persona * parked = nullptr; // her lesson's sequence between two units (WALK_LIVE_PARK)
+        llama_seq_id parked_on = 0;       // the sequence she is bound to (WALK_LIVE_PARK_RESEAT moves her)
         int graph_neighbour_turns = 0;
         bool shifted_neighbour_pending = false;
         bool injected_graph_failure = false;
@@ -2548,12 +2549,19 @@ int main(int argc, char ** argv) {
             if (progress == LLAMA_OPT_LEARN_MORE && tiled && getenv("WALK_LIVE_PARK")) {
                 if (parked == nullptr) { parked = llama_persona_init(ctx, 0xA11CE, 1); }
                 GGML_ASSERT(parked != nullptr);
-                const int32_t out = llama_persona_save(ctx, 0, parked);
+                // WALK_LIVE_PARK_RESEAT. What this catches (the M5, 2026-12-25 19:22Z: a lesson's stream bound back with
+                // rebind=OtherSequence, its reply still naming the first; "inconsistent sequence positions", the seat
+                // quarantined): a reply that cannot follow its mind. She returns on the other sequence each time, and
+                // the mind that took the one she left stays there until she needs it again.
+                const llama_seq_id from = parked_on;
+                if (getenv("WALK_LIVE_PARK_RESEAT")) { parked_on = 1 - parked_on; }
+                const int32_t out = llama_persona_save(ctx, from, parked);
                 if (out != 0) { fprintf(stderr, "FAILED: her lesson could not be parked between tiles: %s\n", llama_persona_status_name(out)); }
                 GGML_ASSERT(out == 0);
-                decode_span(ctx, 0, neighbour, 0, 24); // another mind's step in the stream she left
-                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
-                const int32_t back = llama_persona_bind(ctx, 0, parked);
+                GGML_ASSERT(llama_opt_learn_step(ctx) == LLAMA_OPT_LEARN_FAILED && ctx->opt_reply && "a step while she is away is refused and the reply stays open");
+                decode_span(ctx, from, neighbour, 0, 24); // another mind's step in the stream she left
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), parked_on, -1, -1));
+                const int32_t back = llama_persona_bind(ctx, parked_on, parked);
                 if (back != 0) { fprintf(stderr, "FAILED: her lesson could not return between tiles: %s\n", llama_persona_status_name(back)); }
                 GGML_ASSERT(back == 0);
                 llama_persona_settle(parked);
@@ -2631,6 +2639,13 @@ int main(int argc, char ** argv) {
             }
         } while (progress == LLAMA_OPT_LEARN_MORE);
         if (tiled_units > 0) { printf("  tiled units: %u, %u rows decoded, at most %u in one\n", tiled_units, tiled_decoded, tiled_most); }
+        if (parked_on != 0) { // the checks below read her on sequence 0: she moves home, as any mind does
+            GGML_ASSERT(llama_persona_save(ctx, parked_on, parked) == 0);
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+            GGML_ASSERT(llama_persona_bind(ctx, 0, parked) == 0);
+            llama_persona_settle(parked);
+            parked_on = 0;
+        }
         if (getenv("WALK_LIVE_PARK")) {
             printf("  parked between units: %d times\n", parks);
             GGML_ASSERT(parks > 1 && "WALK_LIVE_PARK asks for a tiled walk (WALK_LIVE_TILES)");
