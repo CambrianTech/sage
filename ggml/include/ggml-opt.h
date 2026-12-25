@@ -133,12 +133,13 @@ extern "C" {
         // only GGML_OPT_OPTIMIZER_TYPE_ADAMW needs m, v momenta per parameter tensor
         enum ggml_opt_optimizer_type optimizer;
 
-        // Recompute instead of keep (gradient checkpointing): forward nodes whose name starts
-        // with this prefix are kept for the backward pass, and every other forward intermediate
-        // the backward pass reads is recomputed from the nearest of them, just before it is
-        // needed. NULL = keep everything (the default). One layer's intermediates are then
-        // alive at a time instead of every layer's, for about one extra forward pass.
-        const char * checkpoint_prefix;
+        // Recompute instead of keep (gradient checkpointing): the forward nodes this says yes to
+        // are kept for the backward pass, and every other forward intermediate the backward pass
+        // reads is recomputed from the nearest of them, just before it is needed. NULL = keep
+        // everything (the default). One layer's intermediates are then alive at a time instead of
+        // every layer's, for about one extra forward pass. A graph with no such node is refused:
+        // recomputed from its inputs it would hold every layer at once, the cost this exists to avoid.
+        bool (*checkpoint)(const struct ggml_tensor * node);
     };
 
     // get parameters for an optimization context with defaults set where possible
@@ -281,7 +282,7 @@ extern "C" {
     // head: logits = W x, with its adapters and scales; MUL_MAT, MUL, ADD and SCALE nodes): that
     // head is taken out of gf and computed for `rows` rows of hidden at a time, and the loss is
     // the mean over every row (GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_TARGETS only). Under recompute
-    // (checkpoint_prefix) only one slice's outputs and their gradient exist at a time, never the
+    // (checkpoint) only one slice's outputs and their gradient exist at a time, never the
     // [n_outputs x rows] tensor and its gradient. A head with any other node is not sliced.
     // Returns the number of slices (1: not sliced; accuracy is reported only then).
     GGML_API int ggml_opt_prepare_alloc_head(

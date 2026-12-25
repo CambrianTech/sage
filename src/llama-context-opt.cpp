@@ -115,8 +115,7 @@ ggml_opt_params llama_context::opt_params_for(llama_opt_params lopt_params) {
     ggml_opt_params opt_params = ggml_opt_default_params(sched.get(), GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_TARGETS);
     opt_params.opt_period      = std::min(n_batch(), opt_n_ctx_train) / std::min(n_ubatch(), opt_n_ctx_train);
     opt_params.get_opt_pars    = lopt_params.get_opt_pars;
-    // per-layer recompute: the layer outputs are the checkpoints (llm_graph names them l_out-N)
-    opt_params.checkpoint_prefix = lopt_params.recompute ? "l_out" : nullptr;
+    opt_params.checkpoint      = lopt_params.recompute ? llm_graph_is_layer_output : nullptr;
     opt_params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
     opt_params.optimizer       = lopt_params.optimizer_type;
     return opt_params;

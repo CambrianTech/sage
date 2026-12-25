@@ -56,6 +56,14 @@ void llm_graph_input_training_rows::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+// The models name it two ways: "l_out", and "l_last" where the layer hands on hyper-connected streams (qwen4exp,
+// deepseek4). Only "l_out" was known to the recompute, so Qwen4 trained with every layer's intermediates alive: 893 MiB
+// against 147 for a 128-row step of its 40-layer topology at toy width (the M5, 2026-12-25, test-walk-exact).
+bool llm_graph_is_layer_output(const ggml_tensor * node) {
+    const auto named = [&](const char * name) { return strncmp(ggml_get_name(node), name, strlen(name)) == 0; };
+    return named("l_out") || named("l_last");
+}
+
 bool llm_graph_context::uses_flash_attn(ggml_tensor * bias, ggml_tensor * bias_idxs, ggml_tensor * sinks, ggml_tensor * v_mla) const {
     const bool fa_back_ok = !cparams.training ||
         (hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap && bias == nullptr && sinks == nullptr && v_mla == nullptr);

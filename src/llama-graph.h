@@ -298,6 +298,8 @@ uint32_t llm_graph_n_kv_rows(const llama_cparams & cparams, const llama_kv_cache
 // Continuum (sage 84822e51): whether the walk attends through her kv_rows list, as serving does: a cache several minds
 // share (a pool), where her cells are not the cells [0, n_win), on devices whose backward reads a list (fa_back_rows)
 bool llm_graph_walk_listed(const llama_cparams & cparams);
+// Continuum: whether a graph node is a layer's output, the rows its next layer reads: what a recomputed backward keeps
+bool llm_graph_is_layer_output(const ggml_tensor * node);
 // whether this context CAN walk through a list: a shared cache whose flash attention reads row lists, forward and back
 bool llm_graph_pool_walks(const llama_cparams & cparams);
 

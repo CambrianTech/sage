@@ -84,6 +84,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # the exact walk trains on the window's whole gradient whatever the chunking: run on a pure-attention AND a
     # hybrid model (-m), on a GPU backend as well as the CPU (a hybrid passed on the CPU while Metal tore its state)
     llama_build(test-walk-exact.cpp)
+    # a lesson priced and stepped as it is served, on a Qwen4 of eight layers, four attending: what adds up across
+    # layers shows in no generated model of two (the M5, 2026-12-25: every layer's intermediates kept, 82.4 GB asked)
+    set(DEEP_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-deep")
+    file(MAKE_DIRECTORY "${DEEP_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-deep-model LABEL main ARGS -a qwen4exp -l 8 -o "${DEEP_MODEL_DIR}")
+    set_tests_properties(test-generate-deep-model PROPERTIES FIXTURES_SETUP generate-deep-model)
+    llama_test(test-walk-exact NAME test-walk-exact-served LABEL main ARGS -m "${DEEP_MODEL_DIR}/qwen4exp-moe.gguf" -ngl 99)
+    set_tests_properties(test-walk-exact-served PROPERTIES FIXTURES_REQUIRED generate-deep-model
+        ENVIRONMENT "WALK_SERVED_COST=1024,128,128$<SEMICOLON>2048,512,64")
     llama_build(test-graph-slots.cpp)
     # one decode serves minds wearing different adapters, each on her own rows (src/llama-adapter-seq.h): -m a model
     llama_build(test-seq-adapters.cpp)
