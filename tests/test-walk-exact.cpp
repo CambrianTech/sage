@@ -2577,6 +2577,18 @@ int main(int argc, char ** argv) {
             // reverse pops her cache back to its checkpoint before it replays: the position she ends at hides a replay.
             const bool tiled = ctx->opt_reply != nullptr && ctx->opt_reply->tiles != nullptr;
             progress = llama_opt_learn_step(ctx);
+            // what this catches: a tile's step that returns with its decode only submitted. The wait then lands on whoever
+            // is served next, a turn or her own bind, and the lesson's measured time reads low. The context counts tokens
+            // as evaluated when they land, so a synchronize that finds none left to land moves no count.
+            if (tiled) {
+                const auto evaluated = [&] { const auto perf = llama_perf_context(ctx); return perf.n_p_eval + perf.n_eval; };
+                const int32_t landed = evaluated();
+                llama_synchronize(ctx);
+                if (evaluated() != landed) {
+                    fprintf(stderr, "FAILED: a tiled step returned with %d tokens submitted and not landed\n", evaluated() - landed);
+                    ++failures;
+                }
+            }
             if (tiled && getenv("WALK_LIVE_TILE_ROWS")) {
                 const llama_opt_learn_unit unit = llama_opt_learn_last_unit(ctx);
                 ++tiled_units;
