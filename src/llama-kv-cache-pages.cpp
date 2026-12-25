@@ -23,10 +23,19 @@
 #include "llama-impl.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <map>
 #include <numeric> // std::gcd
 #include <stdexcept>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 // Paged wherever every layer's backend addresses a page table (a capability measured at construction: Metal today;
 // CUDA's half is Codex's, until which its streams move by copy or repoint as before), V is not transposed (a page holds
@@ -142,9 +151,9 @@ ggml_backend_buffer_t llama_kv_cache::persona_alloc(ggml_context_ptr ctx, ggml_b
 
 void llama_kv_cache::persona_scratch_free::operator()(void * memory) const {
 #if defined(_WIN32)
-    _aligned_free(memory);
+    VirtualFree(memory, 0, MEM_RELEASE);
 #else
-    std::free(memory);
+    munmap(memory, bytes);
 #endif
 }
 
@@ -209,7 +218,7 @@ void llama_kv_cache::persona_pages_init() {
     const size_t bytes = persona_storage_bytes();
     persona_pages.scratch.reserve(n_stream); // a viewed storage never moves
     for (uint32_t s = 0; s < n_stream; ++s) {
-        persona_pages.scratch_memory.emplace_back(persona_scratch_memory(bytes));
+        persona_pages.scratch_memory.emplace_back(persona_scratch_memory(bytes), persona_scratch_free { bytes });
         persona_pages.scratch.push_back(persona_scratch_storage(persona_pages.scratch_memory.back().get(), bytes));
     }
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -217,20 +226,25 @@ void llama_kv_cache::persona_pages_init() {
     }
 }
 
-// Anonymous memory for a scratch: the OS backs a page only when it is first touched, so the stream's window costs only
-// the pages its rows reach. Aligned for the device to wrap a page of it in place (Metal: 16 KiB pages).
+// Anonymous memory for a scratch, mapped from the OS and never taken from the allocator, because the stream needs two
+// things of it. It reads zero wherever no row was written: a step reads the rows beside its own under the attention
+// mask, and an allocator hands back a freed block with its bytes (macOS at every size from 14 to 117 MB, 2026-12-25), so
+// a NaN left there was a NaN in every output of the step (the M5, 2026-12-23..25: each gene signature of one bucket and
+// two of a mind's memories embedded as 1024 NaN). Upstream clears its cache "to avoid NaNs in the padding"; a paged
+// cache is never cleared whole, so its memory is zero from the start. And the OS backs a page only when it is first
+// touched, so the stream's window costs only the pages its rows reach. A mapping starts on a page and ends on one, which
+// is what the device wraps in place.
 void * llama_kv_cache::persona_scratch_memory(size_t bytes) {
-    constexpr size_t align = 65536;
-    void * memory = nullptr;
 #if defined(_WIN32)
-    memory = _aligned_malloc(bytes, align);
+    void * memory = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-    if (posix_memalign(&memory, align, bytes) != 0) {
+    void * memory = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (memory == MAP_FAILED) {
         memory = nullptr;
     }
 #endif
     if (memory == nullptr) {
-        throw std::runtime_error("failed to reserve a K/V stream's scratch");
+        throw std::runtime_error("failed to map a K/V stream's scratch");
     }
     return memory;
 }
