@@ -354,17 +354,37 @@ MTMD_API int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
 DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens),
            "use mtmd_encode_chunk() instead");
 
-// The caller owns the native frame lease. The writer borrows the graph's
-// normalized F32 [width,height,3,frames] tensor only during this call.
-// Finish the write or establish backend ordering before returning true.
-// Never retain the target or call back into this projector.
+// Continuum: pixels that are already on the device. `write` fills the projector's own input there and is called once,
+// inside the encode. The caller owns the frame's lease; the target is borrowed for the call: never keep it, never call
+// back into the projector, and finish the write (or order it on `backend`) before returning true.
 struct ggml_tensor;
 struct ggml_backend;
-typedef bool (*mtmd_frame_writer)(void * user, struct ggml_backend * backend,
-                                  struct ggml_tensor * target,
-                                  const float mean[3], const float stddev[3]);
-MTMD_API int32_t mtmd_encode_frame(mtmd_context * ctx, const mtmd_input_chunk * shape,
-                                    mtmd_frame_writer write, void * user);
+struct mtmd_frame_target {
+    struct ggml_backend * backend;
+    struct ggml_tensor *  input;  // normalized F32 [width, height, 3, frames]
+    const float *         mean;   // [3], and
+    const float *         stddev; // [3]: the normalization the projector was trained with
+};
+struct mtmd_frame {
+    bool (*write)(void * user, const struct mtmd_frame_target * target);
+    void * user;
+};
+
+enum mtmd_rows_status {
+    MTMD_ROWS_WRITTEN   = 0,
+    MTMD_ROWS_NO_IMAGE  = 1, // not an image chunk, or a chunk without pixels and no frame given for it
+    MTMD_ROWS_NO_FRAME  = 2, // this projector takes no frame of this shape
+    MTMD_ROWS_NO_ROOM   = 3, // the rows are another width, or [at, at + tokens) is not inside them
+    MTMD_ROWS_NO_DEVICE = 4, // the projector's device cannot write the rows' memory
+    MTMD_ROWS_FAILED    = 5, // the encode failed or `write` refused; the rows it was given hold nothing
+};
+
+// Continuum: encode one image chunk into device rows [at, at + tokens) (llama-device-rows.h). `frame` null: the chunk's
+// own pixels; else the frame, and the chunk is its shape alone. Returns once the device has written them, so a caller
+// that hands the rows on after this returns hands on whole rows; nothing is read back and no output is kept in `ctx`.
+MTMD_API enum mtmd_rows_status mtmd_encode_rows(mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                                const struct mtmd_frame * frame,
+                                                struct llama_device_rows * rows, int64_t at);
 
 // text chunk will be ignored silently, only media chunk will be encoded
 // the output is stored in ctx: do not call it from several threads at once

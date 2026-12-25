@@ -182,6 +182,7 @@ struct llama_batch_ext {
     std::vector<float> embd;
     std::vector<float> state;
     std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
+    llama_device_rows * device_rows = nullptr; // Continuum: whose rows embd_row numbers; null: ctx_other's (llama-device-rows.cpp)
 
     llama_batch_ext(llama_context * ctx);
 

@@ -2260,7 +2260,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     const bool has_embd_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].embd_row >= 0;
-    if (has_embd_row && !supports_embd_row()) {
+    if (has_embd_row && !(batch_inp.device_rows ? device_rows_readable(batch_inp) : supports_embd_row())) { // Continuum: rows of the caller's own
         LLAMA_LOG_ERROR("%s: this context cannot read embd rows (needs a DFlash/DSpark decoder and a layer input device buffer in ctx_other)\n", __func__);
         return -1;
     }
@@ -2441,7 +2441,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_tokens_prev  = 0;
 
     // ordering for the layer input device buffer
-    llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
+    llama_context * inject_src     = has_embd_row && !batch_inp.device_rows ? cparams.ctx_other : nullptr;
+    device_rows_scope rows_scope{*this, has_embd_row ? batch_inp.device_rows : nullptr}; // Continuum
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
@@ -3239,7 +3240,7 @@ llm_graph_params llama_context::graph_params(
         /*.moe_cache   =*/ moe_cache.get(),
         /*.lm_head_coarse =*/ lm_head_coarse ? lm_head_coarse->tensor() : nullptr,
         /*.layer_inp_dev =*/ layer_inp_dev,
-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+        /*.layer_inp_src =*/ rows_read.now() ? rows_read.now() : supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
@@ -3250,6 +3251,7 @@ llm_graph_params llama_context::graph_params(
     };
     opt_graph_params(params, ubatch); // Continuum: the shadow, its rows and the streams (llama-context-opt.cpp)
     seq_adapters_graph_params(params, ubatch); // Continuum: each sequence's adapter set (llama-adapter-seq.cpp)
+    params.device_rows = rows_read.id(); // Continuum (llama-device-rows.h)
     return params;
 }
 

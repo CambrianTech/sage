@@ -1401,6 +1401,7 @@ void llama_batch_ext::clear() {
     embd  .clear();
     state .clear();
     span_types.clear();
+    device_rows = nullptr; // Continuum
     n_embd = 0;
 }
 
