@@ -1013,10 +1013,13 @@ int main(int argc, char ** argv) {
     // 0x1f; the CPU happened to read harmless bytes). It is the indexer's type, its indexer cell for cell with attention.
     if (auto * idx_mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(f.ctx)); idx_mem && idx_mem->get_mem_idx()) {
         const uint32_t rows = 16;
-        llama_memory_context_ptr one = idx_mem->init_full_single_stream(rows);
+        const uint32_t step = 8;
+        llama_memory_context_ptr one = idx_mem->init_full_single_stream({ rows, rows, step });
         const auto * typed = dynamic_cast<const llama_memory_hybrid_idx_context *>(one.get());
         require(typed != nullptr && typed->get_idx() != nullptr, "the one-stream context carries the indexer's");
         require(typed->get_idx()->get_n_kv() == typed->get_attn()->get_n_kv(), "its indexer tracks attention cell for cell");
+        // a planned step writes the pools its own rows touch, never every pool her sequence holds (the M5, 2026-12-25)
+        require(typed->get_n_kpool_new() == std::min(rows/idx_mem->get_kpool(), step/idx_mem->get_kpool() + 1), "a planned step writes its own pools");
         fprintf(stderr, "one-stream context: indexer and attention both %u cells\n", typed->get_attn()->get_n_kv());
     }
 

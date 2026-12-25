@@ -1732,6 +1732,29 @@ extern "C" {
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
+    // Continuum fork (llama-device-rows.h): embedding rows that stay on the device. An encoder writes them there (for
+    // images mtmd_encode_rows) and decodes read them there; no float of theirs is on the host. The caller owns them.
+    struct llama_device_rows; // F32 [n_embd, n_rows] in one device buffer
+    struct llama_device_rows_shape {
+        ggml_backend_dev_t dev;
+        int64_t n_embd;
+        int64_t n_rows;
+    };
+    // What this context's first layer reads: its width, on its device. A plain value: read it once, on the context's
+    // own thread, and use it anywhere.
+    LLAMA_API struct llama_device_rows_shape llama_device_rows_shape_for(const struct llama_context * ctx, int64_t n_rows);
+    LLAMA_API size_t llama_device_rows_bytes(struct llama_device_rows_shape shape); // what they will take (0: no such shape)
+    LLAMA_API struct llama_device_rows * llama_device_rows_init(struct llama_device_rows_shape shape); // NULL: no such shape, or the device refused
+    // Frees them, unless a context may still read them: false then, and they are the caller's as before.
+    LLAMA_API bool llama_device_rows_free(struct llama_device_rows * rows);
+    LLAMA_API struct ggml_tensor * llama_device_rows_tensor(struct llama_device_rows * rows); // for the encoder's graph to write
+    // Every llama_batch_ext_add_embd_row() entry of this batch numbers a row of `rows`. Say it before adding entries;
+    // llama_batch_ext_clear() forgets it. False: entries of other rows are already in the batch.
+    LLAMA_API bool llama_batch_ext_set_device_rows(struct llama_batch_ext * batch, struct llama_device_rows * rows);
+    // This context reads `rows` no more. Never waits: false while its last step on them is still in flight, so ask once
+    // that step completed. Each context lets go of its own; none of them frees.
+    LLAMA_API bool llama_device_rows_release(struct llama_context * ctx, struct llama_device_rows * rows);
+
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);

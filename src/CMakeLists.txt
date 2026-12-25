@@ -25,6 +25,7 @@ set(LLAMA_CORE_SOURCES
     llama-adapter-seq.cpp
     llama-output-ring.cpp
     llama-device-fences.cpp
+    llama-device-rows.cpp
     llama-context-opt-measure.cpp
     llama-context-supported.cpp
     llama-context-learn.cpp

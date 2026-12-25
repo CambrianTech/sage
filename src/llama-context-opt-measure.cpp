@@ -9,6 +9,37 @@
 #include <algorithm>
 #include <limits>
 
+// One graph the quote plans: its rows and where they end in the lesson, whether it commits, and (a walk's tile) how the
+// walk trains it.
+struct priced_step {
+    uint32_t rows = 0;
+    uint32_t end  = 0;
+    bool commit   = false;
+    uint32_t grad_from   = 0;
+    bool surrogate       = false;
+    bool state_surrogate = false;
+};
+
+// The tiles of a walk whose graphs differ in kind, as the walk trains them: the last (the widest window, nothing after
+// it), the one before it (the widest that also carries the later tiles' gradient, over a trimmed mask) and the first,
+// which commits. Every other tile is the middle kind over a shorter window.
+static std::vector<priced_step> walk_steps(const llama_walk_plan & plan, bool recurrent) {
+    std::vector<priced_step> steps;
+    const llama_walk_run & run = plan.runs.back();
+    const auto add = [&](size_t j, bool commit) {
+        const llama_walk_chunk & c = plan.chunks[j];
+        steps.push_back({ c.n, c.c0 + c.n, commit, c.grad_from, c.surrogate, recurrent && j + 1 < run.j1 });
+    };
+    if (run.j1 - run.j0 > 1) {
+        add(run.j1 - 1, false);
+    }
+    if (run.j1 - run.j0 > 2) {
+        add(run.j1 - 2, false);
+    }
+    add(run.j0, true);
+    return steps;
+}
+
 // A measured graph is built from a reserved ubatch, whose rows carry no sequence (ubatch_reserve leaves seq_id null).
 // The graph reads each row's sequence (its adapter set, its memory), so every row is sequence 0 with its logits asked
 // for, as the live step it prices (the M5, 2026-11-29: the serving graph beside a retained learning graph left them
@@ -36,11 +67,6 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         return false;
     }
     synchronize();
-    auto mctx = memory->init_full_single_stream(lesson_rows);
-    if (!mctx || llama_memory_status_is_fail(mctx->get_status())) {
-        opt_failure = "cannot describe the served memory for learning preflight";
-        return false;
-    }
     const auto saved_cparams = cparams;
     const auto saved_outputs = n_outputs;
     struct restore {
@@ -56,10 +82,9 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     for (auto & res : gf_res_prev) { res->reset(); } // both result slots
     gf_res_prev_active = nullptr;
     cparams.training = true;
-    // A TILE of the exact walk (IN-PROCESS-LEARNING.md, "Memory"): the graph llama_opt_learn_step trains a tile of
-    // `tile_rows` with, the last tile of a reply of `reply_rows` ending a lesson of `lesson_rows`, so it attends to the
-    // whole lesson and taps every reply row before it into the walk's host accumulator: the most any tile of that
-    // lesson reads. A tile ends inside its unit and keeps nothing, so no second arena is priced beside it: it grows
+    // A TILE of the exact walk (IN-PROCESS-LEARNING.md, "Memory"): the graphs llama_opt_learn_step trains a reply of
+    // `reply_rows`, ending a lesson of `lesson_rows`, with in tiles of `tile_rows` (walk_steps), and the most any of
+    // them holds. A tile ends inside its unit and keeps nothing, so no second arena is priced beside it: it grows
     // into the scheduler serving already holds. Its host memory is the walk's own plan's (llama_walk_plan).
     const bool tile = phases == opt_measure_phase::tile;
     // AN IN-PLACE STEP (MIND-PARTS §8c, "Her shadow is a part of her unit"): her newest `reply_rows` rows labelled in an
@@ -67,6 +92,7 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     // step: no walk, no accumulator, nothing retained after it, so no second arena beside it
     const bool in_place = phases == opt_measure_phase::in_place_step;
     cparams.walk_active = tile;
+    std::vector<priced_step> steps;
     llama_walk_acc acc; // declared after the guard: unbound before the guard restores cparams
     const llama_memory_recurrent * recr = nullptr;
     size_t walk_host = 0;
@@ -94,14 +120,21 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
             opt_failure = "the walk's gradient accumulator could not be described to price a tile";
             return false;
         }
-        cparams.walk_exact           = true;
-        cparams.walk_grad_from       = std::max(run, llama_walk_plan::grad_from(lesson_rows - tile_rows, opt_walk_horizon_req));
-        cparams.walk_surrogate       = true;
-        cparams.walk_state_surrogate = recr != nullptr;
+        cparams.walk_exact = true;
         cparams.n_batch = cparams.n_ubatch = tile_rows;
+        steps = walk_steps(plan, recr != nullptr);
     }
     // Shape only: attention still sees the full served memory, without token cuts.
-    const uint32_t chunk = tile ? tile_rows : reply_rows ? reply_rows : cparams.n_ctx_seq;
+    if (!tile) {
+        // General callers need both accumulation and commit live ranges. The explicit whole-reply graph API executes
+        // one commit graph, even across node yields; it never executes the accumulation-only graph.
+        const uint32_t rows = reply_rows ? reply_rows : cparams.n_ctx_seq;
+        const uint32_t end  = lesson_rows ? lesson_rows : rows;
+        if (phases != opt_measure_phase::whole_reply_commit && !in_place) {
+            steps.push_back({ rows, end, false });
+        }
+        steps.push_back({ rows, end, true });
+    }
     size_t max_nodes = graph_max_nodes();
     if (cparams.flash_attn && !cparams.fa_back_native) {
         max_nodes += (size_t) model.hparams.n_layer() * ggml_flash_attn_ext_back_n_nodes(opt_n_ctx_train, 0);
@@ -109,12 +142,22 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     const int n_backends = ggml_backend_sched_get_n_backends(sched.get());
     size_t static_bytes = 0, host_bytes = 0;
     std::vector<size_t> sizes(n_backends, 0);
-    // General callers need both accumulation and commit live ranges. The explicit
-    // whole-reply graph API executes one commit graph, even across node yields;
-    // it never executes the accumulation-only graph. Avoid building that unused
-    // graph on the serving loop. Each measured phase still gets fresh metadata.
-    for (int phase = phases == opt_measure_phase::whole_reply_commit || in_place ? 1 : 0; phase < 2; ++phase) {
-        const bool commit = phase == 1;
+    // Her memory as a step of `rows` rows ending at `end` reads it: her lesson's when its length is stated, otherwise the
+    // whole window. Null, with the reason said, where the memory cannot describe it.
+    const auto planned = [&](uint32_t end, uint32_t rows) {
+        auto view = memory->init_full_single_stream(lesson_rows ? llama_planned_step{ lesson_rows, end, rows } : llama_planned_step{});
+        if (view && llama_memory_status_is_fail(view->get_status())) { view.reset(); }
+        if (!view) { opt_failure = "cannot describe the served memory for learning preflight"; }
+        return view;
+    };
+    // each measured step gets fresh metadata
+    for (const priced_step & step : steps) {
+        const uint32_t chunk = step.rows;
+        const auto mctx = planned(step.end, step.rows);
+        if (!mctx) { return false; }
+        cparams.walk_grad_from       = step.grad_from;
+        cparams.walk_surrogate       = step.surrogate;
+        cparams.walk_state_surrogate = step.state_surrogate;
         llm_graph_result res(max_nodes);
         llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
         auto ubatch = balloc.ubatch_reserve(chunk, 1);
@@ -128,15 +171,22 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         // opt_learn_step requests public logits at every labelled row; reserving a batch leaves output flags zero
         one_sequence_with_outputs(ubatch, chunk);
         if (tile || in_place) {
-            // at the horizon's end: the most cached positions a tile of it reads and taps (an in-place step's: reads)
+            // where its rows sit in the lesson: the cached positions it reads, and a tile's taps
             for (uint32_t d = 0; d < ubatch.n_pos; ++d) {
                 for (uint32_t i = 0; i < chunk; ++i) {
-                    ubatch.pos[d*chunk + i] = (llama_pos) (lesson_rows - chunk + i);
+                    ubatch.pos[d*chunk + i] = (llama_pos) (step.end - chunk + i);
                 }
             }
         }
         const auto params = graph_params(&res, ubatch, mctx.get(), graph_type());
         auto * graph = model.build_graph(params);
+        // an architecture that names only some layers' outputs would hold the others whole, at a cost nothing says
+        const uint32_t layers = model.hparams.n_layer();
+        const uint32_t named  = graph && opt_params_base.checkpoint ? llm_graph_layers_named(graph, layers) : layers;
+        if (named < layers) {
+            opt_failure = "the recompute knows " + std::to_string(named) + " of the model's " + std::to_string(layers) + " layer outputs (llm_graph_is_layer_output)";
+            return false;
+        }
         bool ok = false;
         size_t step_static = 0, step_host = 0;
         std::vector<size_t> step_sizes(n_backends, 0);
@@ -150,7 +200,7 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
                 2*ggml_graph_overhead_custom(count, true), nullptr, true}));
             auto probe = ggml_opt_init(opt_params_base);
             ggml_opt_set_next_label_weights(probe, ubatch.label_weight != nullptr);
-            ggml_opt_set_next_step(probe, commit, 1.0f, tile ? res.t_walk_surrogate : nullptr);
+            ggml_opt_set_next_step(probe, step.commit, 1.0f, tile ? res.t_walk_surrogate : nullptr);
             ggml_opt_prepare_alloc_slices(probe, opt_meta.get(), graph, res.get_inp_tokens(),
                     res.t_loss_slices.data(), res.t_loss_slices.size());
             if (tile) {
@@ -191,6 +241,8 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         auto ubatch = serving_batch.ubatch_reserve(serving_tokens, 1);
         one_sequence_with_outputs(ubatch, serving_tokens);
         n_outputs = serving_tokens;
+        const auto mctx = planned(lesson_rows, serving_tokens);
+        if (!mctx) { return false; }
         const auto params = graph_params(&res, ubatch, mctx.get(), graph_type());
         auto * graph = model.build_graph(params);
         if (!graph) {

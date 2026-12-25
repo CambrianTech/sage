@@ -1772,6 +1772,16 @@ llama_memory_recurrent_context::llama_memory_recurrent_context(
         llama_memory_recurrent * mem,
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)) {}
 
+llama_memory_recurrent_context::llama_memory_recurrent_context(
+        llama_memory_recurrent * mem,
+        const llama_planned_step & step) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem),
+        batch_n(1), batch_rs_z(-1), is_full(step.held == 0), planned(step.held != 0) {
+}
+
+llama_memory_context_ptr llama_memory_recurrent::init_full_single_stream(const llama_planned_step & step) {
+    return std::make_unique<llama_memory_recurrent_context>(this, step);
+}
+
 llama_memory_recurrent_context::~llama_memory_recurrent_context() = default;
 
 bool llama_memory_recurrent_context::next() {
@@ -1828,6 +1838,9 @@ int32_t llama_memory_recurrent_context::get_rs_z() const {
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
     // rollback snapshots, zeroed states and extra states go through the gather
+    if (planned) {
+        return !get_rs_snapshots(); // Continuum: a lone sequence's state stays in its own cell
+    }
     if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
         return false;
     }

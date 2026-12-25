@@ -634,7 +634,7 @@ void llama_context::persona_moved() {
 }
 
 uint64_t llama_get_graphs_submitted(const llama_context * ctx) {
-    return ctx->device_fences().graphs();
+    return ctx->device_fences().newest();
 }
 
 size_t llama_persona_storage_bytes(const llama_context * ctx) {

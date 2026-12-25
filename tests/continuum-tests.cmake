@@ -84,6 +84,15 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # the exact walk trains on the window's whole gradient whatever the chunking: run on a pure-attention AND a
     # hybrid model (-m), on a GPU backend as well as the CPU (a hybrid passed on the CPU while Metal tore its state)
     llama_build(test-walk-exact.cpp)
+    # a lesson priced and stepped as it is served, on a Qwen4 of eight layers, four attending: what adds up across
+    # layers shows in no generated model of two (the M5, 2026-12-25: every layer's intermediates kept, 82.4 GB asked)
+    set(DEEP_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-deep")
+    file(MAKE_DIRECTORY "${DEEP_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-deep-model LABEL main ARGS -a qwen4exp -l 8 -o "${DEEP_MODEL_DIR}")
+    set_tests_properties(test-generate-deep-model PROPERTIES FIXTURES_SETUP generate-deep-model)
+    llama_test(test-walk-exact NAME test-walk-exact-served LABEL main ARGS -m "${DEEP_MODEL_DIR}/qwen4exp-moe.gguf" -ngl 99)
+    set_tests_properties(test-walk-exact-served PROPERTIES FIXTURES_REQUIRED generate-deep-model
+        ENVIRONMENT "WALK_SERVED_COST=1024,128,128$<SEMICOLON>8192,512,512$<SEMICOLON>8192,512,64")
     llama_build(test-graph-slots.cpp)
     # one decode serves minds wearing different adapters, each on her own rows (src/llama-adapter-seq.h): -m a model
     llama_build(test-seq-adapters.cpp)
@@ -188,6 +197,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf" --test-rs-seq 4
     )
     set_tests_properties(test-persona-blocks-indexer-rollback PROPERTIES FIXTURES_REQUIRED generate-models)
+    # embedding rows on the device (src/llama-device-rows.h) decode bit-identically to the same rows from the host, and
+    # are freed only once every context that read them let go: on both hybrids the node serves
+    llama_build(test-device-rows.cpp)
+    foreach(arch qwen35moe qwen4exp)
+        llama_test(test-device-rows NAME test-device-rows-${arch} LABEL main ARGS "${MODEL_DIR}/${arch}-moe.gguf")
+        set_tests_properties(test-device-rows-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
+    endforeach()
+    # an image encoded into device rows is the host path's image, bit for bit; it needs a real projector, so it is run by
+    # hand on the node's own (the usage is at the top of the file)
+    llama_build(test-mtmd-rows.cpp LINK mtmd)
     # the Core's switch on a memory that pools indexer keys (qwen4exp): her pool layout leaves and returns with her, so a
     # bind regroups nothing, and an edit she left pending is still pending when she returns. 301 cells: her last pool is
     # partial before the cut and after it (301 passes as 300, 302 and 303 did, M5 2026-12-21)

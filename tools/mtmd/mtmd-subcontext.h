@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mtmd-rows.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -132,8 +133,8 @@ struct mtmd_subctx_kokoro_io {
 };
 
 struct mtmd_subctx_encode_params {
-    mtmd_frame_writer write_frame = nullptr;
-    void * frame_user = nullptr;
+    const mtmd_frame * frame = nullptr; // Continuum: pixels already on the device
+    mtmd_rows_sink sink;                // Continuum: the output stays on the device, in place of out_embd
     int n_threads = 1;
     const mtmd_image_f32_batch * imgs = nullptr;
     std::vector<float> * out_embd = nullptr;

@@ -2803,41 +2803,64 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
     return 1;
 }
 
-int32_t mtmd_encode_frame(mtmd_context * ctx, const mtmd_input_chunk * shape,
-                          mtmd_frame_writer write, void * user) {
-    if (!ctx || !shape || !write || !ctx->ctx_v ||
-        ctx->ctx_v->model.proj_type != PROJECTOR_TYPE_QWEN3VL ||
-        shape->type != MTMD_INPUT_CHUNK_TYPE_IMAGE || !shape->tokens_image) {
-        return 1;
+// Continuum: whether a frame of the device can stand for this chunk's pixels
+static bool mtmd_takes_frame(const mtmd_context * ctx, const mtmd_image_f32_batch & batch) {
+    if (ctx->ctx_v->model.proj_type != PROJECTOR_TYPE_QWEN3VL) {
+        return false;
     }
-    const auto & image = *shape->tokens_image;
+    const auto & first = batch.entries.front();
+    return std::all_of(batch.entries.begin(), batch.entries.end(), [&](const auto & entry) {
+        return entry.is_placeholder() && entry.nx() > 0 && entry.ny() > 0 && entry.nx() == first.nx() && entry.ny() == first.ny();
+    });
+}
+
+enum mtmd_rows_status mtmd_encode_rows(mtmd_context * ctx, const mtmd_input_chunk * chunk, const mtmd_frame * frame,
+                                       llama_device_rows * rows, int64_t at) {
+    if (!ctx->ctx_v || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE || !chunk->tokens_image) {
+        return MTMD_ROWS_NO_IMAGE;
+    }
+    const auto & image = *chunk->tokens_image;
     const auto & batch = image.batch_f32;
-    if (batch.is_audio || batch.entries.empty()) {
-        return 1;
+    if (batch.is_audio || batch.entries.empty() || (!frame && image.is_placeholder())) {
+        return MTMD_ROWS_NO_IMAGE;
     }
-    for (const auto & frame : batch.entries) {
-        if (!frame.is_placeholder() || frame.nx() <= 0 || frame.ny() <= 0 ||
-            frame.nx() != batch.entries.front().nx() || frame.ny() != batch.entries.front().ny()) {
-            return 1;
-        }
+    if (frame && !mtmd_takes_frame(ctx, batch)) {
+        return MTMD_ROWS_NO_FRAME;
     }
+    const ggml_tensor * out = llama_device_rows_tensor(rows);
+    if (out->ne[0] != ctx->n_embd_out() || at < 0 || (int64_t) image.n_tokens() > out->ne[1] - at) {
+        return MTMD_ROWS_NO_ROOM;
+    }
+    if (!ggml_backend_supports_buft(ctx->ctx_v->backends.backend, ggml_backend_buffer_get_type(out->buffer))) {
+        return MTMD_ROWS_NO_DEVICE;
+    }
+
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
         mtmd_subctx_encode_params params;
-        params.imgs = &batch;
         params.n_threads = ctx->n_threads;
-        params.write_frame = write;
-        params.frame_user = user;
-        params.out_embd = &ctx->out_embd;
-        ctx->out_embd.resize((size_t)ctx->n_embd_out() * image.n_tokens());
-        if (ctx->ctx_v->encode(&params)) {
-            return 0;
+        params.frame     = frame;
+        params.sink      = { rows, at, (int64_t) image.n_tokens() };
+        if (image.pos != MTMD_POS_TYPE_CANVAS) {
+            params.imgs = &batch;
+            return ctx->ctx_v->encode(&params) ? MTMD_ROWS_WRITTEN : MTMD_ROWS_FAILED;
         }
+        // a canvas's tiles differ in size: one graph each, their rows one after another
+        for (const auto & tile : batch.entries) {
+            mtmd_image_f32_batch one;
+            one.entries.push_back(tile);
+            params.imgs   = &one;
+            params.sink.n = ctx->ctx_v->model.n_output_tokens(&tile);
+            if (!ctx->ctx_v->encode(&params)) {
+                return MTMD_ROWS_FAILED;
+            }
+            params.sink.at += params.sink.n;
+        }
+        return MTMD_ROWS_WRITTEN;
     } catch (const std::exception & e) {
         LOG_ERR("%s: %s\n", __func__, e.what());
+        return MTMD_ROWS_FAILED;
     }
-    ctx->out_embd.clear();
-    return 1;
 }
 
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {

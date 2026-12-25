@@ -2969,7 +2969,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
         ggml_build_forward_order(gf, embd0);
 
-        embd1 = inp->embd;
+        embd1 = ubatch.embd_row ? build_inp_device_rows(*inp) : inp->embd; // Continuum (llama-device-rows.cpp)
 
         if (has_mixed) {
             embd2 = ggml_get_rows(ctx0, tok_embd, inp->mixed_tokens);

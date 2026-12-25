@@ -62,10 +62,14 @@ public:
     // Every submitted generation was synchronized by its owner (a context's whole-device sync): all count as landed.
     void synchronized();
 
-    // Receipts: how many CPU accesses waited, how many needed none, and how many graphs were submitted.
+    // The newest generation submitted (how many graphs were), and the newest known to have landed (without asking the
+    // device).
+    uint64_t newest() const { return submitted_gen; }
+    uint64_t landed() const { return landed_gen; }
+
+    // Receipts: how many CPU accesses waited, and how many needed none.
     uint64_t waits() const { return n_waits; }
     uint64_t skips() const { return n_skips; }
-    uint64_t graphs() const { return submitted_gen; }
 
 private:
     // What one generation recorded: an event on each backend that has them, and the backends that do not (waited on
