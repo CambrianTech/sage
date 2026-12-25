@@ -2598,6 +2598,9 @@ extern "C" {
         LLAMA_OPT_LEARN_MORE,
         LLAMA_OPT_LEARN_DONE,
         LLAMA_OPT_LEARN_FAILED,
+        // Continuum (llama-context-learn-park.cpp): the reply's mind is saved out. Nothing ran and the reply is still
+        // open: bind her and step again, or drain it, which ends it there. FAILED alone means the reply has ended.
+        LLAMA_OPT_LEARN_AWAY,
     };
     LLAMA_API bool llama_opt_learn_begin(
             struct llama_context * ctx, llama_seq_id seq, llama_pos n_cached,
