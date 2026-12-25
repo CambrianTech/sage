@@ -969,6 +969,8 @@ struct llm_graph_params {
     std::vector<uint32_t> streams = {};
     // the ubatch's rows grouped by the adapter set each sequence wears (llama-adapter-seq.h); empty: the context's set
     llama_adapter_seq_groups seq_groups = {};
+    // which device rows layer_inp_src is (llama-device-rows.h): a freed buffer's address comes back, its id never does
+    uint64_t device_rows = 0;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1054,6 +1056,7 @@ struct llm_graph_params {
             shadow == other.shadow &&
             n_shadow_rows == other.n_shadow_rows &&
             seq_groups == other.seq_groups && // Continuum (llama-adapter-seq.h)
+            device_rows == other.device_rows && // Continuum (llama-device-rows.h)
             cross == other.cross;
     }
 };

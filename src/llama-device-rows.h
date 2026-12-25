@@ -19,6 +19,7 @@
 #include <unordered_map>
 
 struct llama_device_rows {
+    const uint64_t          id;               // never given twice in a process, as an address is: what a kept graph reads
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
     ggml_tensor *           tensor = nullptr; // F32 [n_embd, n_rows]
@@ -41,6 +42,7 @@ public:
     bool release(llama_device_rows * rows, uint64_t landed);
 
     ggml_tensor * now() const { return current == nullptr ? nullptr : current->tensor; }
+    uint64_t      id()  const { return current == nullptr ? 0 : current->id; } // 0: no device rows
 
 private:
     llama_device_rows *                               current = nullptr;

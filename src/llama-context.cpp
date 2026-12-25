@@ -3251,6 +3251,7 @@ llm_graph_params llama_context::graph_params(
     };
     opt_graph_params(params, ubatch); // Continuum: the shadow, its rows and the streams (llama-context-opt.cpp)
     seq_adapters_graph_params(params, ubatch); // Continuum: each sequence's adapter set (llama-adapter-seq.cpp)
+    params.device_rows = rows_read.id(); // Continuum (llama-device-rows.h)
     return params;
 }
 

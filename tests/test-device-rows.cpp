@@ -8,6 +8,8 @@
 //   - a reader let go while a later step of its own, or another context, still reads: two sequences on one context and
 //     a second context share one buffer, and it is freed only after both contexts released it;
 //   - a batch naming a row the buffer does not hold, or rows of another width, that reaches the device.
+//   - a kept graph taken for a new buffer's because the allocator gave it a freed one's address: rows replaced again and
+//     again on one context, with other contents and no text between, answer as a fresh context does.
 
 #include "llama.h"
 #include "../src/llama-ext.h"
@@ -139,6 +141,35 @@ int main(int argc, char ** argv) {
     CHECK(!llama_device_rows_free(rows));      // B still reads
     llama_synchronize(b);
     CHECK(llama_device_rows_release(b, rows));
+
+    // one buffer after another on one context, each holding the rows in another order: none is taken for the last
+    size_t returned = 0; // buffers whose tensor came back at the address of the one just freed
+    for (int32_t round = 0; round < 8; ++round) {
+        std::vector<int32_t> turned(n);
+        for (int32_t i = 0; i < n; ++i) {
+            turned[i] = (i + round) % n;
+        }
+        const ggml_tensor * freed = llama_device_rows_tensor(rows);
+        CHECK(llama_device_rows_free(rows));
+        rows = llama_device_rows_init(shape);
+        CHECK(rows != nullptr);
+        returned += llama_device_rows_tensor(rows) == freed;
+        for (int32_t i = 0; i < n; ++i) {
+            ggml_backend_tensor_set(llama_device_rows_tensor(rows), text.host.data() + turned[i] * text.width, i * text.width * sizeof(float), text.width * sizeof(float));
+        }
+        for (const int32_t again : { 0, 1 }) { // a graph is kept for the same buffer, never for another at its address
+            llama_memory_seq_rm(llama_get_memory(b), 0, -1, -1);
+            const int32_t reused = llama_perf_context(b).n_reused;
+            CHECK(step(b, text, 0, rows, order, 0, n) == 0);
+            CHECK(llama_perf_context(b).n_reused - reused == again);
+        }
+        const float * logits = llama_get_logits_ith(b, -1);
+        const std::vector<float> replaced(logits, logits + llama_vocab_n_tokens(llama_model_get_vocab(model)));
+        CHECK(same(replaced, answer(model, text, nullptr, turned, cuts[0])));
+        llama_synchronize(b);
+        CHECK(llama_device_rows_release(b, rows));
+    }
+    printf("8 buffers one after another, %zu at the address just freed\n", returned);
 
     // refused before the device sees them
     std::vector<int32_t> past = order;

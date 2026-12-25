@@ -119,7 +119,8 @@ llama_device_rows * llama_device_rows_init(llama_device_rows_shape shape) {
     if (!buf) {
         return nullptr;
     }
-    auto * rows = new llama_device_rows();
+    static std::atomic<uint64_t> last_id { 0 };
+    auto * rows = new llama_device_rows { last_id.fetch_add(1, std::memory_order_relaxed) + 1, {}, {}, nullptr, { 0 } };
     rows->ctx = std::move(ctx);
     rows->buf = std::move(buf);
     rows->tensor = tensor;
