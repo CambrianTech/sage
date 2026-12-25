@@ -8,6 +8,7 @@
 #include "llama-model.h"
 
 #include <cinttypes>
+#include <exception>
 #include <limits>
 
 llama_device_rows_reads::~llama_device_rows_reads() {
@@ -110,21 +111,22 @@ size_t llama_device_rows_bytes(llama_device_rows_shape shape) {
 }
 
 llama_device_rows * llama_device_rows_init(llama_device_rows_shape shape) {
-    ggml_tensor * tensor = nullptr;
-    ggml_context_ptr ctx = device_rows_describe(shape, tensor);
-    if (!ctx) {
-        return nullptr;
-    }
-    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(shape.dev)) };
-    if (!buf) {
-        return nullptr;
-    }
     static std::atomic<uint64_t> last_id { 0 };
-    auto * rows = new llama_device_rows { last_id.fetch_add(1, std::memory_order_relaxed) + 1, {}, {}, nullptr, { 0 } };
-    rows->ctx = std::move(ctx);
-    rows->buf = std::move(buf);
-    rows->tensor = tensor;
-    return rows;
+    try { // a device's allocator may throw, and nothing thrown crosses this seam: a refusal is null
+        ggml_tensor * tensor = nullptr;
+        ggml_context_ptr ctx = device_rows_describe(shape, tensor);
+        if (!ctx) {
+            return nullptr;
+        }
+        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(shape.dev)) };
+        if (!buf) {
+            return nullptr;
+        }
+        return new llama_device_rows { last_id.fetch_add(1, std::memory_order_relaxed) + 1, std::move(ctx), std::move(buf), tensor, { 0 } };
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: device rows were not allocated: %s\n", __func__, err.what());
+        return nullptr;
+    }
 }
 
 bool llama_device_rows_free(llama_device_rows * rows) {
