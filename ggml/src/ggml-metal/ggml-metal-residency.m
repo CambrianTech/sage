@@ -78,64 +78,19 @@ void ggml_metal_queue_hold(id<MTLCommandQueue> queue, void * rset, bool hold) {
 #endif
 }
 
-// what ggml_backend_metal_residency_counts reads
-static uint64_t g_residency_requests       = 0;
-static uint64_t g_residency_request_bytes  = 0;
-static uint64_t g_residency_request_ns     = 0;
-static uint64_t g_residency_request_ns_max = 0;
-static uint64_t g_residency_in_flight      = 0; // when the newest unreturned request began; 0 when none
-static uint64_t g_residency_ends           = 0;
-static uint64_t g_residency_registered     = 0;
-static uint64_t g_residency_renew_passes   = 0;
-static uint64_t g_residency_renewals       = 0;
-
-uint64_t ggml_metal_residency_request_began(void) {
-    const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    __atomic_store_n(&g_residency_in_flight, began, __ATOMIC_RELAXED);
-    return began;
+// the one clock the counts are read at: a request's start, its return and a reader's "now"
+static uint64_t residency_now(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
-void ggml_metal_residency_request_returned(uint64_t began, size_t bytes) {
-    const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began;
-    // only this request's own mark is cleared: a later request from another thread keeps its own
-    uint64_t mine = began;
-    __atomic_compare_exchange_n(&g_residency_in_flight, &mine, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_residency_requests, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_residency_request_bytes, bytes, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_residency_request_ns, ns, __ATOMIC_RELAXED);
-    uint64_t longest = __atomic_load_n(&g_residency_request_ns_max, __ATOMIC_RELAXED);
-    while (ns > longest && !__atomic_compare_exchange_n(&g_residency_request_ns_max, &longest, ns, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
+void ggml_metal_residency_request_began(struct ggml_metal_residency_request * request) {
+    ggml_metal_residency_counts_began(request, residency_now());
 }
 
-void ggml_metal_residency_ended(void) {
-    __atomic_fetch_add(&g_residency_ends, 1, __ATOMIC_RELAXED);
-}
-
-void ggml_metal_residency_registered(bool added) {
-    if (added) {
-        __atomic_fetch_add(&g_residency_registered, 1, __ATOMIC_RELAXED);
-    } else {
-        __atomic_fetch_sub(&g_residency_registered, 1, __ATOMIC_RELAXED);
-    }
-}
-
-void ggml_metal_residency_renewed(size_t sets) {
-    __atomic_fetch_add(&g_residency_renew_passes, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_residency_renewals, sets, __ATOMIC_RELAXED);
+void ggml_metal_residency_request_returned(struct ggml_metal_residency_request * request, size_t bytes) {
+    ggml_metal_residency_counts_returned(request, residency_now(), bytes);
 }
 
 struct ggml_metal_residency_counts ggml_backend_metal_residency_counts(void) {
-    struct ggml_metal_residency_counts res;
-    const uint64_t in_flight = __atomic_load_n(&g_residency_in_flight, __ATOMIC_RELAXED);
-    res.requests       = __atomic_load_n(&g_residency_requests,       __ATOMIC_RELAXED);
-    res.request_bytes  = __atomic_load_n(&g_residency_request_bytes,  __ATOMIC_RELAXED);
-    res.request_ns     = __atomic_load_n(&g_residency_request_ns,     __ATOMIC_RELAXED);
-    res.request_ns_max = __atomic_load_n(&g_residency_request_ns_max, __ATOMIC_RELAXED);
-    res.in_flight_ns   = in_flight == 0 ? 0 : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - in_flight;
-    res.ends           = __atomic_load_n(&g_residency_ends,           __ATOMIC_RELAXED);
-    res.registered     = __atomic_load_n(&g_residency_registered,     __ATOMIC_RELAXED);
-    res.renew_passes   = __atomic_load_n(&g_residency_renew_passes,   __ATOMIC_RELAXED);
-    res.renewals       = __atomic_load_n(&g_residency_renewals,       __ATOMIC_RELAXED);
-    return res;
+    return ggml_metal_residency_counts_read(residency_now());
 }
