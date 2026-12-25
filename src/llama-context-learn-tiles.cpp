@@ -233,6 +233,7 @@ llama_opt_learn_status llama_context::opt_tiles_step() {
         opt_last_unit = {0, 0};
         finished = !opt_tiles_unit(t);
     }
+    synchronize(); // completion and its duration belong to this unit, not to the turn or the bind that follows it
     if (finished) {
         s.tiles.reset();
     }
