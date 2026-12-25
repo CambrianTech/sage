@@ -12,6 +12,7 @@
 #include "llama-graph-slots.h"
 #include "llama-output-ring.h"
 #include "llama-device-fences.h"
+#include "llama-device-rows.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -290,6 +291,7 @@ struct llama_context {
     uint32_t seq_adapters_max_nodes() const;
     llama_adapter_seq_sets seq_adapters;
     bool set_output_ring(bool on);       // Continuum: each decode's outputs readable by ticket (llama-output-ring.cpp)
+    bool device_rows_release(llama_device_rows * rows); // Continuum (llama-device-rows.cpp)
     const llama_device_fences & device_fences() const { return fences; } // Continuum: its receipts (waits, skips)
     int64_t output_ticket() const;
     float * ticket_logits(int64_t ticket, int32_t j);
@@ -637,6 +639,13 @@ private:
     llama_graph_slots graph_slots;
     llama_output_ring output_ring; // Continuum (llama-output-ring.cpp)
     llama_device_fences fences { 8 }; // Continuum: the one owner of waiting on the device (llama-device-fences.cpp)
+    llama_device_rows_reads rows_read; // Continuum: the embedding rows on the device its steps read (llama-device-rows.cpp)
+    bool device_rows_readable(const llama_batch_ext & batch) const;
+    struct device_rows_scope { // a decode reads its batch's rows, and says which of its work did last
+        llama_context & ctx;
+        device_rows_scope(llama_context & c, llama_device_rows * rows) : ctx(c) { if (rows != nullptr) { ctx.rows_read.begin(rows); } }
+        ~device_rows_scope() { ctx.rows_read.end(ctx.fences.newest()); }
+    };
     llama_persona_copier persona_copier; // Continuum: how a mind's rows move on a device that cannot view host memory
     void output_ring_swap();
     void output_ring_record();

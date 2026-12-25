@@ -162,6 +162,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf" --test-rs-seq 4
     )
     set_tests_properties(test-persona-blocks-indexer-rollback PROPERTIES FIXTURES_REQUIRED generate-models)
+    # embedding rows on the device (src/llama-device-rows.h) decode bit-identically to the same rows from the host, and
+    # are freed only once every context that read them let go: on both hybrids the node serves
+    llama_build(test-device-rows.cpp)
+    foreach(arch qwen35moe qwen4exp)
+        llama_test(test-device-rows NAME test-device-rows-${arch} LABEL main ARGS "${MODEL_DIR}/${arch}-moe.gguf")
+        set_tests_properties(test-device-rows-${arch} PROPERTIES FIXTURES_REQUIRED generate-models)
+    endforeach()
+    # an image encoded into device rows is the host path's image, bit for bit; it needs a real projector, so it is run by
+    # hand on the node's own (the usage is at the top of the file)
+    llama_build(test-mtmd-rows.cpp LINK mtmd)
     # the Core's switch on a memory that pools indexer keys (qwen4exp): her pool layout leaves and returns with her, so a
     # bind regroups nothing, and an edit she left pending is still pending when she returns. 301 cells: her last pool is
     # partial before the cut and after it (301 passes as 300, 302 and 303 did, M5 2026-12-21)

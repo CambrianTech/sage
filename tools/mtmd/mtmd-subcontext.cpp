@@ -648,8 +648,12 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // the last node is the embedding tensor, code2wav has no out_embd
     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
     ggml_tensor * embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
+    mtmd_rows_tail tail; // Continuum: the output written to device rows by the graph itself
+    if (params->sink.rows && !tail.append(gf, params->sink)) {
+        return false;
+    }
 
-    if (params->write_frame) {
+    if (params->frame) {
         auto * input = ggml_graph_get_tensor(gf, "inp_raw");
         const auto device = ggml_backend_get_device(backends.backend);
         if (!input || !device || !(input->flags & GGML_TENSOR_FLAG_INPUT)) {
@@ -824,7 +828,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     // Fill the allocated graph input directly. A rejected lease never
     // falls through to the host pixel packer or executes the graph.
-    if (params->write_frame) {
+    if (params->frame) {
         auto * dst = ggml_graph_get_tensor(gf, "inp_raw");
         if (!dst || !(dst->flags & GGML_TENSOR_FLAG_INPUT) || !dst->buffer ||
             ggml_backend_buft_get_device(ggml_backend_buffer_get_type(dst->buffer)) !=
@@ -835,7 +839,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             return false;
         }
         submission.pending = backends.backend;
-        if (!params->write_frame(params->frame_user, backends.backend, dst, hparams.image_mean, hparams.image_std)) {
+        const mtmd_frame_target target { backends.backend, dst, hparams.image_mean, hparams.image_std };
+        if (!params->frame->write(params->frame->user, &target)) {
             return false;
         }
     } else if (!imgs.is_audio) {
