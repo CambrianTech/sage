@@ -148,6 +148,10 @@ static void require_identical(const char * what, const std::vector<float> & want
     require(identical, what);
 }
 
+static void require_finite(const char * what, const std::vector<float> & got) {
+    require(std::all_of(got.begin(), got.end(), [](float x) { return std::isfinite(x); }), what);
+}
+
 // the owners in this test: each persona's blocks are saved and loaded under her identity
 static const llama_persona_identity A { 0xA, 1 };
 static const llama_persona_identity B { 0xB, 1 };
@@ -210,6 +214,70 @@ struct fixture {
 
     llama_pos pos_max(llama_seq_id seq) const { return llama_memory_seq_pos_max(llama_get_memory(ctx), seq); }
 };
+
+// the bytes of each scratch a context's streams view while no mind is bound: one per K/V cache (attention, indexer)
+static std::vector<size_t> scratch_sizes(llama_context * ctx) {
+    std::vector<size_t> out;
+    llama_memory_i * memory = llama_get_memory(ctx);
+    auto add = [&](const llama_kv_cache * kv) {
+        if (kv != nullptr && kv->persona_storage_bytes() > 0) {
+            out.push_back(kv->persona_storage_bytes());
+        }
+    };
+    add(dynamic_cast<llama_kv_cache *>(memory));
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) {
+        add(hybrid->get_mem_attn());
+    }
+    if (auto * indexed = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
+        add(indexed->get_mem_idx());
+    }
+    return out;
+}
+
+// what this catches (the M5, 2026-12-23..25: every gene signature of one bucket and two of a mind's memories embedded as
+// 1024 NaN): a stream's scratch taken from the allocator, which hands back a freed block with its bytes. The rows no
+// step wrote are read under the attention mask, so what the process had freed before a context was made decided that
+// context's outputs. A request on a stream no mind is bound to computes the same finite logits whatever was freed.
+static void an_unbound_stream_reads_zero_where_it_wrote_nothing(const common_params & given, const fixture & shape) {
+    // one stream over a window wide enough that its scratch is a block the allocator keeps and hands back whole (32 MB
+    // at the generated models' 1 KiB a cell; macOS did so from 14 to 117 MB, 2026-12-25)
+    common_params params = given;
+    params.n_parallel = 1;
+    params.n_ctx      = 32768;
+    params.warmup     = false; // a warmup's clear zeroes the page it reached: a context serving makes runs none
+    std::vector<size_t> scratches;
+    auto request = [&](const char * what) {
+        common_init_result_ptr init = common_init_from_params(params);
+        fixture f = shape;
+        f.ctx = init->context();
+        require(f.ctx != nullptr, "a context of its own for the request");
+        scratches = scratch_sizes(f.ctx);
+        const auto logits = f.reference(0, 1);
+        for (const auto & token : logits) {
+            require_finite(what, token);
+        }
+        return logits;
+    };
+    const auto clean = request("a request on an unbound stream computes finite logits");
+    // blocks of each scratch's size freed with every 16-bit value in them a NaN: what a dropped buffer of text or floats
+    // leaves for the next allocation of that size
+    std::vector<std::pair<void *, size_t>> blocks;
+    for (size_t bytes : scratches) {
+        for (int i = 0; i < 4; ++i) {
+            blocks.emplace_back(std::malloc(bytes), bytes);
+            require(blocks.back().first != nullptr, "a block of a scratch's size");
+        }
+    }
+    for (auto [block, bytes] : blocks) {
+        std::memset(block, 0xFF, bytes);
+    }
+    for (auto [block, bytes] : blocks) {
+        std::free(block);
+    }
+    const auto after = request("a request on an unbound stream computes finite logits after blocks of NaN were freed");
+    require_identical("an unbound stream after blocks of NaN were freed: first token", clean[0], after[0]);
+    require_identical("an unbound stream after blocks of NaN were freed: second token", clean[1], after[1]);
+}
 
 // what this catches (Cormac's review of c779bf631): the cut a write makes to the rows a stream keeps for each mind.
 // A write in the middle of her range keeps the larger untouched side, so only the smaller side and the written rows
@@ -345,6 +413,7 @@ int main(int argc, char ** argv) {
     llama_context & ctx = *f.ctx;
 
     f.n_batch = (int) llama_n_batch(f.ctx);
+    an_unbound_stream_reads_zero_where_it_wrote_nothing(params, f);
 
     llama_persona_blocks a, b;
     require_move(ctx.persona_prepare(a), llama_persona_move::done, "prepare persona a");
