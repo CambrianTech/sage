@@ -123,6 +123,14 @@ inline void llama_memory_cells_append(std::vector<llama_memory_cells> & out, con
     }
 }
 
+// Continuum: one step of one sequence, as a plan prices it before anything is decoded: `rows` rows ending at position
+// `end`, in a cache holding `held` rows of hers. `held` 0 plans no one step: the sequence at the cache's whole capacity.
+struct llama_planned_step {
+    uint32_t held = 0;
+    uint32_t end  = 0;
+    uint32_t rows = 0;
+};
+
 struct llama_memory_i {
     // this callback is used to filter out layers that should not be included in the cache
     using layer_filter_cb = std::function<bool(int32_t il)>;
@@ -156,8 +164,8 @@ struct llama_memory_i {
 
     // Full served capacity for one learning sequence, without applying/cache mutation.
     // Unsupported memory owners refuse explicitly rather than building multi-stream backward.
-    // Continuum: rows > 0 bounds attention at that many cells (padded as a live step pads), 0 the whole capacity.
-    virtual llama_memory_context_ptr init_full_single_stream(uint32_t rows) { (void) rows; return nullptr; }
+    // Continuum: a planned step's view is what that step will read (cells padded as a live step pads them).
+    virtual llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) { (void) step; return nullptr; }
 
 
     // prepare for any pending memory updates, such as shifts, copies, etc.

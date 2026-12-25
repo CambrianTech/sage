@@ -493,7 +493,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx())) {
-    kpool_reserve();
+    kpool_reserve({});
 }
 
 // Continuum fork: the one-stream full context the learning measure (llama-context-opt-measure.cpp) and the planner
@@ -502,28 +502,27 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
 // in llama_kv_cache_context::get_n_kv (this = 0x1f) under qwen4exp's graph. The indexer's context is one stream of the
 // same rows as the attention's, so the graph's cell-for-cell check holds. Here, beside the full context, because the
 // k-pool state is complete only in this file.
-llama_memory_context_ptr llama_memory_hybrid_idx::init_full_single_stream(uint32_t rows) {
-    return std::make_unique<llama_memory_hybrid_idx_context>(this, rows);
+llama_memory_context_ptr llama_memory_hybrid_idx::init_full_single_stream(const llama_planned_step & step) {
+    return std::make_unique<llama_memory_hybrid_idx_context>(this, step);
 }
 
-llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t rows) :
-    llama_memory_hybrid_context(mem, true, rows),
+llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, const llama_planned_step & step) :
+    llama_memory_hybrid_context(mem, step),
     mem(mem),
     // one stream: the reserved graph is the sparse one, as the full context's (see its constructor)
     ns_ubatch(mem->get_mem_idx() == nullptr ? std::vector<uint32_t>() : std::vector<uint32_t>{ 1 }),
-    ctx_idx(mem->get_mem_idx() == nullptr ? nullptr : mem->get_mem_idx()->init_full_single_stream(rows)) {
-    kpool_reserve();
+    ctx_idx(mem->get_mem_idx() == nullptr ? nullptr : mem->get_mem_idx()->init_full_single_stream(step)) {
+    kpool_reserve(step);
 }
 
-void llama_memory_hybrid_idx_context::kpool_reserve() {
+void llama_memory_hybrid_idx_context::kpool_reserve(const llama_planned_step & step) {
     if (kpool_track()) {
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
-        const uint64_t n_pool_max = mem->kpool_count_max(); // Continuum (llama-persona-hybrid-idx.cpp)
-        GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
-        st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
+        const auto planned = mem->kpool_planned(step, st.n_pool_real); // Continuum (llama-persona-hybrid-idx.cpp)
+        st.n_pool_real = planned.pools;
         st.n_pool_ub   = st.n_pool_real;
-        st.n_new   = st.n_pool_real;
+        st.n_new   = planned.written;
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;

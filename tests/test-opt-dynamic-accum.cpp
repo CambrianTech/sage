@@ -932,6 +932,41 @@ static bool begin_step(mind & m) {
     return complete;
 }
 
+// what this catches: a recomputed graph that names no layer output trained with every layer's intermediates alive at
+// once instead of being refused (Qwen4 on the M5, 2026-12-25: 82.4 GB asked for one lesson's step)
+static void run_refuses_recompute_without_a_layer_output() {
+    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_sched_t sched = ggml_backend_sched_new(&backend, nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    for (const bool named : { true, false }) {
+        ggml_context * ctx_static = ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * w = ggml_new_tensor_1d(ctx_static, GGML_TYPE_F32, 1);
+        ggml_set_param(w);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_static, backend);
+        ggml_opt_params params = ggml_opt_default_params(sched, GGML_OPT_LOSS_TYPE_SUM);
+        params.optimizer    = GGML_OPT_OPTIMIZER_TYPE_SGD;
+        params.get_opt_pars = sgd_pars;
+        params.checkpoint   = [](const ggml_tensor * node) { return std::strcmp(node->name, "layer") == 0; };
+        ggml_opt_context_t opt = ggml_opt_init(params);
+        ggml_context * ctx = ggml_init({ GGML_DEFAULT_GRAPH_SIZE * ggml_tensor_overhead() + 4 * ggml_graph_overhead_custom(GGML_DEFAULT_GRAPH_SIZE, true), nullptr, true });
+        ggml_tensor * x     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * layer = ggml_mul(ctx, w, x);
+        ggml_set_name(layer, named ? "layer" : "something else");
+        ggml_tensor * out = ggml_scale(ctx, layer, 2.0f);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE, true);
+        ggml_build_forward_expand(gf, out);
+        ggml_opt_prepare_alloc(opt, ctx, gf, x, out);
+        CHECK(ggml_opt_alloc(opt, true) == named);
+        CHECK((std::strstr(ggml_opt_refusal(opt), "names none") != nullptr) == !named);
+        ggml_opt_free(opt);
+        ggml_backend_sched_reset(sched);
+        ggml_free(ctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx_static);
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(backend);
+}
+
 static void finish_step(mind & m) {
     bool complete = false;
     int calls = 0;
@@ -1046,6 +1081,7 @@ int main() {
     run_trains_through_broadcast_divisor();
     run_refuses_misshaped_gradient();
     run_a_ranking_score_needs_no_backward();
+    run_refuses_recompute_without_a_layer_output();
     run_label_projection(false);
     run_label_projection(true);
     for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {

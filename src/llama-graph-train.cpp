@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <vector>
 
@@ -54,6 +56,26 @@ void llm_graph_input_training_rows::set_input(const llama_ubatch * ubatch) {
             ggml_backend_tensor_set(rows, local.data(), 0, ggml_nbytes(rows));
         }
     }
+}
+
+// The models name it two ways: "l_out", and "l_last" where the layer hands on hyper-connected streams (qwen4exp,
+// deepseek4). Only "l_out" was known to the recompute, so Qwen4 trained with every layer's intermediates alive: 893 MiB
+// against 147 for a 128-row step of its 40-layer topology at toy width (the M5, 2026-12-25, test-walk-exact).
+bool llm_graph_is_layer_output(const ggml_tensor * node) {
+    const auto named = [&](const char * name) { return strncmp(ggml_get_name(node), name, strlen(name)) == 0; };
+    return named("l_out") || named("l_last");
+}
+
+uint32_t llm_graph_layers_named(ggml_cgraph * graph, uint32_t n_layer) {
+    std::vector<bool> named(n_layer, false);
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const ggml_tensor * node = ggml_graph_node(graph, i);
+        const char * layer = llm_graph_is_layer_output(node) ? strrchr(node->name, '-') : nullptr;
+        if (layer != nullptr && (uint32_t) atoi(layer + 1) < n_layer) {
+            named[atoi(layer + 1)] = true;
+        }
+    }
+    return (uint32_t) std::count(named.begin(), named.end(), true);
 }
 
 bool llm_graph_context::uses_flash_attn(ggml_tensor * bias, ggml_tensor * bias_idxs, ggml_tensor * sinks, ggml_tensor * v_mla) const {

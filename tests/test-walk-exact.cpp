@@ -1679,6 +1679,133 @@ static int tile_cost_gate(const common_params & params, llama_model * model, con
     return failed;
 }
 
+// One lesson as it is served: a context far longer than the reply, already in the cache (n_cached), on one of several
+// minds' own streams, flash attention on, the cache at a served type. What it was quoted, what its step asked for, and
+// the update it made. The admission refuses growth past `ceiling`: a wrong quote costs this machine nothing.
+struct served_lesson {
+    struct { uint32_t context, reply, tile; } rows = {};
+    ggml_type cache     = GGML_TYPE_F16;
+    bool      recompute = true;
+
+    std::map<std::string, size_t> quoted; // compute bytes by buffer type: what a node leases for the lesson
+    std::map<std::string, size_t> asked;  // the most any of its steps needed of each
+    std::string        failure; // "" when it learned
+    std::vector<float> update;
+
+    void run(const common_params & params, llama_model * model, const std::string & init, const std::vector<llama_token> & tokens) {
+        std::vector<llama_token> text(rows.context + rows.reply + 1); // the fixed text, repeated to the length asked
+        for (size_t i = 0; i < text.size(); ++i) { text[i] = tokens[i % tokens.size()]; }
+        const uint32_t minds = 3;
+        const llama_seq_id her = 1;
+        auto cp = common_context_params_to_llama(params);
+        cp.n_ctx = minds*GGML_PAD(rows.context + rows.reply + 256, 256);
+        cp.n_batch = cp.n_ubatch = 512;
+        cp.n_seq_max = minds;
+        cp.kv_unified = false;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k = cp.type_v = cache;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        llama_adapter_lora * adapter = llama_adapter_lora_init(model, init.c_str());
+        float scale = 1.0f;
+        GGML_ASSERT(ctx && adapter && llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+        const std::vector<float> before = adapter_params(adapter);
+        g_layout = adapter_layout(adapter);
+        char arch[64], experts[32];
+        GGML_ASSERT(llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0);
+        if (llama_model_meta_val_str(model, (std::string(arch) + ".expert_used_count").c_str(), experts, sizeof(experts)) > 0 && atoi(experts) > 0) {
+            GGML_ASSERT(llama_set_routing_capture(ctx, true) == LLAMA_ROUTING_CAPTURE_RECORDING); // as serving runs a mixture
+        }
+
+        llama_opt_params op{};
+        op.param_filter = llama_opt_param_filter_all;
+        op.get_opt_pars = sgd_pars;
+        op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+        op.adapter = adapter;
+        op.recompute = recompute;
+        op.walk_exact = true;
+        op.workspace_admission = [](ggml_backend_buffer_type_t buft, size_t required, size_t, void * data) {
+            // Recomputed, as a node serves it, no step may ask one byte past its quote, of any buffer type. Kept whole it
+            // is only the comparison: the allocator packs its earlier tiles up to 3.9% past the widest one priced (M5,
+            // 2026-12-25, 6 of 56 readings).
+            auto & lesson = *static_cast<served_lesson *>(data);
+            size_t & most = lesson.asked[ggml_backend_buft_name(buft)];
+            most = std::max(most, required);
+            const size_t quoted = lesson.quoted[ggml_backend_buft_name(buft)];
+            return !lesson.recompute || required <= quoted;
+        };
+        op.workspace_admission_data = this;
+        GGML_ASSERT(llama_opt_learn_cost(ctx, op, rows.tile, rows.reply, rows.context + rows.reply,
+            [](const llama_adapter_lora *, const char *, const char * buft, const char * kind, size_t bytes, bool, void * data) {
+                if (strcmp(kind, "shared_compute_required") == 0) { static_cast<served_lesson *>(data)->quoted[buft] += bytes; }
+            }, this));
+        GGML_ASSERT(llama_opt_init(ctx, model, op));
+
+        for (uint32_t at = 0; at < rows.context; at += cp.n_batch) {
+            llama_batch batch = llama_opt_batch_init((int32_t) cp.n_batch);
+            walk_batch_clear(batch);
+            for (uint32_t i = at; i < std::min(rows.context, at + cp.n_batch); ++i) {
+                walk_batch_add(batch, text[i], (llama_pos) i, { her }, false);
+            }
+            GGML_ASSERT(walk_decode(ctx, batch) == 0);
+            llama_opt_batch_free(batch);
+        }
+        ggml_opt_result_t result = ggml_opt_result_init();
+        const llama_token * reply = text.data() + rows.context;
+        llama_opt_learn_status status = LLAMA_OPT_LEARN_MORE;
+        if (llama_opt_learn_begin(ctx, her, (int32_t) rows.context, reply, reply + 1, (int32_t) rows.reply, nullptr, 0, result) && llama_opt_learn_tile(ctx, rows.tile)) {
+            while ((status = llama_opt_learn_step(ctx)) == LLAMA_OPT_LEARN_MORE) {}
+        }
+        if (status != LLAMA_OPT_LEARN_DONE) { failure = llama_opt_failure(ctx); }
+        ggml_opt_result_free(result);
+        llama_free(ctx);
+        update = adapter_params(adapter);
+        for (size_t i = 0; i < update.size(); ++i) { update[i] -= before[i]; }
+        llama_adapter_lora_free(adapter);
+    }
+};
+
+// what this catches (the M5, 2026-12-25 16:31Z): a lesson whose step asked the device for 82.4 GB, refused after eight
+// minutes of reading its context: Qwen4's layers were unknown to the recompute, so every layer's intermediates were
+// alive at once. A served lesson asks no more than its quote, holds less recomputed than kept, and learns the same
+// update either way. A model with one attention layer cannot tell, so ctest runs an eight-layer Qwen4.
+//   WALK_SERVED_COST="context,reply,tile[/...]" (a semicolon would split ctest's own list)
+static int served_cost_gate(const common_params & params, llama_model * model, const std::string & init,
+                            const std::vector<llama_token> & tokens, const char * cases) {
+    int failed = 0, measured = 0;
+    for (const char * p = cases; *p; ) {
+        served_lesson lesson;
+        int used = 0;
+        GGML_ASSERT(sscanf(p, "%u,%u,%u%n", &lesson.rows.context, &lesson.rows.reply, &lesson.rows.tile, &used) == 3);
+        GGML_ASSERT(lesson.rows.context > 0 && lesson.rows.tile > 0 && lesson.rows.tile <= lesson.rows.reply);
+        p += used;
+        if (*p == '/') { ++p; }
+        for (ggml_type cache : { GGML_TYPE_F16, GGML_TYPE_Q4_0 }) {
+            served_lesson recomputed = lesson, kept = lesson;
+            recomputed.cache = kept.cache = cache;
+            kept.recompute = false;
+            recomputed.run(params, model, init, tokens);
+            kept.run(params, model, init, tokens);
+            const bool learned = recomputed.failure.empty() && kept.failure.empty();
+            printf("  %s cache, context %u, reply %u, tile %u:%s%s%s\n", ggml_type_name(cache), lesson.rows.context, lesson.rows.reply,
+                    lesson.rows.tile, learned ? "" : "  FAILED: ", recomputed.failure.c_str(), kept.failure.c_str());
+            size_t recomputed_bytes = 0, kept_bytes = 0;
+            for (const auto & [buft, asked] : recomputed.asked) {
+                printf("    %-12s recomputed asked %zu of %zu bytes quoted, kept %zu of %zu\n", buft.c_str(), asked, recomputed.quoted[buft],
+                        kept.asked[buft], kept.quoted[buft]);
+                recomputed_bytes += asked;
+                kept_bytes       += kept.asked[buft];
+            }
+            const bool smaller = recomputed_bytes > 0 && recomputed_bytes < kept_bytes;
+            if (!smaller) { printf("    FAILED: recompute saved nothing\n"); }
+            const bool same = learned && same_step(compare("the served lesson, recomputed vs kept", recomputed.update, kept.update));
+            fflush(stdout);
+            failed |= !(learned && smaller && same);
+            ++measured;
+        }
+    }
+    return measured == 0 ? 1 : failed;
+}
+
 static void sparse_head_decode(const common_params & params, llama_model * model, const std::string & init,
                                const std::vector<llama_token> & tokens) {
     struct result {
@@ -1812,6 +1939,14 @@ int main(int argc, char ** argv) {
     if (const char * env = getenv("WALK_TILE_COST")) {
         if (const char * w = getenv("WALK_TILE_COST_WINDOW")) { g_window = (uint32_t) atoi(w); }
         const int failed = tile_cost_gate(params, model, init, tokens, env);
+        std::remove(init.c_str());
+        llama_model_free(model);
+        llama_backend_free();
+        return failed;
+    }
+
+    if (const char * env = getenv("WALK_SERVED_COST")) {
+        const int failed = served_cost_gate(params, model, init, tokens, env);
         std::remove(init.c_str());
         llama_model_free(model);
         llama_backend_free();
