@@ -2377,6 +2377,11 @@ int main(int argc, char ** argv) {
         llama_opt_learn_status progress;
         uint32_t tiled_units = 0, tiled_decoded = 0, tiled_most = 0; // every tiled step's work, for the receipt
         int yielded = 0;
+        int parks = 0;
+        llama_persona * parked = nullptr; // her lesson's sequence between two units (WALK_LIVE_PARK)
+        llama_seq_id parked_on = 0;       // the sequence she is bound to (WALK_LIVE_PARK_RESEAT moves her)
+        llama_persona * beside_her = nullptr; // the neighbour as a mind, once she trades streams with it (WALK_LIVE_PARK_RESEAT)
+        bool cancelled_away = false;      // WALK_LIVE_PARK_CANCEL: the walk was drained while she was saved out
         int graph_neighbour_turns = 0;
         bool shifted_neighbour_pending = false;
         bool injected_graph_failure = false;
@@ -2401,6 +2406,53 @@ int main(int argc, char ** argv) {
                     fprintf(stderr, "FAILED: one tiled unit decoded %u rows, past its tile of %s\n", unit.decoded, getenv("WALK_LIVE_TILE_ROWS"));
                     ++failures;
                 }
+            }
+            // WALK_LIVE_PARK. What this catches: a walk that must hold the Core from its first tile to its update. On
+            // a Core of one cell another mind's step needs her sequence out, so between two units her lesson is parked
+            // (saved to her blocks, her stream left empty), another mind decodes in the stream she left and leaves it,
+            // and she is bound back before her next unit. The step, her cache and the neighbour are held to the same
+            // assertions as the walk that never left (the M5, 2026-12-25: one walk held the Core 241.7 s and three
+            // turns waited 216-285 s behind it).
+            if (progress == LLAMA_OPT_LEARN_MORE && tiled && getenv("WALK_LIVE_PARK")) {
+                if (parked == nullptr) { parked = llama_persona_init(ctx, 0xA11CE, 1); }
+                GGML_ASSERT(parked != nullptr);
+                // WALK_LIVE_PARK_RESEAT. What this catches (the M5, 2026-12-25 19:22Z: a lesson's stream bound back with
+                // rebind=OtherSequence, its reply still naming the first; "inconsistent sequence positions", the seat
+                // quarantined): a reply that cannot follow its mind. She returns on the other sequence each time, and
+                // the mind that took the one she left stays there until she needs it again.
+                const llama_seq_id from = parked_on;
+                if (getenv("WALK_LIVE_PARK_RESEAT")) { parked_on = 1 - parked_on; }
+                const int32_t out = llama_persona_save(ctx, from, parked);
+                if (out != 0) { fprintf(stderr, "FAILED: her lesson could not be parked between tiles: %s\n", llama_persona_status_name(out)); }
+                GGML_ASSERT(out == 0);
+                GGML_ASSERT(llama_opt_learn_step(ctx) == LLAMA_OPT_LEARN_AWAY && ctx->opt_reply && "a step while she is away says so and the reply stays open");
+                // WALK_LIVE_PARK_CANCEL. What this catches (Cormac on 5f29b54f4): a walk cancelled while its mind is
+                // saved out (a Release, a stop, a shrink) whose reply never ends, so every later lesson on the context
+                // is refused. The drain ends it there, nothing applied; she never returns; a second lesson learns.
+                if (getenv("WALK_LIVE_PARK_CANCEL")) {
+                    const std::vector<float> before_cancel = adapter_params(adapter);
+                    GGML_ASSERT(llama_opt_learn_drain(ctx) && !ctx->opt_reply && "a drain while she is away ends the reply");
+                    GGML_ASSERT(adapter_params(adapter) == before_cancel && "a cancelled walk applied nothing");
+                    cancelled_away = true;
+                    break;
+                }
+                decode_span(ctx, from, neighbour, 0, 24); // another mind's step in the stream she left
+                if (parked_on != from) {
+                    // they trade streams, each moved as a mind is: the neighbour's save and bind pass the same hooks
+                    // with another identity, and must not claim her reply
+                    if (beside_her == nullptr) { beside_her = llama_persona_init(ctx, 0xB0B, 1); }
+                    GGML_ASSERT(beside_her != nullptr && llama_persona_save(ctx, parked_on, beside_her) == 0);
+                    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), from, -1, -1));
+                    GGML_ASSERT(llama_persona_bind(ctx, from, beside_her) == 0);
+                    llama_persona_settle(beside_her);
+                    GGML_ASSERT(ctx->opt_reply && ctx->opt_reply->away.gone && "another mind's bind does not claim her reply");
+                }
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), parked_on, -1, -1));
+                const int32_t back = llama_persona_bind(ctx, parked_on, parked);
+                if (back != 0) { fprintf(stderr, "FAILED: her lesson could not return between tiles: %s\n", llama_persona_status_name(back)); }
+                GGML_ASSERT(back == 0);
+                llama_persona_settle(parked);
+                ++parks;
             }
             if (progress == LLAMA_OPT_LEARN_MORE) {
                 if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS") && yielded == 0) {
@@ -2434,7 +2486,22 @@ int main(int argc, char ** argv) {
                     GGML_ASSERT(ctx->opt_reply->drain_graph);
                 }
                 if (!getenv("WALK_LIVE_NO_NEIGHBOUR") && !shifted_neighbour_pending && (!getenv("WALK_LIVE_GRAPH_CONTINUATION") || (getenv("WALK_LIVE_GRAPH_NEIGHBOUR") && yielded % 128 == 0))) {
-                    GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), 1) == neighbour_before.size());
+                    // the neighbour serves on whichever sequence she is not on (Cormac on 5f29b54f4: written into
+                    // sequence 1 while she was bound to it, it overwrote her lesson)
+                    const llama_seq_id beside = 1 - parked_on;
+                    // a sequence's state names its sequence, once in its header and once per cell: on sequence 0 the
+                    // neighbour's turn is the control's with exactly those bytes naming 0, and no other byte
+                    auto turn_as_wanted = [&](const std::vector<uint8_t> & got) {
+                        if (beside == 1) { return got == want_neighbour_turn; }
+                        size_t named = 0;
+                        for (size_t b = 0; b < got.size() && got.size() == want_neighbour_turn.size(); ++b) {
+                            if (got[b] == want_neighbour_turn[b]) { continue; }
+                            if (got[b] != 0 || want_neighbour_turn[b] != 1) { return false; }
+                            ++named;
+                        }
+                        return got.size() == want_neighbour_turn.size() && named >= 202; // 201 cells and a header, per memory
+                    };
+                    GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), beside) == neighbour_before.size());
                     if (getenv("WALK_LIVE_GRAPH_SHIFT") && graph_neighbour_turns == 0 && llama_memory_can_shift(llama_get_memory(ctx))) {
                         // A queued K shift must not be consumed or silently skipped beside a retained graph.
                         llama_memory_seq_add(llama_get_memory(ctx), 1, 0, -1, 1);
@@ -2465,15 +2532,49 @@ int main(int argc, char ** argv) {
                         }
                         GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), 1) == neighbour_before.size());
                     }
-                    decode_span(ctx, 1, neighbour + 200, 200, 1);
+                    decode_span(ctx, beside, neighbour + 200, 200, 1);
                     ++graph_neighbour_turns;
-                    if (getenv("WALK_LIVE_TILES") && seq_state(ctx, 1) != want_neighbour_turn) { const auto got_n = seq_state(ctx, 1); size_t diff = 0, first = SIZE_MAX; for (size_t b = 0; b < std::min(got_n.size(), want_neighbour_turn.size()); ++b) { if (got_n[b] != want_neighbour_turn[b]) { ++diff; first = std::min(first, b); } } fprintf(stderr, "DEBUG neighbour differs at yield %d: size %zu vs %zu, %zu bytes differ, first at %zu\n", yielded, got_n.size(), want_neighbour_turn.size(), diff, first); }
-                    GGML_ASSERT(seq_state(ctx, 1) == want_neighbour_turn);
+                    if (getenv("WALK_LIVE_TILES") && !turn_as_wanted(seq_state(ctx, beside))) { const auto got_n = seq_state(ctx, beside); size_t diff = 0, first = SIZE_MAX; for (size_t b = 0; b < std::min(got_n.size(), want_neighbour_turn.size()); ++b) { if (got_n[b] != want_neighbour_turn[b]) { ++diff; first = std::min(first, b); } } fprintf(stderr, "DEBUG neighbour differs at yield %d: size %zu vs %zu, %zu bytes differ, first at %zu\n", yielded, got_n.size(), want_neighbour_turn.size(), diff, first); }
+                    GGML_ASSERT(turn_as_wanted(seq_state(ctx, beside)));
                 }
                 ++yielded;
             }
         } while (progress == LLAMA_OPT_LEARN_MORE);
         if (tiled_units > 0) { printf("  tiled units: %u, %u rows decoded, at most %u in one\n", tiled_units, tiled_decoded, tiled_most); }
+        if (cancelled_away) {
+            // she never returns: her blocks are freed, and the context learns its next lesson
+            llama_persona_free(parked);
+            if (beside_her != nullptr) { llama_persona_free(beside_her); }
+            if (tile_result) { ggml_opt_result_free(tile_result); }
+            const std::vector<float> before_next = adapter_params(adapter);
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+            GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+            const bool begun = llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, nullptr);
+            if (!begun) { fprintf(stderr, "FAILED: the next lesson after a walk cancelled away: %s\n", llama_opt_failure(ctx)); }
+            GGML_ASSERT(begun);
+            GGML_ASSERT(llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8));
+            llama_opt_learn_status next = LLAMA_OPT_LEARN_MORE;
+            while (next == LLAMA_OPT_LEARN_MORE) { next = llama_opt_learn_step(ctx); }
+            GGML_ASSERT(next == LLAMA_OPT_LEARN_DONE);
+            GGML_ASSERT(adapter_params(adapter) != before_next && "the next lesson learned");
+            llama_free(ctx);
+            llama_adapter_lora_free(adapter);
+            printf("  cancelled while she was away: the reply ended, nothing applied; the next lesson on the context learned\n");
+            continue;
+        }
+        if (parked_on != 0) { // the checks below read her on sequence 0: she moves home, as any mind does
+            GGML_ASSERT(llama_persona_save(ctx, parked_on, parked) == 0);
+            GGML_ASSERT(llama_persona_save(ctx, 0, beside_her) == 0);
+            GGML_ASSERT(llama_persona_bind(ctx, 0, parked) == 0);
+            llama_persona_settle(parked);
+            GGML_ASSERT(llama_persona_bind(ctx, 1, beside_her) == 0);
+            llama_persona_settle(beside_her);
+            parked_on = 0;
+        }
+        if (getenv("WALK_LIVE_PARK")) {
+            printf("  parked between units: %d times\n", parks);
+            GGML_ASSERT(parks > 1 && "WALK_LIVE_PARK asks for a tiled walk (WALK_LIVE_TILES)");
+        }
         if (tile_result) { double loss = 0, unc = 0; ggml_opt_result_loss(tile_result, &loss, &unc); printf("  DEBUG tiled walk: training loss %f\n", loss); ggml_opt_result_free(tile_result); }
         GGML_ASSERT(yielded >= 1);
         if (injected_graph_failure) {
@@ -2759,6 +2860,8 @@ int main(int argc, char ** argv) {
             std::remove(checkpoint.c_str());
             printf("  generation restore: prepare refusal unchanged, aLoRA exact, addresses stable, changed weights restored, next step equivalent, quarantine recovered\n");
         }
+        if (beside_her != nullptr) { llama_persona_free(beside_her); }
+        if (parked != nullptr) { llama_persona_free(parked); } // after every read of her sequence: her blocks are what the stream views
         llama_free(ctx);
         const std::vector<float> after = adapter_params(adapter);
         llama_adapter_lora_free(adapter);

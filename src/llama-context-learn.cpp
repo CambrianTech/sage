@@ -115,6 +115,7 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
 // existing stable-restoration path; no optimizer, KV, or completed update is discarded.
 bool llama_context::opt_learn_drain() {
     if (!opt_reply) { return false; }
+    if (opt_reply_drained_away()) { return true; } // Continuum: llama-context-learn-park.cpp
     if (opt_reply->graph_preparing) {
         ggml_opt_alloc_cancel(opt_ctx);
         opt_reply->graph_preparing = false;
@@ -146,6 +147,15 @@ bool llama_context::opt_learn_drain() {
     return true;
 }
 
+void llama_context::opt_shadow_quarantine() {
+    ggml_opt_eval_quarantine(opt_ctx);
+    if (opt_shadow) {
+        auto * shadow = const_cast<llama_adapter_lora *>(opt_shadow);
+        shadow->restore_quarantined = true;
+        loras->erase(shadow);
+    }
+}
+
 bool llama_context::opt_learn_needs_gradient() const {
     return opt_reply && !opt_reply->restoring && opt_reply->cursor < opt_reply->n_train;
 }
@@ -157,6 +167,7 @@ llama_opt_learn_status llama_context::opt_learn_step() {
         opt_fail("no live reply is active");
         return LLAMA_OPT_LEARN_FAILED;
     }
+    if (opt_reply_is_away()) { return LLAMA_OPT_LEARN_AWAY; } // Continuum: llama-context-learn-park.cpp
     auto & s = *opt_reply;
     if (!opt_tiles_past_ubatch()) { return LLAMA_OPT_LEARN_MORE; } // Continuum: a reply past one ubatch walks in tiles (llama-context-learn-tiles.cpp)
     if (s.graph_meta) {
@@ -185,12 +196,7 @@ llama_opt_learn_status llama_context::opt_learn_step() {
             // Release graph custody only after quiescence. Preserve uncertain writes,
             // quarantine the shadow, and restore the served sequence with stable weights.
             s.failure = "learning graph failed; parameter effects uncertain; shadow quarantined";
-            ggml_opt_eval_quarantine(opt_ctx);
-            if (opt_shadow) {
-                auto * shadow = const_cast<llama_adapter_lora *>(opt_shadow);
-                shadow->restore_quarantined = true;
-                loras->erase(shadow);
-            }
+            opt_shadow_quarantine();
             s.graph_meta.reset();
             s.graph_result->reset();
             s.cursor = s.n_train;

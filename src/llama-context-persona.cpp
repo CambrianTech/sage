@@ -334,6 +334,7 @@ int32_t llama_persona_save(llama_context * ctx, llama_seq_id seq_id, llama_perso
     const llama_persona_move moved = ctx->persona_save(seq_id, persona->blocks, identity_of(persona));
     if (moved == llama_persona_move::done) {
         persona->routing = ctx->routing_take(seq_id);
+        ctx->opt_reply_left(seq_id, persona->tokens->persona(), persona->tokens->epoch()); // llama-context-learn-park.cpp
     }
     return (int32_t) moved;
 }
@@ -342,6 +343,7 @@ int32_t llama_persona_load(llama_context * ctx, llama_seq_id seq_id, uint32_t st
     const llama_persona_move moved = ctx->persona_load(seq_id, stream, persona->blocks, identity_of(persona));
     if (moved == llama_persona_move::done) {
         ctx->routing_give(seq_id, std::move(persona->routing));
+        ctx->opt_reply_returned(seq_id, persona->tokens->persona(), persona->tokens->epoch()); // llama-context-learn-park.cpp
     }
     return (int32_t) moved;
 }
@@ -350,6 +352,7 @@ int32_t llama_persona_bind(llama_context * ctx, llama_seq_id seq_id, llama_perso
     const llama_persona_move moved = ctx->persona_bind(seq_id, persona->blocks, identity_of(persona));
     if (moved == llama_persona_move::done) {
         ctx->routing_give(seq_id, std::move(persona->routing));
+        ctx->opt_reply_returned(seq_id, persona->tokens->persona(), persona->tokens->epoch()); // llama-context-learn-park.cpp
     }
     return (int32_t) moved;
 }
