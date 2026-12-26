@@ -24,6 +24,7 @@
 #include "../src/llama-context.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-recurrent.h"
+#include "../src/llama-persona.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2077,6 +2078,7 @@ int main(int argc, char ** argv) {
             auto cp = common_context_params_to_llama(params);
             cp.n_ctx = 2*WINDOW; cp.n_batch = WINDOW; cp.n_ubatch = WINDOW; cp.n_seq_max = 2; cp.kv_unified = !streams || pool;
             if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS")) { cp.n_ctx = 3*WINDOW; cp.n_seq_max = 3; }
+            if (getenv("WALK_LIVE_SHARED")) { cp.n_ctx = 4*WINDOW; cp.n_seq_max = 3; } // the donor is a third sequence
             if (getenv("WALK_LIVE_GRAPH_SMALL_UBATCH")) { cp.n_ubatch = WINDOW / 8; }
             if (getenv("WALK_LIVE_SMALL_RESTORE_BATCH")) { cp.n_batch = cp.n_ubatch = WINDOW / 8; }
             cp.flash_attn_type = streams ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -2333,6 +2335,43 @@ int main(int argc, char ** argv) {
             decode_span(ctx, 1, neighbour, 0, 200);
             decode_span(ctx, 0, tokens.data(), 0, r0);
             decode_span(ctx, 2, neighbour, 0, 200);
+        }
+        // WALK_LIVE_SHARED. What this catches (IN-PROCESS-LEARNING, law 1: "her context comes from her cache ... never
+        // prefilled again for learning"): a lesson whose sequence takes her context by reference must learn the step a
+        // lesson that prefilled that context itself learns, leave her (the donor) untouched however far she has moved
+        // on, and survive either of them letting go first. The donor decodes her context on a third sequence, takes a
+        // checkpoint there, decodes 32 tokens more, and the lesson's emptied sequence takes the head with
+        // llama_persona_share: attention cells by reference, the checkpoint's recurrent rows in a cell of its own.
+        // WALK_LIVE_SHARED=donor_first: the donor lets go before the walk's first unit. A pool only.
+        const llama_seq_id donor = 2;
+        std::vector<uint8_t> donor_moved_on;
+        const char * shared = getenv("WALK_LIVE_SHARED");
+        const bool donor_first = shared != nullptr && strcmp(shared, "donor_first") == 0;
+        if (shared != nullptr) {
+            GGML_ASSERT(pool && "WALK_LIVE_SHARED shares cells inside one pool: run it with WALK_LIVE_POOL_ONLY=1");
+            const std::vector<uint8_t> prefilled = seq_state(ctx, 0);
+            decode_span(ctx, donor, tokens.data(), 0, r0);
+            llama_persona_checkpoint head;
+            const llama_persona_identity who { 0xD, 1 };
+            GGML_ASSERT(ctx->persona_checkpoint(donor, head.blocks, who) == llama_persona_move::done);
+            decode_span(ctx, donor, neighbour, r0, 32);
+            donor_moved_on = seq_state(ctx, donor);
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+            const int32_t took_head = llama_persona_share(ctx, donor, 0, &head);
+            if ((llama_persona_move) took_head != llama_persona_move::done) {
+                fprintf(stderr, "FAILED: the lesson's sequence was refused the donor's head: status %d\n", (int) took_head);
+                return 1;
+            }
+            const bool as_prefilled = seq_state(ctx, 0) == prefilled;
+            printf("  shared head: the lesson's sequence holds %d tokens by reference, %s what prefilling them left; the donor is 32 past\n",
+                    (int) r0, as_prefilled ? "byte-identical to" : "DIFFERENT from");
+            if (!as_prefilled) {
+                fprintf(stderr, "FAILED: a shared head is not the context the lesson would have prefilled\n");
+                ++failures;
+            }
+            if (donor_first) {
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1));
+            }
         }
         // WALK_LIVE_NO_RESULT: the reply asks for no loss sums, as a caller that reads none does (Cormac on sage #225:
         // a null result crashed the kept walk's size)
@@ -2980,6 +3019,19 @@ int main(int argc, char ** argv) {
         }
         const bool her_ok = her_after == want_her;
         const bool nb_ok  = neighbour_after == neighbour_before;
+        if (shared != nullptr && !donor_first) {
+            // the lesson lets go first: the donor is as she was through the whole walk and after it, and still decodes
+            const bool through = seq_state(ctx, donor) == donor_moved_on;
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+            const bool after_release = seq_state(ctx, donor) == donor_moved_on;
+            decode_span(ctx, donor, neighbour + 32, r0 + 32, 1);
+            printf("  shared head: the donor %s through the walk and %s after the lesson let go\n",
+                    through ? "byte-identical" : "CHANGED", after_release ? "byte-identical" : "CHANGED");
+            if (!through || !after_release) {
+                fprintf(stderr, "FAILED: a lesson on a shared head disturbed the donor\n");
+                ++failures;
+            }
+        }
         printf("  live sequence: her cache %s a stable decode of the reply; the neighbour %s\n",
                 her_ok ? "byte-identical to" : "DIFFERS from", nb_ok ? "byte-identical" : "CHANGED");
         if (!her_ok || !nb_ok) {
