@@ -1889,8 +1889,12 @@ int main(int argc, char ** argv) {
             double mib[3] = { 0, 0, 0 };
             // explicit attention at an F32 cache; flash at an f16 cache; flash at q8_0 (her lane's cache)
             const ggml_type types[3] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 };
+            // WALK_MEASURE_CACHE=q4_0|q8_0|f16: that one flash arm alone (q4_0 is what the M5 serves, and no arm above)
+            const char * only = getenv("WALK_MEASURE_CACHE");
+            const ggml_type one = only == nullptr ? GGML_TYPE_COUNT : strcmp(only, "q4_0") == 0 ? GGML_TYPE_Q4_0 : strcmp(only, "q8_0") == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
             for (int a = 0; a < 3; ++a) {
-                g_cache_type = types[a];
+                if (only != nullptr && a != 2) { continue; }
+                g_cache_type = only != nullptr ? one : types[a];
                 step_delta(params, model, init, long_tokens, reply, chunk, true);
                 mib[a] = g_last_graph_bytes / 1048576.0;
             }
