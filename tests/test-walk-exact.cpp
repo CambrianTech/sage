@@ -1891,7 +1891,11 @@ int main(int argc, char ** argv) {
             const ggml_type types[3] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 };
             // WALK_MEASURE_CACHE=q4_0|q8_0|f16: that one flash arm alone (q4_0 is what the M5 serves, and no arm above)
             const char * only = getenv("WALK_MEASURE_CACHE");
-            const ggml_type one = only == nullptr ? GGML_TYPE_COUNT : strcmp(only, "q4_0") == 0 ? GGML_TYPE_Q4_0 : strcmp(only, "q8_0") == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            const ggml_type one = only == nullptr ? GGML_TYPE_COUNT : strcmp(only, "q4_0") == 0 ? GGML_TYPE_Q4_0 : strcmp(only, "q8_0") == 0 ? GGML_TYPE_Q8_0 : strcmp(only, "f16") == 0 ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
+            if (only != nullptr && one == GGML_TYPE_COUNT) {
+                fprintf(stderr, "WALK_MEASURE_CACHE=%s: q4_0, q8_0 or f16\n", only);
+                return 1;
+            }
             for (int a = 0; a < 3; ++a) {
                 if (only != nullptr && a != 2) { continue; }
                 g_cache_type = only != nullptr ? one : types[a];

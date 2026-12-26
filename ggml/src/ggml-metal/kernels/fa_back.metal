@@ -602,19 +602,24 @@ kernel void kernel_flash_attn_back_dq(
             l *= r;
             a *= r;
             m  = mn;
+            // a masked key contributes nothing and is never multiplied: its dP may be NaN (0 x NaN is NaN)
             float e[FAB_BC];
             for (int c = 0; c < FAB_BC; ++c) {
-                e[c] = sc[c] == -INFINITY ? 0.0f : exp(sc[c] - m);
-                l += e[c];
-                a += e[c]*sdp[tiitg*FAB_BC + c];
+                e[c] = 0.0f;
+                if (sc[c] != -INFINITY) {
+                    e[c] = exp(sc[c] - m);
+                    l += e[c];
+                    a += e[c]*sdp[tiitg*FAB_BC + c];
+                }
             }
             if (!centred && l > 0.0f) {
                 cen     = a/l;
                 centred = true;
             }
             for (int c = 0; c < FAB_BC; ++c) {
-                sp [tiitg*FAB_BC + c] = (half) e[c];
-                sds[tiitg*FAB_BC + c] = (half) (e[c]*(sdp[tiitg*FAB_BC + c] - cen)*args.scale);
+                const bool in = sc[c] != -INFINITY;
+                sp [tiitg*FAB_BC + c] = in ? (half) e[c] : 0.0h;
+                sds[tiitg*FAB_BC + c] = in ? (half) (e[c]*(sdp[tiitg*FAB_BC + c] - cen)*args.scale) : 0.0h;
             }
             for (int c = 0; c < FAB_BR; ++c) {
                 srs[tiitg*FAB_BR + c] = c == tiitg ? r : 0.0f;

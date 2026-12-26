@@ -61,14 +61,20 @@ struct test_flash_attn_back : public test_case {
     const ggml_type type_kv;
     const int64_t   kv0; // the first key row with a dK/dV (a frozen prefix before it)
     const int64_t   pool; // > 0: k and v hold `pool` rows and the keys are `kv` of them through a row list, scattered
+    // what this catches: a key masked to every query holds NaN in k and v (a cache row nothing wrote), and the
+    // gradient must come out finite and equal to the CPU's: no product may touch a masked key (0 x NaN is NaN).
+    // Keys 16..48 are two whole key tiles, 70 and 71 lie inside one (F16 k and v, no pool).
+    const bool      nan_masked;
 
     std::string vars() override {
-        return VARS_TO_STR8(hs, nh, nhkv, kv, nb, type_kv, kv0, pool);
+        return VARS_TO_STR8(hs, nh, nhkv, kv, nb, type_kv, kv0, pool) + ",nan_masked=" + std::to_string((int) nan_masked);
     }
 
     test_flash_attn_back(int64_t hs = 128, int64_t nh = 8, int64_t nhkv = 2, int64_t kv = 512, int64_t nb = 64, ggml_type type_kv = GGML_TYPE_F16,
-            int64_t kv0 = 0, int64_t pool = 0)
-        : hs(hs), nh(nh), nhkv(nhkv), kv(kv), nb(nb), type_kv(type_kv), kv0(kv0), pool(pool) {}
+            int64_t kv0 = 0, int64_t pool = 0, bool nan_masked = false)
+        : hs(hs), nh(nh), nhkv(nhkv), kv(kv), nb(nb), type_kv(type_kv), kv0(kv0), pool(pool), nan_masked(nan_masked) {}
+
+    bool key_out(int64_t j) const { return nan_masked && ((j >= 16 && j < 48) || j == 70 || j == 71); }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hs, nb, nh);
@@ -95,6 +101,29 @@ struct test_flash_attn_back : public test_case {
                 ggml_backend_tensor_set(t, ids.data(), 0, ids.size()*sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
+            }
+        }
+        if (!nan_masked) {
+            return;
+        }
+        GGML_ASSERT(type_kv == GGML_TYPE_F16 && pool == 0);
+        const ggml_fp16_t out = ggml_fp32_to_fp16(-INFINITY);
+        const ggml_fp16_t bad = ggml_fp32_to_fp16(NAN);
+        const std::vector<ggml_fp16_t> row((size_t) hs, bad);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t j = 0; j < kv; ++j) {
+                if (!key_out(j)) {
+                    continue;
+                }
+                if (strcmp(t->name, "m") == 0) {
+                    for (int64_t i = 0; i < nb; ++i) {
+                        ggml_backend_tensor_set(t, &out, (size_t) (i*kv + j)*sizeof(out), sizeof(out));
+                    }
+                } else if (strcmp(t->name, "k") == 0 || strcmp(t->name, "v") == 0) {
+                    for (int64_t h = 0; h < nhkv; ++h) {
+                        ggml_backend_tensor_set(t, row.data(), (size_t) ((h*kv + j)*hs)*sizeof(bad), row.size()*sizeof(bad));
+                    }
+                }
             }
         }
     }
