@@ -89,6 +89,7 @@ public:
     void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) override;
     void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) override;
     llama_persona_move persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const override; // llama-persona-share.cpp: refused, her indexer keys are not shared yet
+    void persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) override; // llama-persona-share.cpp
     // her indexer keys follow her attention and recurrent storage in her one run of memory, in a pool or on a stream
     // of her own (where both caches page): llama-persona-hybrid-idx.cpp
     size_t persona_storage_bytes() const override;
@@ -162,6 +163,7 @@ private:
     // with her and come back with her. give() restores them only where her cells are the slot's cells exactly.
     void persona_layout_take(llama_seq_id seq_id, llama_persona_idx_layout & out);
     bool persona_layout_give(llama_seq_id seq_id, llama_persona_idx_layout & in);
+    void persona_layout_share(llama_seq_id donor, llama_seq_id her, llama_pos head_end);
 
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;

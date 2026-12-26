@@ -1062,6 +1062,22 @@ void llama_memory_hybrid_idx::persona_layout_take(llama_seq_id seq_id, llama_per
     sq.j_next = 0;
 }
 
+// Continuum fork (llama-persona-share.cpp): `her` sequence has just taken the donor's cells below `head_end` by
+// reference. A pool's key lies in its LAST member's row (kpool_build_state), and both sequences group from the same
+// first position, so every pool that ends below the head is one pool for both, pooled once in a row they both read;
+// the pool that straddles the head ends in a cell of her own. Her layout is regrouped from the cells she now holds
+// (whatever her sequence id grouped before is not hers), and only pools ending at or past the head are hers to pool:
+// nothing is written to a row the donor reads. A regroup the donor still has pending below the head is hers too.
+void llama_memory_hybrid_idx::persona_layout_share(llama_seq_id donor, llama_seq_id her, llama_pos head_end) {
+    if (kpool_lay != nullptr) {
+        auto & sq = kpool_lay->seqs[her];
+        sq.cells.clear();
+        sq.pools.clear();
+        sq.j_next = 0;
+    }
+    mem_idx_stale[her] = std::min(head_end, mem_idx_stale[donor]);
+}
+
 bool llama_memory_hybrid_idx::persona_layout_give(llama_seq_id seq_id, llama_persona_idx_layout & in) {
     if (!in.held || kpool_lay == nullptr || mem_idx == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
         in.drop();

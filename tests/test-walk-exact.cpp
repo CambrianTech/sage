@@ -2349,14 +2349,16 @@ int main(int argc, char ** argv) {
         const bool donor_first = shared != nullptr && strcmp(shared, "donor_first") == 0;
         if (shared != nullptr) {
             GGML_ASSERT(pool && "WALK_LIVE_SHARED shares cells inside one pool: run it with WALK_LIVE_POOL_ONLY=1");
+            // her own cells are let go first, so the donor's head takes the low cells she held and her reply lands
+            // above them: a sequence's state is written in cell order, and the control's is position order
             const std::vector<uint8_t> prefilled = seq_state(ctx, 0);
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
             decode_span(ctx, donor, tokens.data(), 0, r0);
             llama_persona_checkpoint head;
             const llama_persona_identity who { 0xD, 1 };
             GGML_ASSERT(ctx->persona_checkpoint(donor, head.blocks, who) == llama_persona_move::done);
             decode_span(ctx, donor, neighbour, r0, 32);
             donor_moved_on = seq_state(ctx, donor);
-            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
             const int32_t took_head = llama_persona_share(ctx, donor, 0, &head);
             if ((llama_persona_move) took_head != llama_persona_move::done) {
                 fprintf(stderr, "FAILED: the lesson's sequence was refused the donor's head: status %d\n", (int) took_head);
@@ -3004,6 +3006,19 @@ int main(int argc, char ** argv) {
         }
         if (beside_her != nullptr) { llama_persona_free(beside_her); }
         if (parked != nullptr) { llama_persona_free(parked); } // after every read of her sequence: her blocks are what the stream views
+        if (shared != nullptr && !donor_first) {
+            // the lesson lets go first: the donor is as she was through the whole walk and after it, and still decodes
+            const bool through = seq_state(ctx, donor) == donor_moved_on;
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+            const bool after_release = seq_state(ctx, donor) == donor_moved_on;
+            decode_span(ctx, donor, neighbour + 32, r0 + 32, 1);
+            printf("  shared head: the donor %s through the walk and %s after the lesson let go\n",
+                    through ? "byte-identical" : "CHANGED", after_release ? "byte-identical" : "CHANGED");
+            if (!through || !after_release) {
+                fprintf(stderr, "FAILED: a lesson on a shared head disturbed the donor\n");
+                ++failures;
+            }
+        }
         llama_free(ctx);
         const std::vector<float> after = adapter_params(adapter);
         llama_adapter_lora_free(adapter);
@@ -3019,19 +3034,6 @@ int main(int argc, char ** argv) {
         }
         const bool her_ok = her_after == want_her;
         const bool nb_ok  = neighbour_after == neighbour_before;
-        if (shared != nullptr && !donor_first) {
-            // the lesson lets go first: the donor is as she was through the whole walk and after it, and still decodes
-            const bool through = seq_state(ctx, donor) == donor_moved_on;
-            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
-            const bool after_release = seq_state(ctx, donor) == donor_moved_on;
-            decode_span(ctx, donor, neighbour + 32, r0 + 32, 1);
-            printf("  shared head: the donor %s through the walk and %s after the lesson let go\n",
-                    through ? "byte-identical" : "CHANGED", after_release ? "byte-identical" : "CHANGED");
-            if (!through || !after_release) {
-                fprintf(stderr, "FAILED: a lesson on a shared head disturbed the donor\n");
-                ++failures;
-            }
-        }
         printf("  live sequence: her cache %s a stable decode of the reply; the neighbour %s\n",
                 her_ok ? "byte-identical to" : "DIFFERS from", nb_ok ? "byte-identical" : "CHANGED");
         if (!her_ok || !nb_ok) {

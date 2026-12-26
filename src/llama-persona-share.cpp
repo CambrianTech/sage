@@ -117,9 +117,33 @@ void llama_memory_hybrid::persona_commit_share(llama_seq_id donor, llama_seq_id 
     mem_recr->persona_commit_share_rows(her, head, slot);
 }
 
+// A sparse-attention memory keeps one indexer key a position beside the attention's cells (same size, streams and
+// slots, so cell j is one token in both): her sequence joins the donor's indexer cells below the head as it joins
+// the attention's, by reference, and her pools are regrouped over them (persona_layout_share).
 llama_persona_move llama_memory_hybrid_idx::persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
-    (void) donor; (void) her; (void) head; (void) slot;
-    return llama_persona_move::unsupported;
+    const llama_persona_move hybrid = llama_memory_hybrid::persona_check_share(donor, her, head, slot);
+    if (hybrid != llama_persona_move::done || mem_idx == nullptr) {
+        return hybrid;
+    }
+    if (donor < 0 || donor >= LLAMA_MAX_SEQ || her >= LLAMA_MAX_SEQ) {
+        return llama_persona_move::invalid_seq;
+    }
+    if (mem_idx->seq_pos_max(her) >= 0) {
+        return llama_persona_move::seq_holds_state;
+    }
+    // the donor's indexer keys run through the head from where her attention starts
+    if (mem_idx->seq_pos_max(donor) < head.pos || mem_idx->seq_pos_min(donor) != get_mem_attn()->seq_pos_min(donor)) {
+        return llama_persona_move::checkpoint_stale;
+    }
+    return llama_persona_move::done;
+}
+
+void llama_memory_hybrid_idx::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
+    llama_memory_hybrid::persona_commit_share(donor, her, head, slot);
+    if (mem_idx != nullptr) {
+        mem_idx->seq_cp(donor, her, 0, head.pos + 1);
+        persona_layout_share(donor, her, head.pos + 1);
+    }
 }
 
 llama_persona_move llama_context::persona_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head) {
