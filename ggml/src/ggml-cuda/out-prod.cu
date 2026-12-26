@@ -40,6 +40,15 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
+    // A single reduction row has no second element along K. Present B as
+    // [1,n] to BLAS with its actual N stride. A transposed [1,n] may have
+    // equal strides; interleaved heads may instead stride N by a whole
+    // head group. Neither requires materializing a contiguous gradient.
+    const bool src1_T = ne11 == 1 || ggml_is_transposed(src1);
+    const cublasOperation_t src1_cublas_op = src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
+    const int64_t ldb = (src1_T ? nb10 : nb11) / sizeof(float);
+    GGML_ASSERT(ne11 == 1 || (src1_T ? nb11 : nb10) == sizeof(float));
+
     // A quantized (or F16/BF16) src0: the backward of mul_mat(W, x) w.r.t. x is
     // out_prod(W, grad^T), so training a LoRA on a resident quantized base needs this
     // op to read W as it is stored. The CPU backend dispatches every quantized type here
@@ -80,13 +89,12 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             // F32's exponent range, and its rounding sits far inside the op's parity bound.
             const to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(src0->type);
             const to_bf16_nc_cuda_t src1_to_bf16 = ggml_get_to_bf16_nc_cuda(GGML_TYPE_F32);
-            const bool src1_T_bf = ggml_is_transposed(src1);
             if (to_bf16 != nullptr && src1_to_bf16 != nullptr &&
-                (src1_T_bf ? nb11 : nb10) == sizeof(float)) {
+                (src1_T ? nb11 : nb10) == sizeof(float)) {
                 // src1 as stored: a fast dim of f contiguous floats, `other` rows at `ld_src`.
-                const int64_t f      = src1_T_bf ? ne11 : ne10;
-                const int64_t other  = src1_T_bf ? ne10 : ne11;
-                const int64_t ld_src = (src1_T_bf ? nb10 : nb11) / sizeof(float);
+                const int64_t f      = src1_T ? ne11 : ne10;
+                const int64_t other  = src1_T ? ne10 : ne11;
+                const int64_t ld_src = ldb;
                 ggml_cuda_pool_alloc<nv_bfloat16> src1_bf(ctx.pool(), f * other);
                 src1_to_bf16(src1->data, src1_bf.get(), f, other, 1, 1, ld_src, f * other, f * other, stream);
                 CUDA_CHECK(cudaGetLastError());
@@ -100,16 +108,15 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 cublasHandle_t handle = ctx.cublas_handle();
                 const float alpha = 1.0f;
                 const int64_t ldc = nb1 / sizeof(float);
-                const cublasOperation_t src1_op = src1_T_bf ? CUBLAS_OP_N : CUBLAS_OP_T;
                 for (int64_t r0 = 0; r0 < ne01; r0 += rows_per_block) {
                     const int64_t rows = std::min<int64_t>(rows_per_block, ne01 - r0);
                     to_bf16((const char *) src0->data + r0 * nb01, w_bf.get(), rows * ne00, stream);
                     CUDA_CHECK(cudaGetLastError());
                     // same k offsets as the F32 path, on the dense copy (ld = f)
-                    const nv_bfloat16 * src1_block = src1_bf.get() + (src1_T_bf ? r0 : r0 * f);
+                    const nv_bfloat16 * src1_block = src1_bf.get() + (src1_T ? r0 : r0 * f);
                     const float beta = r0 == 0 ? 0.0f : 1.0f;
                     CUBLAS_CHECK(
-                        cublasGemmEx(handle, CUBLAS_OP_N, src1_op,
+                        cublasGemmEx(handle, CUBLAS_OP_N, src1_cublas_op,
                                 ne0, ne1, rows,
                                 &alpha, w_bf.get(), CUDA_R_16BF, ne00,
                                         src1_block, CUDA_R_16BF, f,
@@ -129,10 +136,6 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             cublasHandle_t handle = ctx.cublas_handle();
             const float alpha = 1.0f;
             const int64_t ldc = nb1 / sizeof(float);
-            const bool src1_T = ggml_is_transposed(src1);
-            const cublasOperation_t src1_cublas_op = src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
-            const int64_t ldb = (src1_T ? nb10 : nb11) / sizeof(float);
-            GGML_ASSERT((src1_T ? nb11 : nb10) == sizeof(float));
             for (int64_t r0 = 0; r0 < ne01; r0 += rows_per_block) {
                 const int64_t rows = std::min<int64_t>(rows_per_block, ne01 - r0);
                 to_fp32((const char *) src0->data + r0 * nb01, tmp, rows * ne00, stream);
@@ -180,11 +183,6 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const float beta = 0.0f;
 
     const int64_t ldc = nb1  / sizeof(float);
-
-    const bool src1_T = ggml_is_transposed(src1);
-    const cublasOperation_t src1_cublas_op =  src1_T ? CUBLAS_OP_N : CUBLAS_OP_T;
-    const int64_t           ldb            = (src1_T ?        nb10 :        nb11) /  sizeof(float);
-    GGML_ASSERT(                             (src1_T ?        nb11 :        nb10) == sizeof(float));
 
     // data strides in dimensions 2/3
     // s02/s03: src0's strides in dims 2/3, set above per src0's storage (F32 view or the dense copy).
