@@ -2622,6 +2622,25 @@ extern "C" {
     // the rows it trained. The lane's measure of one unit's work, and the proof no unit does more than its tile.
     struct llama_opt_learn_unit { uint32_t decoded; uint32_t trained; };
     LLAMA_API struct llama_opt_learn_unit llama_opt_learn_last_unit(const struct llama_context * ctx);
+    // Continuum (llama-context-learn-keep.cpp; IN-PROCESS-LEARNING.md, "Across a stop"): an open tiled walk kept over
+    // a stop. Everything a walk's reverse tiles have produced is its gradient so far (the K/V and state accumulator,
+    // the adapter's accumulated gradient, the loss sums) and the frontier it reached; its forward is a function of the
+    // context, the adapter and the tile plan, and is replayed. Between two steps:
+    //   keepable: NEW with the bytes to keep; STANDS while a resumed walk is still replaying to the frontier it was
+    //             resumed with (what the caller holds is still the authority); NOTHING when no reverse tile is done.
+    //   keep:     those bytes into the caller's memory. The reply stays open: its owner then drains it as for any
+    //             cancel, which restores the sequence to its served prefix.
+    //   resume:   after begin and llama_opt_learn_tile / _windows of the SAME reply, tile plan, model and adapter
+    //             state, before the first step: the walk continues from the kept frontier. false, the reason in the
+    //             context's failure and nothing adopted: the bytes are not this walk's.
+    enum llama_opt_learn_keeps {
+        LLAMA_OPT_LEARN_KEEP_NOTHING,
+        LLAMA_OPT_LEARN_KEEP_STANDS,
+        LLAMA_OPT_LEARN_KEEP_NEW,
+    };
+    LLAMA_API enum llama_opt_learn_keeps llama_opt_learn_keepable(struct llama_context * ctx, size_t * bytes);
+    LLAMA_API bool llama_opt_learn_keep(struct llama_context * ctx, void * dst, size_t size);
+    LLAMA_API bool llama_opt_learn_resume(struct llama_context * ctx, const void * src, size_t size);
     LLAMA_API bool llama_opt_learn_draining_graph(const struct llama_context * ctx);
     // Stop admitting gradient chunks, but keep custody until step drains the original served
     // tail. Already committed optimizer steps remain committed. Call only between steps.

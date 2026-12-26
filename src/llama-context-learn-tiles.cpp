@@ -12,7 +12,7 @@
 // last run ends the period: one optimizer update with the whole reply's denominator. Then the reply's own
 // restoration (llama-context-learn.cpp) puts her back exactly as served.
 
-#include "llama-opt-walk.h"
+#include "llama-context-learn-tiles.h"
 
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
@@ -23,43 +23,6 @@
 #include <algorithm>
 #include <string>
 #include <vector>
-
-struct llama_context::opt_tiles {
-    // the whole sequence by position: [0, prefix) is the served prefix, already in the cache and never read
-    std::vector<llama_token> tokens, labels;
-    llama_batch batch;
-    opt_walk walk;
-    uint32_t tile;
-    size_t run = 0;        // the run being walked
-    size_t chunk = 0;      // the next chunk of its phase
-    bool before = true;    // the context before the run is not yet decoded
-    bool reverse = false;  // the run's forward is done
-    uint32_t served = 0;   // the cache holds [0, served) as served
-    size_t stride = 1;
-    std::vector<std::vector<uint8_t>> snaps;
-    // EVERY UNIT IS ONE TILE OF WORK (Codex on c6d40d7917; Joel: "everyone comply"). A span the walk must decode
-    // (the context before a run, a reverse replay from its stride checkpoint, a run restored under her stable set)
-    // is pending here and decoded one tile per unit, so no unit holds the Core longer than the tile it was sized by.
-    uint32_t span_at = 0, span_to = 0;
-    bool span_shadow = false;
-    bool rewound = false;  // the reverse tile's checkpoint is set back; its replay (if any) is the pending span
-
-    opt_tiles(llama_context & lctx, const opt_live_reply & s, uint32_t tile)
-        : tokens(make(s, /*labels =*/ false)), labels(make(s, /*labels =*/ true)),
-          batch(llama_batch_init_impl((int32_t) tile, 0, 1)),
-          walk(lctx, /*dataset =*/ nullptr, s.result, tokens, labels, batch, /*callback =*/ nullptr, /*train =*/ true,
-               0, 0, ggml_time_us(), (uint32_t) tokens.size(), tile, s.seq),
-          tile(tile), served((uint32_t) s.prefix) {}
-
-    ~opt_tiles() { llama_batch_free_impl(batch); }
-
-    static std::vector<llama_token> make(const opt_live_reply & s, bool labels) {
-        std::vector<llama_token> by_pos((size_t) s.prefix + (size_t) s.n_train, labels ? -1 : 0);
-        const auto & from = labels ? s.labels : s.tokens;
-        std::copy(from.begin(), from.begin() + s.n_train, by_pos.begin() + s.prefix);
-        return by_pos;
-    }
-};
 
 void llama_context::opt_tiles_free::operator()(opt_tiles * tiles) const { delete tiles; }
 
@@ -290,9 +253,12 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
         if (!walk.decode_span(c.c0, c.c0 + c.n, /*shadow =*/ true)) {
             return fail("a tile's forward under the shadow did not decode");
         }
-        if (++t.chunk == run.j1) {
+        if (++t.chunk == t.forward_end(run)) {
             t.reverse = true;
             walk.acc.start_run(r0);
+            if (!opt_tiles_adopt(t, r0)) { // a kept walk's frontier (llama-context-learn-keep.cpp)
+                return fail("the kept walk's gradient is not this run's");
+            }
         }
         return true;
     }
@@ -329,6 +295,7 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
     if (!ok) {
         return fail("a tile did not fit at its full gradient horizon: learn this reply at a smaller tile");
     }
+    t.kept.stands = false; // a tile past the kept frontier: the walk is ahead of what was kept
     if (j != run.j0) {
         return true;
     }

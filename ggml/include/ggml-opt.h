@@ -256,11 +256,26 @@ extern "C" {
     GGML_API void ggml_opt_state_free(struct ggml_opt_state * state);
 
 
+    // Continuum (IN-PROCESS-LEARNING.md, "Across a stop"): a manual period's accumulated gradient, kept over a stop.
+    // size: its bytes at this boundary between two graphs of the period, 0 when no period is open. keep: those bytes
+    // and the period's index. adopt: on an optimizer over the same parameters whose next period has not begun, in
+    // graphs built per step: its first backward continues the kept period instead of starting from zero, and refuses
+    // (the context's refusal says why) if the bytes are not these parameters' gradient. forget: an adoption no
+    // backward took is dropped.
+    GGML_API size_t ggml_opt_period_size(ggml_opt_context_t opt_ctx);
+    GGML_API bool   ggml_opt_period_keep(ggml_opt_context_t opt_ctx, void * dst, size_t size, int32_t * index);
+    GGML_API bool   ggml_opt_period_adopt(ggml_opt_context_t opt_ctx, const void * src, size_t size, int32_t index);
+    GGML_API void   ggml_opt_period_forget(ggml_opt_context_t opt_ctx);
+
     // ====== Optimization Result ======
 
     GGML_API ggml_opt_result_t ggml_opt_result_init(void);
     GGML_API void ggml_opt_result_free(ggml_opt_result_t result);
     GGML_API void ggml_opt_result_reset(ggml_opt_result_t result);
+    // Continuum: a result's sums as bytes, kept and adopted with the period they belong to.
+    GGML_API size_t ggml_opt_result_size(ggml_opt_result_t result);
+    GGML_API bool   ggml_opt_result_keep(ggml_opt_result_t result, void * dst, size_t size);
+    GGML_API bool   ggml_opt_result_adopt(ggml_opt_result_t result, const void * src, size_t size);
 
     // get data from result, uncertainties are optional and can be ignored by passing NULL
     GGML_API void ggml_opt_result_ndata(   ggml_opt_result_t result, int64_t * ndata);                  // writes 1 value, number of datapoints

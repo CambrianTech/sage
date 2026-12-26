@@ -8,6 +8,7 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cstring>
 
 llama_walk_plan llama_walk_plan::of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch,
         const std::vector<uint32_t> & edges) {
@@ -235,6 +236,27 @@ void llama_walk_acc::start_run(uint32_t run_base) {
     if (bound != nullptr) {
         bound->walk_acc_base = base;
     }
+}
+
+size_t llama_walk_acc::kept_bytes() const {
+    return buf && !described ? ggml_backend_buffer_get_size(buf.get()) : 0;
+}
+
+bool llama_walk_acc::keep(void * dst, size_t size) const {
+    if (size == 0 || size != kept_bytes()) {
+        return false;
+    }
+    memcpy(dst, ggml_backend_buffer_get_base(buf.get()), size);
+    return true;
+}
+
+bool llama_walk_acc::adopt(const void * src, size_t size, uint32_t run_base, bool ready) {
+    if (size == 0 || size != kept_bytes() || run_base != base) {
+        return false;
+    }
+    memcpy(ggml_backend_buffer_get_base(buf.get()), src, size);
+    state_ready = ready;
+    return true;
 }
 
 llama_walk_acc::~llama_walk_acc() {
