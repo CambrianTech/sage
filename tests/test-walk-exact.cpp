@@ -2119,11 +2119,20 @@ int main(int argc, char ** argv) {
             return st;
         };
         const llama_token * neighbour = tokens.data() + WINDOW + 1; // other text, beyond her window
+        // her context as served: one batch, or the two a replayed head makes (WALK_LIVE_SHARED_REPLAY). A decode is
+        // not byte-identical across batch splits, so the control and her own prefill take the split the lesson takes.
+        const int32_t context_split = getenv("WALK_LIVE_SHARED_REPLAY") ? atoi(getenv("WALK_LIVE_SHARED_REPLAY")) : 0;
+        auto decode_context = [&](llama_context * c) {
+            decode_span(c, 0, tokens.data(), 0, r0 - context_split);
+            if (context_split > 0) {
+                decode_span(c, 0, tokens.data() + r0 - context_split, r0 - context_split, context_split);
+            }
+        };
 
         // the control: her context, then her reply, decoded plainly beside the same neighbour
         llama_context * ctl = two_seq_ctx();
         decode_span(ctl, 1, neighbour, 0, 200);
-        decode_span(ctl, 0, tokens.data(), 0, r0);
+        decode_context(ctl);
         if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS")) { decode_span(ctl, 2, neighbour, 0, 200); }
         decode_span(ctl, 0, tokens.data() + r0, r0, WINDOW - r0);
         const std::vector<uint8_t> want_her = seq_state(ctl, 0);
@@ -2173,7 +2182,7 @@ int main(int argc, char ** argv) {
         float scale = 1.0f;
         GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
         decode_span(ctx, 1, neighbour, 0, 200);
-        decode_span(ctx, 0, tokens.data(), 0, r0); // her context, as served
+        decode_context(ctx); // her context, as served
         if (getenv("WALK_LIVE_PINNED")) {
             // her reply was served in the control: carry its routing here, as a sequence paged in carries
             // it, then lift the pin so only her lesson replays it (the table keeps it)
@@ -2343,36 +2352,76 @@ int main(int argc, char ** argv) {
         // checkpoint there, decodes 32 tokens more, and the lesson's emptied sequence takes the head with
         // llama_persona_share: attention cells by reference, the checkpoint's recurrent rows in a cell of its own.
         // WALK_LIVE_SHARED=donor_first: the donor lets go before the walk's first unit. A pool only.
+        // WALK_LIVE_SHARED=donor_cut (Codex: "donor truncation during an active borrow"): after the share the donor
+        // rewinds to a checkpoint of her own BELOW the head and decodes other text from there; the cells between stay
+        // the lesson's. Once the lesson lets go, the head is stale for anyone else and is refused by name.
+        // WALK_LIVE_SHARED=donor_rewound (Codex: a regroup pending on the donor): the donor rewinds to the head itself
+        // and decodes nothing before the share, so her indexer regroup from the head on is still pending.
+        // WALK_LIVE_SHARED_REPLAY=n: the head is taken n tokens before the lesson's first row and the lesson's
+        // sequence decodes those n itself, forward only (the production path when her nearest checkpoint lies below
+        // her prompt's end). n not a multiple of the indexer's pool puts the head inside a pool.
         const llama_seq_id donor = 2;
         std::vector<uint8_t> donor_moved_on;
+        llama_persona_checkpoint head;
+        const llama_persona_identity who { 0xD, 1 };
         const char * shared = getenv("WALK_LIVE_SHARED");
-        const bool donor_first = shared != nullptr && strcmp(shared, "donor_first") == 0;
+        const bool donor_first   = shared != nullptr && strcmp(shared, "donor_first") == 0;
+        const bool donor_cut     = shared != nullptr && strcmp(shared, "donor_cut") == 0;
+        const bool donor_rewound = shared != nullptr && strcmp(shared, "donor_rewound") == 0;
         if (shared != nullptr) {
             GGML_ASSERT(pool && "WALK_LIVE_SHARED shares cells inside one pool: run it with WALK_LIVE_POOL_ONLY=1");
+            const int32_t replay = getenv("WALK_LIVE_SHARED_REPLAY") ? atoi(getenv("WALK_LIVE_SHARED_REPLAY")) : 0;
+            GGML_ASSERT(replay >= 0 && replay < r0 / 4);
+            const llama_pos head_end = r0 - replay;
+            const llama_pos early_end = r0 / 2; // 146 at the default window: inside a pool of 4, below the head
             // her own cells are let go first, so the donor's head takes the low cells she held and her reply lands
             // above them: a sequence's state is written in cell order, and the control's is position order
             const std::vector<uint8_t> prefilled = seq_state(ctx, 0);
             GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
-            decode_span(ctx, donor, tokens.data(), 0, r0);
-            llama_persona_checkpoint head;
-            const llama_persona_identity who { 0xD, 1 };
+            llama_persona_checkpoint early;
+            decode_span(ctx, donor, tokens.data(), 0, early_end);
+            GGML_ASSERT(ctx->persona_checkpoint(donor, early.blocks, who) == llama_persona_move::done);
+            decode_span(ctx, donor, tokens.data() + early_end, early_end, head_end - early_end);
             GGML_ASSERT(ctx->persona_checkpoint(donor, head.blocks, who) == llama_persona_move::done);
-            decode_span(ctx, donor, neighbour, r0, 32);
-            donor_moved_on = seq_state(ctx, donor);
+            decode_span(ctx, donor, neighbour, head_end, 32);
+            if (donor_rewound) {
+                GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &head) == llama_persona_move::done);
+            }
             const int32_t took_head = llama_persona_share(ctx, donor, 0, &head);
             if ((llama_persona_move) took_head != llama_persona_move::done) {
                 fprintf(stderr, "FAILED: the lesson's sequence was refused the donor's head: status %d\n", (int) took_head);
                 return 1;
             }
-            const bool as_prefilled = seq_state(ctx, 0) == prefilled;
-            printf("  shared head: the lesson's sequence holds %d tokens by reference, %s what prefilling them left; the donor is 32 past\n",
-                    (int) r0, as_prefilled ? "byte-identical to" : "DIFFERENT from");
+            if (donor_cut) {
+                GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &early) == llama_persona_move::done);
+                decode_span(ctx, donor, neighbour + 40, early_end, 40);
+            }
+            // the donor lets go before the lesson decodes a row of its own (and so her replayed rows and her reply take
+            // the cells the donor frees in position order: state is compared in cell order)
+            if (donor_first) {
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1));
+            }
+            if (replay > 0) {
+                decode_span(ctx, 0, tokens.data() + head_end, head_end, replay);
+            }
+            if (!donor_first) {
+                donor_moved_on = seq_state(ctx, donor);
+            }
+            const std::vector<uint8_t> taken = seq_state(ctx, 0);
+            const bool as_prefilled = taken == prefilled;
+            if (!as_prefilled) {
+                size_t first = 0, differing = 0;
+                for (size_t i = 0; i < std::min(taken.size(), prefilled.size()); ++i) {
+                    if (taken[i] != prefilled[i]) { if (differing++ == 0) { first = i; } }
+                }
+                fprintf(stderr, "  shared head: %zu and %zu state bytes, %zu differ, the first at %zu\n", taken.size(), prefilled.size(), differing, first);
+            }
+            printf("  shared head: the lesson's sequence holds %d tokens by reference and replayed %d, %s what prefilling them left; the donor %s\n",
+                    (int) head_end, (int) replay, as_prefilled ? "byte-identical to" : "DIFFERENT from",
+                    donor_cut ? "rewound below the head and decoded 40 others" : donor_rewound ? "stands at the head, her regroup pending" : "is 32 past");
             if (!as_prefilled) {
                 fprintf(stderr, "FAILED: a shared head is not the context the lesson would have prefilled\n");
                 ++failures;
-            }
-            if (donor_first) {
-                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1));
             }
         }
         // WALK_LIVE_NO_RESULT: the reply asks for no loss sums, as a caller that reads none does (Cormac on sage #225:
@@ -3011,7 +3060,14 @@ int main(int argc, char ** argv) {
             const bool through = seq_state(ctx, donor) == donor_moved_on;
             GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
             const bool after_release = seq_state(ctx, donor) == donor_moved_on;
-            decode_span(ctx, donor, neighbour + 32, r0 + 32, 1);
+            // a head the donor has cut below is no one's to take any more
+            const llama_persona_move again = donor_cut ? (llama_persona_move) llama_persona_share(ctx, donor, 0, &head) : llama_persona_move::checkpoint_stale;
+            const bool stale_refused = again == llama_persona_move::checkpoint_stale || again == llama_persona_move::checkpoint_ahead;
+            if (!stale_refused) {
+                fprintf(stderr, "FAILED: a head the donor cut below was shared again: %s\n", llama_persona_move_name(again));
+                ++failures;
+            }
+            decode_span(ctx, donor, neighbour + 80, llama_memory_seq_pos_max(llama_get_memory(ctx), donor) + 1, 1);
             printf("  shared head: the donor %s through the walk and %s after the lesson let go\n",
                     through ? "byte-identical" : "CHANGED", after_release ? "byte-identical" : "CHANGED");
             if (!through || !after_release) {
