@@ -186,6 +186,7 @@ static void usage(char ** argv) {
     LOG("  -s, --seed <seed>        Set the random seed for tensor initialization and token generation\n");
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
+    LOG("  -l, --layers <N>         Save models of at least <N> layers\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
@@ -1340,7 +1341,7 @@ static bool arch_supported(const llm_arch arch) {
     return true;
 }
 
-static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
+static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir, const uint32_t n_layer_min) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -1384,7 +1385,7 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
                 LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                 continue;
             }
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, n_layer_min);
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
             const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe.gguf" : "-dense.gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
@@ -2051,6 +2052,7 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     float stdev = 0.1f;
     std::string out;
+    uint32_t n_layer_min = 0;
     const char * target_backend = nullptr;
     bool kv_shift = false;
 
@@ -2107,6 +2109,13 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "-l") == 0 || strcmp(argv[i], "--layers") == 0) {
+            if (i + 1 < argc) {
+                n_layer_min = (uint32_t) std::stoul(argv[++i]);
+            } else {
+                usage(argv);
+                return 1;
+            }
         } else if (strcmp(argv[i], "-b") == 0 || strcmp(argv[i], "--backend") == 0) {
             if (i + 1 < argc) {
                 const char * backend_name = argv[++i];
@@ -2148,7 +2157,7 @@ int main(int argc, char ** argv) {
 
     try {
         if (!out.empty()) {
-            return save_models(arch_filter, seed, stdev, verbosity, out);
+            return save_models(arch_filter, seed, stdev, verbosity, out, n_layer_min);
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);

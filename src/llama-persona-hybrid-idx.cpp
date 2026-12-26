@@ -5,6 +5,7 @@
 // pools from the cells she brought. Without this her keys stayed behind and that ubatch found none of her positions
 // (GGML_ASSERT(r >= 0) in kpool_build_state). Kept in its own file so upstream's memory merges without touching it.
 #include "llama-memory-hybrid-idx.h"
+#include "llama-device-fences.h"
 #include "llama-kv-cache.h"
 #include "llama-persona-view.h"
 
@@ -38,6 +39,29 @@ void llama_memory_hybrid_idx::persona_copy_with(const llama_persona_copier * cop
     llama_memory_hybrid::persona_copy_with(copier);
     if (mem_idx != nullptr) {
         mem_idx->persona_copy_with(copier);
+    }
+}
+
+// The step view (llama-kv-cache-step-view.cpp): the indexer's cache is stepped at the attention's own slot infos
+// (init_batch), so a step viewed by one is viewed by both, slot for slot, or by neither: where their views differ
+// (one of them does not page) neither is given the fences, and the split keeps its steps on neighbouring streams.
+void llama_memory_hybrid_idx::persona_fences_with(llama_device_fences * fences) {
+    persona_fences = fences;
+    get_mem_recr()->persona_fences_with(fences);
+    if (mem_idx != nullptr && mem_idx->persona_step_view_slots() != get_mem_attn()->persona_step_view_slots()) {
+        return;
+    }
+    get_mem_attn()->persona_fences_with(fences);
+    if (mem_idx != nullptr) {
+        mem_idx->persona_fences_with(fences);
+    }
+}
+
+// A sequence edited since its pools were last pooled is re-pooled by the next ubatch, whoever's it is: that graph
+// reads her keys and writes her pooled keys, so it is her work too, and her park waits for it.
+void llama_memory_hybrid_idx::persona_fence_repooled(llama_seq_id seq_id) const {
+    if (persona_fences != nullptr) {
+        persona_fences->touching_also(seq_id);
     }
 }
 
@@ -176,4 +200,17 @@ uint32_t llama_memory_hybrid_idx::kpool_count_max() const {
         : whole * idx->get_n_seq_max();
     GGML_ASSERT(max <= UINT32_MAX - 64);
     return (uint32_t) max;
+}
+
+// The pools a planned graph scores and writes. A step's are its own sequence's: the whole pools up to its last row, and
+// of those only the ones its rows touch are written, as a decoded step counts them (kpool_build_sizes). Counted over the
+// cache, a lesson was priced for 256 pools before its context was read and stepped with 2,240 (the M5, 2026-12-25, an
+// eight-layer Qwen4: 102.4 MiB asked of 87.5 quoted). No one step: every pool the cache holds or may hold, all written.
+llama_memory_hybrid_idx::kpool_plan llama_memory_hybrid_idx::kpool_planned(const llama_planned_step & step, uint32_t held) const {
+    if (step.held == 0) {
+        const uint32_t pools = std::max(held, kpool_count_max());
+        return { pools, pools };
+    }
+    const uint32_t pools = step.end / get_kpool();
+    return { pools, std::min(pools, step.rows / get_kpool() + 1) };
 }

@@ -766,6 +766,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
     }
+    persona_pages_breakdown(ret); // Continuum (llama-kv-cache-pages.cpp): a paged cache's tables and zero page
 
     return ret;
 }
@@ -779,7 +780,7 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0, 0, persona_seq_follows()); // Continuum: the sequences this cache reads in one compute
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -1182,6 +1183,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             return { };
         }
     }
+
+    persona_step_view_plan(res); // Continuum (llama-kv-cache-step-view.cpp): streams out of order are read through the view
 
     assert(res.s1 >= res.s0);
 
@@ -3290,6 +3293,7 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->persona_step_view_point(sinfos[i_cur]); // Continuum (llama-kv-cache-step-view.cpp): its slots at the step's minds
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
     kv->persona_reserve_meets(n_kv); // Continuum (llama-kv-cache-pages.cpp)

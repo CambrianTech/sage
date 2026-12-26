@@ -3,8 +3,9 @@
 // from state it keeps per resource; no caller drains the whole device to be safe.
 //
 // Each graph submitted records one event per backend of the scheduler (a generation) and marks the resources it uses:
-// the sequences of its ubatch, or every resource when the submitter does not narrow it. A CPU access to a resource
-// waits on that resource's last generation alone, and not at all once it landed. A device consumer on the same
+// the sequences of its ubatch, or every resource when the submitter does not narrow it, and the K/V step view when its
+// memory read through it. A CPU access to a resource waits on that resource's last generation alone, and not at all
+// once it landed. A device consumer on the same
 // in-order queue never asks: work already encoded or launched captured its pointers, so a pointer move of a mind's
 // storage needs no wait.
 #pragma once
@@ -47,10 +48,22 @@ public:
     // Before the CPU touches a resource every graph uses (adapters, the optimizer, the routing table, a ring).
     void before_cpu_all(llama_device_access access);
 
+    // The next submitted graph also uses sequence `seq`, which its ubatch need not hold: a step's graph rewrites the
+    // recurrent state of every cell in its range (llama_memory_recurrent::persona_fence_range).
+    void touching_also(llama_seq_id seq);
+
+    // The next submitted graph reads the K/V step view (llama-kv-cache-step-view.cpp): a resource no sequence names,
+    // because a slot of it aliases whichever mind the step placed there.
+    void touching_view();
+
+    // Before the CPU changes what a slot of the step view aliases: waits only for the last work that read the view.
+    void before_cpu_view();
+
     // Every submitted generation was synchronized by its owner (a context's whole-device sync): all count as landed.
     void synchronized();
 
-    // The newest generation submitted, and the newest known to have landed (without asking the device).
+    // The newest generation submitted (how many graphs were), and the newest known to have landed (without asking the
+    // device).
     uint64_t newest() const { return submitted_gen; }
     uint64_t landed() const { return landed_gen; }
 
@@ -83,6 +96,9 @@ private:
     std::unordered_map<llama_seq_id, uint64_t>           seq_gen;           // each sequence's newest generation
     std::vector<llama_seq_id>                            narrowed;          // the next submission's sequences, if narrowed
     bool                                                 is_narrowed   = false;
+    std::vector<llama_seq_id>                            also;              // sequences it uses beside its ubatch's
+    uint64_t                                             view_gen      = 0; // the newest generation that read the step view
+    bool                                                 reads_view    = false; // the next submission reads it
     uint64_t                                             n_waits       = 0;
     uint64_t                                             n_skips       = 0;
 };

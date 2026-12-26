@@ -35,16 +35,7 @@
 #include <string>
 #include <vector>
 
-#if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
+#include "continuum-lazy-memory.h"
 
 // allocation fault injection: while armed, every allocation in this process throws std::bad_alloc
 static std::atomic<bool> g_fail_alloc { false };
@@ -82,47 +73,6 @@ static std::filesystem::path scratch(const char * name) {
     (void) removed_at_exit;
     return *dir / name;
 }
-
-// A mind's storage as the block layer gives it: memory mapped for her whole window and committed only where touched (her
-// mapped file is sparse the same way), so what the Core makes resident of her is measurable.
-struct lazy_memory {
-    void * at = nullptr;
-    size_t n  = 0;
-    explicit lazy_memory(size_t bytes) : n(bytes) {
-#if defined(_WIN32)
-        at = VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-#else
-        at = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        at = at == MAP_FAILED ? nullptr : at;
-#endif
-    }
-    ~lazy_memory() {
-#if defined(_WIN32)
-        VirtualFree(at, 0, MEM_RELEASE);
-#else
-        munmap(at, n);
-#endif
-    }
-    lazy_memory(const lazy_memory &) = delete;
-    lazy_memory & operator=(const lazy_memory &) = delete;
-    // bytes of it in physical memory now; 0 where the platform does not say (Windows)
-    size_t resident() const {
-#if defined(_WIN32)
-        return 0;
-#else
-        const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
-        std::vector<char> in((n + pg - 1) / pg);
-        if (mincore(at, n, in.data()) != 0) {
-            return 0;
-        }
-        size_t pages = 0;
-        for (char c : in) {
-            pages += (c & 1) != 0;
-        }
-        return pages * pg;
-#endif
-    }
-};
 
 static void require(bool condition, const char * message) {
     if (!condition) {
@@ -1063,10 +1013,13 @@ int main(int argc, char ** argv) {
     // 0x1f; the CPU happened to read harmless bytes). It is the indexer's type, its indexer cell for cell with attention.
     if (auto * idx_mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(f.ctx)); idx_mem && idx_mem->get_mem_idx()) {
         const uint32_t rows = 16;
-        llama_memory_context_ptr one = idx_mem->init_full_single_stream(rows);
+        const uint32_t step = 8;
+        llama_memory_context_ptr one = idx_mem->init_full_single_stream({ rows, rows, step });
         const auto * typed = dynamic_cast<const llama_memory_hybrid_idx_context *>(one.get());
         require(typed != nullptr && typed->get_idx() != nullptr, "the one-stream context carries the indexer's");
         require(typed->get_idx()->get_n_kv() == typed->get_attn()->get_n_kv(), "its indexer tracks attention cell for cell");
+        // a planned step writes the pools its own rows touch, never every pool her sequence holds (the M5, 2026-12-25)
+        require(typed->get_n_kpool_new() == std::min(rows/idx_mem->get_kpool(), step/idx_mem->get_kpool() + 1), "a planned step writes its own pools");
         fprintf(stderr, "one-stream context: indexer and attention both %u cells\n", typed->get_attn()->get_n_kv());
     }
 

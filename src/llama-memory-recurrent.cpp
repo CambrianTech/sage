@@ -1772,6 +1772,16 @@ llama_memory_recurrent_context::llama_memory_recurrent_context(
         llama_memory_recurrent * mem,
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)) {}
 
+llama_memory_recurrent_context::llama_memory_recurrent_context(
+        llama_memory_recurrent * mem,
+        const llama_planned_step & step) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem),
+        batch_n(1), batch_rs_z(-1), is_full(step.held == 0), planned(step.held != 0) {
+}
+
+llama_memory_context_ptr llama_memory_recurrent::init_full_single_stream(const llama_planned_step & step) {
+    return std::make_unique<llama_memory_recurrent_context>(this, step);
+}
+
 llama_memory_recurrent_context::~llama_memory_recurrent_context() = default;
 
 bool llama_memory_recurrent_context::next() {
@@ -1796,6 +1806,7 @@ bool llama_memory_recurrent_context::apply() {
     }
 
     mem->find_slot(ubatches[i_next]);
+    mem->persona_fence_range(); // Continuum: the sequences outside the ubatch whose cells its graph rewrites
     batch_head = mem->head;
     batch_n = mem->n;
     batch_rs_z = mem->rs_z;
@@ -1827,6 +1838,9 @@ int32_t llama_memory_recurrent_context::get_rs_z() const {
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
     // rollback snapshots, zeroed states and extra states go through the gather
+    if (planned) {
+        return !get_rs_snapshots(); // Continuum: a lone sequence's state stays in its own cell
+    }
     if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
         return false;
     }
@@ -1927,6 +1941,20 @@ llama_device_access llama_memory_recurrent::persona_save_access(llama_seq_id seq
 
 void llama_memory_recurrent::persona_copy_with(const llama_persona_copier * copier) {
     persona_copier = copier;
+}
+
+// A step's graph rewrites every cell of its range (find_slot: `head`, `n`): its own sequences' states, and whichever
+// others' lie between them, gathered past the step's own and copied where they now sit. The next submitted graph is
+// those sequences' work too; one of the step's own is named again, which changes nothing.
+void llama_memory_recurrent::persona_fence_range() const {
+    if (persona_fences == nullptr) {
+        return;
+    }
+    for (uint32_t i = head; i < head + n; ++i) {
+        for (const llama_seq_id seq_id : cells[i].seq_id) {
+            persona_fences->touching_also(seq_id);
+        }
+    }
 }
 
 bool llama_memory_recurrent::persona_copies_queued() const {
