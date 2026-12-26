@@ -2331,7 +2331,15 @@ int main(int argc, char ** argv) {
         // not byte-identical across batch splits, so the control and her own prefill take the split the lesson takes.
         const int32_t context_split = getenv("WALK_LIVE_SHARED_REPLAY") ? atoi(getenv("WALK_LIVE_SHARED_REPLAY")) : 0;
         auto decode_context = [&](llama_context * c) {
-            decode_span(c, 0, tokens.data(), 0, r0 - context_split);
+            if (getenv("WALK_LIVE_SHARED")) {
+                // the control prefills in the donor's own partitions (r0/2, then to the head): a device whose kernels
+                // depend on the batch (CUDA) computes 146+146 rows and 292 rows apart in the last bits, and a shared
+                // head is the donor's rows, so only the same partitions are byte-comparable (Codex, the 5090)
+                decode_span(c, 0, tokens.data(), 0, r0 / 2);
+                decode_span(c, 0, tokens.data() + r0 / 2, r0 / 2, r0 - context_split - r0 / 2);
+            } else {
+                decode_span(c, 0, tokens.data(), 0, r0 - context_split);
+            }
             if (context_split > 0) {
                 decode_span(c, 0, tokens.data() + r0 - context_split, r0 - context_split, context_split);
             }
