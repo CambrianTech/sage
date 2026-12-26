@@ -1915,7 +1915,11 @@ int main(int argc, char ** argv) {
     // one file per run: two runs in one directory (a measurement beside an exactness check)
     // overwrote each other's adapter and failed to load it (the M5, 2026-10-11)
     const std::string init = "test-walk-exact." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".init.gguf";
-    GGML_ASSERT(common_lora_write_fresh(model, init, 8, 16, { "attn_q", "attn_v" }, 42));
+    // WALK_LIVE_ADAPTS_STATE: the adapter is in the recurrent layers too. In attention alone it can sit past every recurrent
+    // layer (the generated models), where no gradient a recurrent state carries reaches it and none lost would show.
+    std::vector<std::string> targets = { "attn_q", "attn_v" };
+    if (getenv("WALK_LIVE_ADAPTS_STATE")) { targets.push_back("attn_qkv"); }
+    GGML_ASSERT(common_lora_write_fresh(model, init, 8, 16, targets, 42));
 
     // Fixture provisioning for the real server protocol tests, using the same adapter owner.
     if (const char * shadow = getenv("WALK_WRITE_SHADOW")) {
@@ -2635,6 +2639,21 @@ int main(int argc, char ** argv) {
             refuse_after = atoi(getenv("WALK_LIVE_NO_HOST_MEMORY"));
         }
         std::vector<float> uncertain_weights;
+        // WALK_LIVE_WIDEST="w1,w2,...". What this catches (the M5, 2026-12-26 23:38Z: every reverse tile of 128 rows held
+        // the Core 25.9 s, for the length of a lesson): a unit that cannot be narrowed once its walk began, one that trains
+        // more than it was told, or a tile trained in parts that loses what its later rows carry into its earlier ones (their
+        // K/V gradient, their recurrent state's, or the update made before the tile's first rows). The n-th reverse unit
+        // trains at most the n-th width, round and round; the step, her cache and the neighbour are held to the assertions of
+        // the walk in whole tiles.
+        std::vector<uint32_t> widths;
+        if (const char * env = getenv("WALK_LIVE_WIDEST")) {
+            for (const char * at = env; *at; ) {
+                widths.push_back((uint32_t) strtoul(at, const_cast<char **>(&at), 10));
+                if (*at == ',') { ++at; }
+            }
+            GGML_ASSERT(!widths.empty() && !llama_opt_learn_widest(ctx, 0));
+        }
+        uint32_t reversed = 0, reversed_rows = 0; // reverse units so far, and the rows they trained
         do {
             if (getenv("WALK_LIVE_SMALL_CHUNKS") && !llama_opt_learn_needs_gradient(ctx)) {
                 ctx->opt_reply->chunk_tokens = WINDOW; // retain the control's restoration segmentation
@@ -2645,7 +2664,22 @@ int main(int argc, char ** argv) {
             // (llama_opt_learn_last_unit), and no step decodes more than one tile. Counted at the decode, since a
             // reverse pops her cache back to its checkpoint before it replays: the position she ends at hides a replay.
             const bool tiled = ctx->opt_reply != nullptr && ctx->opt_reply->tiles != nullptr;
+            const uint32_t widest = widths.empty() ? 0 : widths[reversed % widths.size()];
+            if (tiled && widest > 0) { GGML_ASSERT(llama_opt_learn_widest(ctx, widest)); }
             progress = llama_opt_learn_step(ctx);
+            if (tiled) {
+                const uint32_t trained = llama_opt_learn_last_unit(ctx).trained;
+                reversed += trained > 0;
+                reversed_rows += trained;
+                if (widest > 0 && ctx->opt_reply && ctx->opt_reply->tiles && adapter_params(adapter) != before) {
+                    fprintf(stderr, "FAILED: the adapter moved before the walk's last unit\n");
+                    ++failures;
+                }
+                if (widest > 0 && trained > widest) {
+                    fprintf(stderr, "FAILED: a reverse unit trained %u rows, told at most %u\n", trained, widest);
+                    ++failures;
+                }
+            }
             // what this catches: a tile's step that returns with its decode only submitted. The wait then lands on whoever
             // is served next, a turn or her own bind, and the lesson's measured time reads low. The context counts tokens
             // as evaluated when they land, so a synchronize that finds none left to land moves no count.
@@ -3256,6 +3290,17 @@ int main(int argc, char ** argv) {
         }
         printf("  live sequence: learned=%d \"%s\"\n", (int) learned, learned ? "" : "see the log");
         const auto & want_live = getenv("WALK_LIVE_PINNED") ? want_pinned : (streams ? want_f16 : want_f32);
+        double off = 0.0, all = 0.0;
+        for (size_t i = 0; i < got.size() && i < want_live.size(); ++i) { off += std::pow((double) got[i] - want_live[i], 2); all += std::pow((double) want_live[i], 2); }
+        const double apart = std::sqrt(off/all);
+        printf("  live sequence: %.3e of the step apart from the walk's exact one\n", apart);
+        // On the CPU, 2026-12-27, the two generated models: 3e-7 to 5e-7 in whole tiles and in any widths; 1e-2 and more with
+        // a tile's later rows' gradient lost, which the cosine below still passes. A device's kernels differ by batch
+        // width (see same_step), so the bound is the CPU's.
+        if (!widths.empty() && getenv("WALK_LIVE_CLOSE") && apart > atof(getenv("WALK_LIVE_CLOSE"))) {
+            fprintf(stderr, "FAILED: the step is %.3e apart from the walk's exact one\n", apart);
+            ++failures;
+        }
         if (!learned || !same_step(compare("live sequence: her reply learned in place vs the walk's exact step", got, want_live))) {
             fprintf(stderr, "FAILED: learning on a live sequence is not the walk's step\n");
             ++failures;
