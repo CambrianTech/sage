@@ -102,6 +102,9 @@ struct ggml_opt_context {
     float                next_loss_scale = 1.0f;
     struct ggml_tensor * next_extra_loss = nullptr;
     bool                 period_fresh    = true; // the next backward starts a period (zeroed gradients)
+    // Continuum: a kept period's gradient, adopted where the next period would start from zero (ggml_opt_period_adopt)
+    std::vector<uint8_t> period_kept;
+    int32_t              period_kept_index = 0;
     bool                 checkpoint_ready = false;
     // Continuum: an optimizer update has completed (or a learned state was restored) and nothing since has changed
     // the parameters or the optimizer's moments. Gradient-only graphs and a gradient reset leave it standing: they
@@ -1181,7 +1184,153 @@ void ggml_opt_reset(ggml_opt_context_t opt_ctx, bool optimizer) {
     }
     opt_ctx->period_fresh = true;
     opt_ctx->opt_i = 0;
+    opt_ctx->period_kept.clear(); // Continuum: a kept period no backward adopted is abandoned with the one reset here
 
+}
+
+// Continuum (IN-PROCESS-LEARNING.md, "Across a stop"): a manual period's accumulated parameter gradient as bytes its
+// owner keeps over a stop: every accumulator whole, in parameter-name order (a pointer is local to a graph and a
+// process). Kept at a boundary between two graphs of the period; adopted by a fresh optimizer over the same
+// parameters, where its next period would otherwise start from zero.
+static bool opt_period_accs(ggml_opt_context_t ctx, std::vector<ggml_tensor *> & accs, size_t & bytes) {
+    std::map<std::string, ggml_tensor *> by_name;
+    for (const auto & [param, acc] : ctx->param_grad_acc) {
+        if (param->name[0] == '\0' || !by_name.emplace(param->name, acc).second) {
+            return false;
+        }
+        if (acc->buffer == nullptr && acc->data == nullptr) {
+            return false; // an accumulator the first step has not allocated holds nothing yet
+        }
+    }
+    bytes = 0;
+    for (const auto & entry : by_name) {
+        accs.push_back(entry.second);
+        bytes += ggml_nbytes(entry.second);
+    }
+    return !accs.empty();
+}
+
+size_t ggml_opt_period_size(ggml_opt_context_t ctx) {
+    std::vector<ggml_tensor *> accs;
+    size_t bytes = 0;
+    if (ctx->period_fresh || ctx->allocation_pending || !opt_period_accs(ctx, accs, bytes)) {
+        return 0; // no period is open: nothing accumulated since the last update
+    }
+    return bytes;
+}
+
+bool ggml_opt_period_keep(ggml_opt_context_t ctx, void * dst, size_t size, int32_t * index) {
+    std::vector<ggml_tensor *> accs;
+    size_t bytes = 0;
+    if (ctx->period_fresh || ctx->allocation_pending || !opt_period_accs(ctx, accs, bytes) || bytes != size) {
+        return false;
+    }
+    auto * at = static_cast<uint8_t *>(dst);
+    for (ggml_tensor * acc : accs) {
+        ggml_backend_tensor_get(acc, at, 0, ggml_nbytes(acc));
+        at += ggml_nbytes(acc);
+    }
+    *index = ctx->opt_i;
+    return true;
+}
+
+bool ggml_opt_period_adopt(ggml_opt_context_t ctx, const void * src, size_t size, int32_t index) {
+    // only a period not yet begun continues a kept one, and only in graphs built per step: theirs is the one place a
+    // period's accumulators are cleared (ggml_opt_alloc), which is where the kept gradient lands instead
+    if (!ctx->period_fresh || ctx->opt_i != 0 || ctx->static_graphs || ctx->allocation_pending || size == 0 || index < 0
+            || !ctx->period_kept.empty()) {
+        return false;
+    }
+    const auto * from = static_cast<const uint8_t *>(src);
+    ctx->period_kept.assign(from, from + size);
+    ctx->period_kept_index = index;
+    return true;
+}
+
+void ggml_opt_period_forget(ggml_opt_context_t ctx) {
+    ctx->period_kept.clear();
+    ctx->period_kept.shrink_to_fit();
+}
+
+// The kept gradient into the accumulators the first backward just built. false, with the refusal said: it is not
+// these parameters' gradient, and a period never continues on a gradient of another shape.
+static bool opt_period_resume(ggml_opt_context_t ctx) {
+    std::vector<ggml_tensor *> accs;
+    size_t bytes = 0;
+    if (!opt_period_accs(ctx, accs, bytes) || bytes != ctx->period_kept.size()) {
+        ctx->refusal = "the kept period's gradient (" + std::to_string(ctx->period_kept.size())
+            + " bytes) is not these parameters' (" + std::to_string(bytes) + " bytes): the period was not resumed";
+        GGML_LOG_ERROR("%s: %s\n", __func__, ctx->refusal.c_str());
+        return false;
+    }
+    const uint8_t * at = ctx->period_kept.data();
+    for (ggml_tensor * acc : accs) {
+        ggml_backend_tensor_set(acc, at, 0, ggml_nbytes(acc));
+        at += ggml_nbytes(acc);
+    }
+    ctx->opt_i = ctx->period_kept_index;
+    ggml_opt_period_forget(ctx);
+    return true;
+}
+
+// A result's sums as bytes, for the period kept with them: counts, then each array.
+size_t ggml_opt_result_size(ggml_opt_result_t result) {
+    if (result == nullptr) {
+        return 0; // a reply that asked for no sums keeps none
+    }
+    return 5*sizeof(int64_t) + result->loss.size()*sizeof(float) + result->ndata_batch.size()*sizeof(int64_t)
+        + result->pred.size()*sizeof(int32_t);
+}
+
+bool ggml_opt_result_keep(ggml_opt_result_t result, void * dst, size_t size) {
+    if (size != ggml_opt_result_size(result)) {
+        return false;
+    }
+    if (result == nullptr) {
+        return true;
+    }
+    const int64_t head[5] = { result->ndata, result->ncorrect, (int64_t) result->loss.size(),
+        (int64_t) result->ndata_batch.size(), (int64_t) result->pred.size() };
+    auto * at = static_cast<uint8_t *>(dst);
+    const auto put = [&at](const void * from, size_t n) { if (n > 0) { memcpy(at, from, n); at += n; } };
+    put(head, sizeof(head));
+    put(result->loss.data(), result->loss.size()*sizeof(float));
+    put(result->ndata_batch.data(), result->ndata_batch.size()*sizeof(int64_t));
+    put(result->pred.data(), result->pred.size()*sizeof(int32_t));
+    return true;
+}
+
+bool ggml_opt_result_adopt(ggml_opt_result_t result, const void * src, size_t size) {
+    if (result == nullptr) {
+        return size == 0; // sums kept for a reply that now asks for none are another reply's
+    }
+    int64_t head[5];
+    if (size < sizeof(head)) {
+        return false;
+    }
+    const auto * at = static_cast<const uint8_t *>(src);
+    memcpy(head, at, sizeof(head));
+    at += sizeof(head);
+    if (head[2] < 0 || head[3] < 0 || head[4] < 0) {
+        return false;
+    }
+    const size_t loss = (size_t) head[2], batches = (size_t) head[3], pred = (size_t) head[4];
+    const size_t rest = size - sizeof(head);
+    // each count bounded by what is left, so no sum of them wraps
+    if (loss > rest/sizeof(float) || batches > rest/sizeof(int64_t) || pred > rest/sizeof(int32_t)
+            || loss*sizeof(float) + batches*sizeof(int64_t) + pred*sizeof(int32_t) != rest) {
+        return false;
+    }
+    result->ndata = head[0];
+    result->ncorrect = head[1];
+    result->loss.resize(loss);
+    result->ndata_batch.resize(batches);
+    result->pred.resize(pred);
+    const auto take = [&at](void * into, size_t n) { if (n > 0) { memcpy(into, at, n); at += n; } };
+    take(result->loss.data(), loss*sizeof(float));
+    take(result->ndata_batch.data(), batches*sizeof(int64_t));
+    take(result->pred.data(), pred*sizeof(int32_t));
+    return true;
 }
 
 // Stable names describe parameter identity; pointer addresses are local to a graph.
@@ -1937,8 +2086,12 @@ static bool opt_alloc(ggml_opt_context_t opt_ctx, bool backward, bool build_only
             // this, a period's step applied the SUM of every gradient since the run began, since
             // each backward adds into the accumulator in place (test-opt-dynamic-accum).
             if (backward && (opt_ctx->next_manual ? opt_ctx->period_fresh : opt_ctx->opt_i == 0)) {
-                for (auto & [param, acc] : opt_ctx->param_grad_acc) {
-                    ggml_set_zero(acc);
+                if (!opt_ctx->period_kept.empty()) {
+                    if (!opt_period_resume(opt_ctx)) { return false; } // Continuum: the period continues a kept one
+                } else {
+                    for (auto & [param, acc] : opt_ctx->param_grad_acc) {
+                        ggml_set_zero(acc);
+                    }
                 }
             }
         }

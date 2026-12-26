@@ -413,6 +413,11 @@ struct llama_context {
     bool opt_tiles_admit(const llama_token * labels, int32_t n);
     llama_opt_learn_status opt_tiles_step();
     bool opt_tiles_unit(opt_tiles & tiles);
+    // Continuum (llama-context-learn-keep.cpp): an open walk's gradient kept over a stop, and resumed
+    llama_opt_learn_keeps opt_learn_keepable(size_t * bytes);
+    bool opt_learn_keep(void * dst, size_t size);
+    bool opt_learn_resume(const void * src, size_t size);
+    bool opt_tiles_adopt(opt_tiles & tiles, uint32_t run_base);
     llama_opt_learn_unit opt_last_unit = {0, 0}; // the last tiled step's work (llama_opt_learn_last_unit)
     bool opt_learn_drain();
     bool opt_learn_needs_gradient() const;

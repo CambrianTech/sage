@@ -111,6 +111,12 @@ struct llama_walk_acc {
     void unbind();
     // zeroed again for the run starting at position base (row 0)
     void start_run(uint32_t base);
+    // Continuum (IN-PROCESS-LEARNING.md, "Across a stop"): the accumulators as one block of bytes, kept at a tile
+    // boundary of a run's reverse and adopted by the same run's accumulator in a later walk of the same shape.
+    size_t   kept_bytes() const;
+    bool     keep(void * dst, size_t size) const;
+    bool     adopt(const void * src, size_t size, uint32_t run_base, bool ready);
+    uint32_t run_base() const { return base; }
 
     // what init allocates: the K/V gradients of n_pos positions and, with a recurrent memory, one row of gradient
     // for each recurrent history with an adjoint; the walk's host price

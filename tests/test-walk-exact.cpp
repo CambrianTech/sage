@@ -2334,7 +2334,9 @@ int main(int argc, char ** argv) {
             decode_span(ctx, 0, tokens.data(), 0, r0);
             decode_span(ctx, 2, neighbour, 0, 200);
         }
-        ggml_opt_result_t tile_result = (getenv("WALK_LIVE_TILES") || getenv("WALK_LIVE_WINDOWS") || getenv("WALK_LIVE_LOSS")) ? ggml_opt_result_init() : nullptr; // diagnostic: the learned loss
+        // WALK_LIVE_NO_RESULT: the reply asks for no loss sums, as a caller that reads none does (Cormac on sage #225:
+        // a null result crashed the kept walk's size)
+        ggml_opt_result_t tile_result = !getenv("WALK_LIVE_NO_RESULT") && (getenv("WALK_LIVE_TILES") || getenv("WALK_LIVE_WINDOWS") || getenv("WALK_LIVE_LOSS")) ? ggml_opt_result_init() : nullptr; // diagnostic: the learned loss
         GGML_ASSERT(llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, tile_result));
         // What this catches (Codex on the join): tiles that lose the gradient a later token carries into the
         // earlier ones, a walk that disturbs her neighbour between its steps, or a restore that is not her served
@@ -2349,8 +2351,8 @@ int main(int argc, char ** argv) {
         // What this catches (MIND-PARTS 8c, "the lesson plans its windows by logic"): uneven windows ending where the
         // lesson's structure ends lose the exact step. WALK_LIVE_WINDOWS="e1,e2,...": reply rows, ascending, where each
         // window ends (the last = the reply's rows); the step, her cache and the neighbour must match as for tiles.
+        std::vector<uint32_t> ends; // the lesson's own windows, told again when a stopped walk begins again
         if (const char * env = getenv("WALK_LIVE_WINDOWS")) {
-            std::vector<uint32_t> ends;
             for (const char * p = env; *p; ) {
                 ends.push_back((uint32_t) strtoul(p, const_cast<char **>(&p), 10));
                 if (*p == ',') { ++p; }
@@ -2382,6 +2384,9 @@ int main(int argc, char ** argv) {
         llama_seq_id parked_on = 0;       // the sequence she is bound to (WALK_LIVE_PARK_RESEAT moves her)
         llama_persona * beside_her = nullptr; // the neighbour as a mind, once she trades streams with it (WALK_LIVE_PARK_RESEAT)
         bool cancelled_away = false;      // WALK_LIVE_PARK_CANCEL: the walk was drained while she was saved out
+        int stops = 0;                    // WALK_LIVE_STOP: how many times the walk was kept, cancelled and resumed
+        uint32_t trained_tiles = 0, replayed_rows = 0, units_since_resume = 0;
+        std::vector<uint8_t> kept_walk;
         int graph_neighbour_turns = 0;
         bool shifted_neighbour_pending = false;
         bool injected_graph_failure = false;
@@ -2466,6 +2471,75 @@ int main(int argc, char ** argv) {
                 GGML_ASSERT(back == 0);
                 llama_persona_settle(parked);
                 ++parks;
+            }
+            // WALK_LIVE_STOP=K. What this catches (the M5, 2026-12-25: one lesson retold from zero after each of seven
+            // restarts, 2,130 of its 4,178 rows trained at the stop that ended it): a walk a stop throws away. After
+            // its K-th trained tile the walk's gradient is kept, the reply is cancelled as a stop cancels it (drained,
+            // her sequence restored, nothing applied, no gradient left in the optimizer), and the same reply is begun
+            // again and resumed from the kept bytes: the step, her cache and the neighbour are held to the assertions
+            // of the walk that was never stopped, and the adapter's digest printed below is that walk's to the bit.
+            // WALK_LIVE_STOP_TWICE (Codex): a second stop lands while the resumed walk is still replaying its forward,
+            // before any tile past the frontier: what was kept still stands, and it resumes from the same bytes again.
+            // A resume under another tile is refused (Cormac), and the walk it was refused for is cancelled clean.
+            if (progress == LLAMA_OPT_LEARN_MORE && tiled && getenv("WALK_LIVE_STOP")) {
+                const llama_opt_learn_unit unit = llama_opt_learn_last_unit(ctx);
+                trained_tiles += unit.trained > 0;
+                if (stops > 0) {
+                    ++units_since_resume;
+                    if (unit.trained == 0 && llama_opt_learn_keepable(ctx, nullptr) == LLAMA_OPT_LEARN_KEEP_STANDS) { replayed_rows += unit.decoded; }
+                }
+                const bool first = stops == 0 && trained_tiles == (uint32_t) atoi(getenv("WALK_LIVE_STOP"));
+                const bool again = stops == 1 && getenv("WALK_LIVE_STOP_TWICE") && units_since_resume == 1;
+                if (first || again) {
+                    size_t bytes = 0;
+                    const llama_opt_learn_keeps keepable = llama_opt_learn_keepable(ctx, &bytes);
+                    if (first) {
+                        GGML_ASSERT(keepable == LLAMA_OPT_LEARN_KEEP_NEW && bytes > 0 && "a walk with a trained tile has something to keep");
+                        kept_walk.resize(bytes);
+                        const bool kept = llama_opt_learn_keep(ctx, kept_walk.data(), bytes);
+                        if (!kept) { fprintf(stderr, "FAILED: the walk was not kept: %s\n", llama_opt_failure(ctx)); }
+                        GGML_ASSERT(kept);
+                    } else {
+                        GGML_ASSERT(keepable == LLAMA_OPT_LEARN_KEEP_STANDS && "a resumed walk that trained no tile yet leaves the kept walk standing");
+                    }
+                    const uint32_t tile_rows = getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8;
+                    const auto cancel = [&] {
+                        const std::vector<float> before_cancel = adapter_params(adapter);
+                        GGML_ASSERT(llama_opt_learn_drain(ctx));
+                        while (llama_opt_learn_open(ctx)) { llama_opt_learn_step(ctx); }
+                        GGML_ASSERT(adapter_params(adapter) == before_cancel && "a stopped walk applied nothing");
+                        // (a gradient the cancel left in the optimizer would be counted twice by the resumed walk: the
+                        // digest below would not be the unstopped walk's)
+                        GGML_ASSERT(llama_opt_learn_keepable(ctx, nullptr) == LLAMA_OPT_LEARN_KEEP_NOTHING && "a cancelled walk has nothing open to keep");
+                        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+                        GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+                        if (tile_result) { ggml_opt_result_reset(tile_result); }
+                    };
+                    const auto begin = [&](uint32_t rows) {
+                        const bool begun = llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, tile_result);
+                        if (!begun) { fprintf(stderr, "FAILED: the stopped reply did not begin again: %s\n", llama_opt_failure(ctx)); }
+                        // the plan the kept walk was made under: her windows when the lesson planned them, else the tile
+                        const bool planned = rows == tile_rows && !ends.empty()
+                            ? llama_opt_learn_windows(ctx, ends.data(), (uint32_t) ends.size())
+                            : llama_opt_learn_tile(ctx, rows);
+                        GGML_ASSERT(begun && planned);
+                    };
+                    cancel();
+                    if (first) {
+                        begin(tile_rows / 2);
+                        GGML_ASSERT(!llama_opt_learn_resume(ctx, kept_walk.data(), kept_walk.size()) && "a walk kept at one tile does not resume at another");
+                        GGML_ASSERT(std::string(llama_opt_failure(ctx)).find("another reply, tile plan") != std::string::npos);
+                        cancel();
+                    }
+                    begin(tile_rows);
+                    const bool resumed = llama_opt_learn_resume(ctx, kept_walk.data(), kept_walk.size());
+                    if (!resumed) { fprintf(stderr, "FAILED: the kept walk did not resume: %s\n", llama_opt_failure(ctx)); }
+                    GGML_ASSERT(resumed);
+                    GGML_ASSERT(llama_opt_learn_keepable(ctx, nullptr) == LLAMA_OPT_LEARN_KEEP_STANDS);
+                    ++stops;
+                    units_since_resume = 0;
+                    continue;
+                }
             }
             if (progress == LLAMA_OPT_LEARN_MORE) {
                 if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS") && yielded == 0) {
@@ -2588,7 +2662,23 @@ int main(int argc, char ** argv) {
             printf("  parked between units: %d times\n", parks);
             GGML_ASSERT(parks > 1 && "WALK_LIVE_PARK asks for a tiled walk (WALK_LIVE_TILES)");
         }
-        if (tile_result) { double loss = 0, unc = 0; ggml_opt_result_loss(tile_result, &loss, &unc); printf("  DEBUG tiled walk: training loss %f\n", loss); ggml_opt_result_free(tile_result); }
+        if (tile_result) { double loss = 0, unc = 0; ggml_opt_result_loss(tile_result, &loss, &unc); printf("  DEBUG tiled walk: training loss %.9f\n", loss); ggml_opt_result_free(tile_result); }
+        if (getenv("WALK_LIVE_STOP") && (tiled_units > 0 || stops > 0)) { // a layout that refuses the walk has none to stop
+            printf("  stopped and resumed: %d times, %zu bytes kept, %u rows replayed before the frontier\n", stops, kept_walk.size(), replayed_rows);
+            GGML_ASSERT(stops == (getenv("WALK_LIVE_STOP_TWICE") ? 2 : 1) && "WALK_LIVE_STOP asks for a tiled walk with that many trained tiles");
+        }
+        if (getenv("WALK_LIVE_STOP") || getenv("WALK_LIVE_DIGEST")) {
+            // the adapter after the lesson, to the bit: the same line from a run that was never stopped is the proof
+            const std::vector<float> learned = adapter_params(adapter);
+            uint64_t digest = 14695981039346656037ull;
+            double norm = 0;
+            for (const float w : learned) {
+                uint32_t bits; memcpy(&bits, &w, sizeof(bits));
+                for (int b = 0; b < 4; ++b) { digest = (digest ^ ((bits >> (8*b)) & 0xff)) * 1099511628211ull; }
+                norm += (double) w * w;
+            }
+            printf("  adapter after the lesson: digest %016llx, norm %.9f, %zu weights\n", (unsigned long long) digest, sqrt(norm), learned.size());
+        }
         GGML_ASSERT(yielded >= 1);
         if (injected_graph_failure) {
             GGML_ASSERT(progress == LLAMA_OPT_LEARN_FAILED && !ctx->opt_reply);
