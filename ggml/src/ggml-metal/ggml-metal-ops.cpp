@@ -5253,8 +5253,9 @@ int ggml_metal_op_cross_entropy_loss(ggml_metal_op_t ctx, int idx) {
 // the tiled kernels' query and key blocks (fa_back.metal FAB_BR / FAB_BC)
 static constexpr int64_t FAB_BR_ROWS = 8;
 static constexpr int64_t FAB_BC_KEYS = 16;
+static constexpr int64_t FAB_PART_SUMS = 4;
 
-// The tiled Q pass (stats, dq) walks its key range serially in each (row block, KV head) threadgroup, a block being
+// The tiled walk (fa_back.metal "the walk") walks its key range serially in each (row block, KV head) threadgroup, a block being
 // FAB_BR of the group's (row, head) pairs (fa_back.metal fab_row), so one row over a deep window is Hkv threadgroups
 // each walking every key (the M5, 2026-12-15: one row over 131072 keys took 501 ms against the forward's 1.9 ms, and a
 // lesson riding a decode at 392k held the Core 18.4 s). Its keys split into ranges so each threadgroup walks about the
@@ -5271,14 +5272,12 @@ int ggml_metal_op_flash_attn_back_splits(const ggml_tensor * op) {
     return per > 0 ? (int) ((blocks + per - 1)/per) : 1;
 }
 
-// the split Q pass's partials after the result: each range's (m, l, a) per row and head, then its dQ
+// the walk's partials after the result: each range's sums (m, l, a, c) per row and head, then its A and B
+// (fa_back.metal FAB_PART_SUMS)
 size_t ggml_metal_op_flash_attn_back_extra_part(const ggml_tensor * op) {
     const int64_t nsplit = ggml_metal_op_flash_attn_back_splits(op);
-    if (nsplit <= 1) {
-        return 0;
-    }
     const int64_t rows = op->src[0]->ne[1]*op->src[0]->ne[2]; // N x H
-    return (size_t) (nsplit*rows*(3 + op->src[0]->ne[0]))*sizeof(float);
+    return (size_t) (nsplit*rows*(FAB_PART_SUMS + 2*op->src[0]->ne[0]))*sizeof(float);
 }
 
 // FLASH_ATTN_BACK: the Q pass (dq, and each row's lse and D into the scratch after dv), then the
@@ -5364,7 +5363,7 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
     // must fit the device's threadgroup memory (head 256: 26,176 bytes; head 512 would need 50,752,
     // over Apple's 32 KiB: Cormac's review of 8ec4f9d84)
     const int br = FAB_BR_ROWS, bc = FAB_BC_KEYS, nsg = 4;
-    const size_t shmem = (size_t) (2*br + 2*bc)*args.D*sizeof(uint16_t) + (2*br*bc + 2*br)*sizeof(float) + 2*br*bc*sizeof(uint16_t);
+    const size_t shmem = (size_t) (2*br + 2*bc)*args.D*sizeof(uint16_t) + (2*br*bc + 2*br + br*br)*sizeof(float) + 2*br*bc*sizeof(uint16_t);
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
     // and simdgroup matrices exist only on Apple7+ GPUs (M1 and newer): older Macs take the per-row path
     if (props_dev->has_simdgroup_mm && args.D == args.Dv && args.D % 32 == 0 && shmem <= props_dev->max_theadgroup_memory_size) {
@@ -5374,15 +5373,11 @@ int ggml_metal_op_flash_attn_back(ggml_metal_op_t ctx, int idx) {
         args.split_keys = ((blocks + nsplit - 1)/nsplit)*bc; // whole key blocks per range
         const int rows  = args.N*args.H;
         const int rblk  = (rows/args.Hkv + br - 1)/br; // packed (row, head) blocks per KV head
-        run("stats", rblk,                 args.Hkv, nsplit, 32*nsg, shmem);
-        if (nsplit > 1) {
-            run("stats_merge", (rows + 255)/256, 1, 1, 256, 0);
-        }
-        run("dkv",   (L + bc - 1)/bc,      args.Hkv, 1,      32*nsg, shmem);
-        run("dq",    rblk,                 args.Hkv, nsplit, 32*nsg, shmem);
-        if (nsplit > 1) {
-            run("dq_reduce", (rows*args.D + 255)/256, 1, 1, 256, 0);
-        }
+        // one walk of the keys leaves each range's partial; the merges read them; the KV pass reads the merged lse and D
+        run("dq",          rblk,                    args.Hkv, nsplit, 32*nsg, shmem);
+        run("stats_merge", (rows + 255)/256,        1,        1,      256,    0);
+        run("dq_reduce",   (rows*args.D + 255)/256, 1,        1,      256,    0);
+        run("dkv",         (L + bc - 1)/bc,         args.Hkv, 1,      32*nsg, shmem);
     } else {
         // one simdgroup per row
         run("q",  args.N*args.H,   1, 1, 32, 0);
