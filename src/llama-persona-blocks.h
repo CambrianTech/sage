@@ -296,7 +296,9 @@ inline const llama_kv_stream_blocks & llama_kv_part_of(const llama_persona_block
 // The rows a stream takes from another's below a head, by copy: the donor's cells in position order (`src`), the cells
 // they land in (`dst`), and their positions and tokens as one cells object carrying the donor's sequence.
 struct llama_kv_share_rows {
+    struct run { uint32_t src, dst, count; }; // one physical run of the donor's cells and where it lands
     std::vector<uint32_t> src, dst;
+    std::vector<run>      runs; // found once, at the check: every layer's K and V copy the same runs
     llama_kv_cells        cells;
 };
 

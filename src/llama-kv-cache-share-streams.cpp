@@ -41,6 +41,14 @@ llama_persona_move llama_kv_cache::persona_check_share_streams(llama_seq_id dono
         }
         rows.dst.resize(rows.src.size());
         std::iota(rows.dst.begin(), rows.dst.end(), 0u);
+        for (uint32_t first = 0, n = (uint32_t) rows.src.size(); first < n;) {
+            uint32_t count = 1;
+            while (first + count < n && rows.src[first + count] == rows.src[first] + count) {
+                ++count;
+            }
+            rows.runs.push_back({ rows.src[first], rows.dst[first], count });
+            first += count;
+        }
         rows.cells = cells.gather(rows.src, donor);
     } catch (const std::bad_alloc &) {
         return llama_persona_move::out_of_memory;
@@ -48,13 +56,21 @@ llama_persona_move llama_kv_cache::persona_check_share_streams(llama_seq_id dono
     return llama_persona_move::done;
 }
 
-// Copies, then publishes. False: the device refused a copy; her cells were not touched, so her stream holds no row of
-// the head (bytes already copied lie under empty cells, which every step masks).
-bool llama_kv_cache::persona_commit_share_streams(llama_seq_id donor, llama_seq_id her, llama_kv_share_rows & rows, llama_persona_pending & pending) {
+namespace {
+int refuse_copy_in = 0; // a test's fault (persona_share_refuse_copy): counts down to the copy that is refused
+}
+
+void llama_kv_cache::persona_share_refuse_copy(int nth) {
+    refuse_copy_in = nth;
+}
+
+// The copies alone. False: the device refused one; no cell of hers was touched, so her stream holds no row of the head
+// (bytes already copied lie under empty cells, which every step masks) and the share can be asked again.
+bool llama_kv_cache::persona_copy_share_streams(llama_seq_id donor, llama_seq_id her, const llama_kv_share_rows & rows, llama_persona_pending & pending) {
     const uint32_t from = seq_to_stream[donor];
     const uint32_t to   = seq_to_stream[her];
-    const size_t   n    = rows.src.size();
     if (persona_paged()) {
+        const size_t n = rows.src.size();
         persona_reach(*persona_viewed[to], 0, uint32_t((n + persona_pages.rows - 1) / persona_pages.rows)); // the pages her rows land in
     }
     for (size_t i = 0; i < layers.size(); ++i) {
@@ -63,19 +79,19 @@ bool llama_kv_cache::persona_commit_share_streams(llama_seq_id donor, llama_seq_
             if (src == nullptr) {
                 continue;
             }
-            for (size_t first = 0; first < n;) {
-                size_t count = 1; // one physical run of the donor's cells
-                while (first + count < n && rows.src[first + count] == rows.src[first] + count) {
-                    ++count;
-                }
-                if (!persona_copier->copy_run(src, dst, rows.src[first], rows.dst[first], count, pending)) {
+            for (const auto & run : rows.runs) {
+                if ((refuse_copy_in > 0 && --refuse_copy_in == 0) || !persona_copier->copy_run(src, dst, run.src, run.dst, run.count, pending)) {
                     return false;
                 }
-                first += count;
             }
         }
     }
+    return true;
+}
+
+// Her cells, once every copy of the move was accepted (in every cache of her memory).
+void llama_kv_cache::persona_publish_share_streams(llama_seq_id her, const llama_kv_share_rows & rows) {
+    const uint32_t to = seq_to_stream[her];
     v_cells[to].scatter(rows.dst, rows.cells, her);
     persona_rewritten(to); // her stream's rows are no longer what it was last loaded from
-    return true;
 }

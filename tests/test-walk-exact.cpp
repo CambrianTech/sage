@@ -2596,6 +2596,29 @@ int main(int argc, char ** argv) {
             if (donor_rewound) {
                 GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &head) == llama_persona_move::done);
             }
+            // What this catches (Codex on bc2f58ec8d): a row copy the device refuses part way through a head between
+            // streams leaving one cache of hers published (her indexer, or some layers) so the retry is refused as
+            // "holds state". WALK_LIVE_SHARED_REFUSE: every copy of the share is refused in turn; each time the share
+            // answers copy_refused and her sequence holds nothing in any cache, and the share then succeeds on the same
+            // sequence.
+            if (getenv("WALK_LIVE_SHARED_REFUSE")) {
+                GGML_ASSERT(streams && !pool && "copies move a head only between streams");
+                int refused = 0;
+                for (int nth = 1;; ++nth) {
+                    llama_kv_cache::persona_share_refuse_copy(nth);
+                    const llama_persona_move got = (llama_persona_move) llama_persona_share(ctx, donor, 0, &head);
+                    llama_kv_cache::persona_share_refuse_copy(0);
+                    if (got == llama_persona_move::done) {
+                        GGML_ASSERT(refused > 0 && "no copy was reached: the fault never fired");
+                        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1)); // the share below takes it again
+                        break;
+                    }
+                    GGML_ASSERT(got == llama_persona_move::copy_refused);
+                    GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) < 0 && "a refused share left her holding rows");
+                    ++refused;
+                }
+                printf("  shared head: %d copies refused in turn, each leaving her sequence empty, then taken\n", refused);
+            }
             const int32_t took_head = llama_persona_share(ctx, donor, 0, &head);
             if ((llama_persona_move) took_head != llama_persona_move::done) {
                 fprintf(stderr, "FAILED: the lesson's sequence was refused the donor's head: status %d\n", (int) took_head);

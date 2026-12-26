@@ -283,7 +283,10 @@ public:
 
     // Continuum (llama-kv-cache-share-streams.cpp): a stream per sequence takes the donor's rows below a head by copy
     llama_persona_move persona_check_share_streams(llama_seq_id donor, llama_seq_id her, llama_pos head, llama_kv_share_rows & rows) const;
-    bool persona_commit_share_streams(llama_seq_id donor, llama_seq_id her, llama_kv_share_rows & rows, llama_persona_pending & pending);
+    // copies, then publishes, apart: a memory of several caches publishes none of them until every copy was accepted
+    bool persona_copy_share_streams(llama_seq_id donor, llama_seq_id her, const llama_kv_share_rows & rows, llama_persona_pending & pending);
+    void persona_publish_share_streams(llama_seq_id her, const llama_kv_share_rows & rows);
+    static void persona_share_refuse_copy(int nth); // a test's fault: the nth row copy from now is refused (0: none)
 
     uint32_t seq_stream(llama_seq_id seq_id) const override { return seq_to_stream[seq_id]; }
     // The stream holding seq_id's cells.

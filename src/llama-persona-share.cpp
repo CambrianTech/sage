@@ -33,7 +33,11 @@ void llama_kv_cache::persona_commit_share(llama_seq_id donor, llama_seq_id her, 
         seq_cp(donor, her, 0, head.pos + 1); // one stream: her sequence joins the donor's cells, no byte moves
         return;
     }
-    slot.refused = slot.refused || !persona_commit_share_streams(donor, her, slot.share, *slot.pending);
+    if (slot.refused || !persona_copy_share_streams(donor, her, slot.share, *slot.pending)) {
+        slot.refused = true; // nothing of hers is published
+        return;
+    }
+    persona_publish_share_streams(her, slot.share);
 }
 
 llama_persona_move llama_memory_recurrent::persona_check_share_rows(llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
@@ -144,8 +148,9 @@ llama_persona_move llama_memory_hybrid_idx::persona_check_share(llama_seq_id don
 
 void llama_memory_hybrid_idx::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
     if (mem_idx != nullptr && !mem_idx->persona_pool()) {
-        // her keys first: a refused copy is known before her attention or her recurrent rows are published
-        slot.refused = !mem_idx->persona_commit_share_streams(donor, her, slot.share_idx, *slot.pending);
+        // her keys are copied first and published last: a copy refused anywhere, the indexer's or the attention's,
+        // leaves no cache of hers holding the head, so the share can be asked again (Codex on bc2f58ec8d)
+        slot.refused = !mem_idx->persona_copy_share_streams(donor, her, slot.share_idx, *slot.pending);
         if (slot.refused) {
             return;
         }
@@ -154,6 +159,8 @@ void llama_memory_hybrid_idx::persona_commit_share(llama_seq_id donor, llama_seq
     if (mem_idx != nullptr && !slot.refused) {
         if (mem_idx->persona_pool()) {
             mem_idx->seq_cp(donor, her, 0, head.pos + 1);
+        } else {
+            mem_idx->persona_publish_share_streams(her, slot.share_idx);
         }
         persona_layout_share(donor, her, head.pos + 1);
     }
