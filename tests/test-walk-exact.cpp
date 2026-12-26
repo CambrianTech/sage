@@ -2334,7 +2334,9 @@ int main(int argc, char ** argv) {
             decode_span(ctx, 0, tokens.data(), 0, r0);
             decode_span(ctx, 2, neighbour, 0, 200);
         }
-        ggml_opt_result_t tile_result = (getenv("WALK_LIVE_TILES") || getenv("WALK_LIVE_WINDOWS") || getenv("WALK_LIVE_LOSS")) ? ggml_opt_result_init() : nullptr; // diagnostic: the learned loss
+        // WALK_LIVE_NO_RESULT: the reply asks for no loss sums, as a caller that reads none does (Cormac on sage #225:
+        // a null result crashed the kept walk's size)
+        ggml_opt_result_t tile_result = !getenv("WALK_LIVE_NO_RESULT") && (getenv("WALK_LIVE_TILES") || getenv("WALK_LIVE_WINDOWS") || getenv("WALK_LIVE_LOSS")) ? ggml_opt_result_init() : nullptr; // diagnostic: the learned loss
         GGML_ASSERT(llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, tile_result));
         // What this catches (Codex on the join): tiles that lose the gradient a later token carries into the
         // earlier ones, a walk that disturbs her neighbour between its steps, or a restore that is not her served

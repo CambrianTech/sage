@@ -1275,6 +1275,9 @@ static bool opt_period_resume(ggml_opt_context_t ctx) {
 
 // A result's sums as bytes, for the period kept with them: counts, then each array.
 size_t ggml_opt_result_size(ggml_opt_result_t result) {
+    if (result == nullptr) {
+        return 0; // a reply that asked for no sums keeps none
+    }
     return 5*sizeof(int64_t) + result->loss.size()*sizeof(float) + result->ndata_batch.size()*sizeof(int64_t)
         + result->pred.size()*sizeof(int32_t);
 }
@@ -1282,6 +1285,9 @@ size_t ggml_opt_result_size(ggml_opt_result_t result) {
 bool ggml_opt_result_keep(ggml_opt_result_t result, void * dst, size_t size) {
     if (size != ggml_opt_result_size(result)) {
         return false;
+    }
+    if (result == nullptr) {
+        return true;
     }
     const int64_t head[5] = { result->ndata, result->ncorrect, (int64_t) result->loss.size(),
         (int64_t) result->ndata_batch.size(), (int64_t) result->pred.size() };
@@ -1295,6 +1301,9 @@ bool ggml_opt_result_keep(ggml_opt_result_t result, void * dst, size_t size) {
 }
 
 bool ggml_opt_result_adopt(ggml_opt_result_t result, const void * src, size_t size) {
+    if (result == nullptr) {
+        return size == 0; // sums kept for a reply that now asks for none are another reply's
+    }
     int64_t head[5];
     if (size < sizeof(head)) {
         return false;
