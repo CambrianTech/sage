@@ -22,6 +22,7 @@
 #include "llama.h"
 #include "../src/llama-adapter.h"
 #include "../src/llama-context.h"
+#include "../src/llama-graph.h"
 #include "../src/llama-io.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-hybrid-idx.h"
@@ -2535,7 +2536,25 @@ int main(int argc, char ** argv) {
         // WALK_LIVE_HOST_BUDGET=bytes: a host budget that forces a checkpoint stride above 1, so the reverse replays
         // from a stride checkpoint to each tile (Codex: that replay must still be one tile per unit)
         if (getenv("WALK_LIVE_HOST_BUDGET")) { llama_opt_set_walk_host_budget(ctx, (size_t) atoll(getenv("WALK_LIVE_HOST_BUDGET"))); }
-        if (getenv("WALK_LIVE_TILES")) { GGML_ASSERT(llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8) == streams); }
+        if (getenv("WALK_LIVE_TILES")) {
+            const bool tiled = llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8);
+            // What this catches (Codex on sage #229, the 5090): a pool walks only where flash attention reads a row
+            // list, forward and back, on every device of the context, and CUDA has no indexed backward. There the
+            // contract is the refusal by that name and nothing else: the capability is asked first, so no other
+            // failure passes for it, and the pool is reported unsupported (exit 77), never passed. The stream layout
+            // has its own run (WALK_LIVE_STREAMS_ONLY).
+            if (pool && !llm_graph_pool_walks(ctx->get_cparams())) {
+                const char * why = llama_opt_failure(ctx);
+                if (tiled || why == nullptr || strstr(why, "no flash attention through row lists") == nullptr) {
+                    fprintf(stderr, "FAILED: a pool with no row-list attention %s tiles: %s\n", tiled ? "accepted" : "refused", why ? why : "(no reason)");
+                    return 1;
+                }
+                printf("    UNSUPPORTED on this backend, pool not run: %s\n", why);
+                fflush(stdout);
+                std::exit(77);
+            }
+            GGML_ASSERT(tiled == streams);
+        }
         // What this catches (MIND-PARTS 8c, "the lesson plans its windows by logic"): uneven windows ending where the
         // lesson's structure ends lose the exact step. WALK_LIVE_WINDOWS="e1,e2,...": reply rows, ascending, where each
         // window ends (the last = the reply's rows); the step, her cache and the neighbour must match as for tiles.
