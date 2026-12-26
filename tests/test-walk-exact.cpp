@@ -49,9 +49,13 @@
 #endif
 
 // WALK_LIVE_NO_HOST_MEMORY: this process refuses one allocation of exactly this many bytes, after letting some through
-static size_t refuse_bytes = 0;
-static int    refuse_after = 0;
+// A vector may ask operator new for more than its payload (alignment).
+// Measure that request on this thread with the same empty vector and resize.
+static thread_local size_t * observed_request = nullptr;
+static thread_local size_t refuse_bytes = 0;
+static thread_local int refuse_after = 0;
 void * operator new(size_t bytes) {
+    if (observed_request) { *observed_request = bytes; }
     if (refuse_bytes != 0 && bytes == refuse_bytes && refuse_after-- == 0) { refuse_bytes = 0; throw std::bad_alloc(); }
     if (void * at = malloc(bytes ? bytes : 1)) { return at; }
     throw std::bad_alloc();
@@ -2617,7 +2621,17 @@ int main(int argc, char ** argv) {
         const bool no_host_memory = streams && getenv("WALK_LIVE_NO_HOST_MEMORY") != nullptr;
         const std::vector<float> untaught = no_host_memory ? adapter_params(adapter) : std::vector<float>();
         if (no_host_memory) {
-            refuse_bytes = llama_walk_acc::state_bytes(ctx->opt_reply->tiles->walk.recr);
+            const size_t payload = llama_walk_acc::state_bytes(ctx->opt_reply->tiles->walk.recr);
+            size_t request = 0;
+            {
+                std::vector<uint8_t> sample;
+                observed_request = &request;
+                sample.resize(payload);
+                observed_request = nullptr;
+                GGML_ASSERT(request >= payload && payload > 0);
+            }
+            fprintf(stderr, "checkpoint fault fixture: %zu bytes requested for %zu bytes of state\n", request, payload);
+            refuse_bytes = request;
             refuse_after = atoi(getenv("WALK_LIVE_NO_HOST_MEMORY"));
         }
         std::vector<float> uncertain_weights;
