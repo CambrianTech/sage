@@ -133,7 +133,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
-    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override;
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
     bool has_pending_update() const override { return get_has_shift() || !sc_info.empty(); }
@@ -239,8 +239,23 @@ public:
     void persona_point_pages(uint32_t s, llama_kv_storage & storage);
     static void * persona_scratch_memory(size_t bytes);
     llama_kv_storage persona_scratch_storage(void * base, size_t bytes) const; // llama-persona-storage.cpp
+    bool persona_occupied(uint32_t s) const; // llama-persona-storage.cpp: stream `s` holds rows or views a mind's storage
     void persona_reach(llama_kv_storage & storage, uint32_t from, uint32_t to);
     void persona_reach_written(const slot_info & sinfo);
+    // Continuum (llama-kv-cache-step-view.cpp): a step whose minds' streams are not one ascending run of neighbours
+    // reads them through the view, `n_stream` more streams of each paged root that are never memory: slot j is pointed
+    // at the pages member j's stream reads, so one graph serves the step and nothing of a mind moves or is renamed
+    bool persona_step_view() const;                         // whether it has one: it pages, and waits through the context's fences
+    llama_seq_follows persona_seq_follows() const;          // init_batch: which sequences one ubatch of this cache may hold
+    uint32_t persona_step_view_slots() const;               // how many slots, decided before the roots are placed
+    void persona_step_view_widen(ggml_context * ctx) const; // persona_alloc: the view's streams of each root
+    void persona_step_view_init();                          // persona_pages_init: every slot reading zeros
+    void persona_fences_with(llama_device_fences * fences) override;
+    void persona_step_view_plan(slot_info & sinfo) const;   // find_slot: the streams the step's K/V views are built at
+    void persona_step_view_point(const slot_info & sinfo);  // apply: its slots at its members' pages
+    void graph_streams(const llama_ubatch & ubatch, std::vector<uint32_t> & out) const override;
+    llama_step_view_stats persona_step_view_stats() const override;
+    void persona_pages_breakdown(std::map<ggml_backend_buffer_type_t, size_t> & ret) const; // its tables and zero page
     void persona_clear_reached(llama_kv_storage & storage);
     // the memory stream `s` of layer `i` reads now (her storage, or the stream's own page), unpaged: for host copies,
     // state io and the K shift
@@ -455,7 +470,17 @@ private:
         // pages its rows reach
         std::vector<std::unique_ptr<void, persona_scratch_free>> scratch_memory;
         std::vector<llama_kv_storage>        scratch;
+        // the step view (llama-kv-cache-step-view.cpp): the streams past `n_stream` of each root and of each table
+        uint32_t                             view_slots = 0; // how many (0: no view), decided before the roots are placed
+        std::vector<uint64_t>                entries;        // per stream: bumped whenever its table entries change
+        struct view_slot {
+            uint32_t stream  = UINT32_MAX; // the stream whose pages it reads (none yet)
+            uint64_t entries = 0;          // at that stream's entries
+        };
+        std::vector<view_slot>               view;           // per slot: what it aliases now
+        llama_step_view_stats                view_stats = {};
     } persona_pages;
+    llama_device_fences * persona_fences = nullptr; // the context's owner of waiting on the device (persona_fences_with)
     const llama_persona_copier * persona_copier = nullptr; // how her rows move without storage of her own (the context's)
     std::vector<llama_persona_kept> persona_kept;
     llama_kv_part               persona_part = llama_kv_part::attention; // persona_moves        // per stream: the rows it still holds of each mind's stored rows

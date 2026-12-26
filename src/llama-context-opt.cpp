@@ -15,6 +15,7 @@
 #include "llama-model.h"
 #include "llama.h"
 
+#include <new>
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -115,8 +116,7 @@ ggml_opt_params llama_context::opt_params_for(llama_opt_params lopt_params) {
     ggml_opt_params opt_params = ggml_opt_default_params(sched.get(), GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_TARGETS);
     opt_params.opt_period      = std::min(n_batch(), opt_n_ctx_train) / std::min(n_ubatch(), opt_n_ctx_train);
     opt_params.get_opt_pars    = lopt_params.get_opt_pars;
-    // per-layer recompute: the layer outputs are the checkpoints (llm_graph names them l_out-N)
-    opt_params.checkpoint_prefix = lopt_params.recompute ? "l_out" : nullptr;
+    opt_params.checkpoint      = lopt_params.recompute ? llm_graph_is_layer_output : nullptr;
     opt_params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
     opt_params.optimizer       = lopt_params.optimizer_type;
     return opt_params;
@@ -543,7 +543,15 @@ bool llama_context::opt_walk::checkpoint(std::vector<uint8_t> & snap) {
         return true;
     }
     lctx.synchronize();
-    snap.resize(lctx.state_seq_get_size(seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    const size_t bytes = lctx.state_seq_get_size(seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    try {
+        snap.resize(bytes);
+    } catch (const std::bad_alloc &) {
+        // the lesson ends by name and her stable self is restored; thrown past here it ends the process, and every
+        // mind on the node with it (the 5090, 2026-12-26 04:47Z)
+        lctx.opt_fail("the walk has no host memory for a recurrent checkpoint of " + std::to_string(bytes) + " bytes");
+        return false;
+    }
     if (lctx.state_seq_get_data(seq, snap.data(), snap.size(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != snap.size()) {
         lctx.opt_fail("the walk could not read the recurrent state of sequence " + std::to_string(seq) + " at a checkpoint");
         return false;
@@ -1208,7 +1216,7 @@ bool llama_context::opt_prepare_restore(const llama_batch & retained) {
     }
     // Use the same full-capacity single-stream planning view as admission. Never apply, decode, or
     // graph_reserve here: allocation does not insert cache cells or execute a retained sample.
-    auto planning = memory ? memory->init_full_single_stream(0) : llama_memory_context_ptr{};
+    auto planning = memory ? memory->init_full_single_stream({}) : llama_memory_context_ptr{};
     if (memory && (!planning || llama_memory_status_is_fail(planning->get_status()))) {
         opt_fail("restore memory planning refused");
         return false;
@@ -1450,10 +1458,7 @@ void llama_context::opt_graph_params(llm_graph_params & params, const llama_ubat
         params.n_outputs = ubatch.n_tokens;
     }
     if (memory) {
-        params.streams.reserve(ubatch.n_seqs_unq);
-        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-            params.streams.push_back(memory->seq_stream(ubatch.seq_id_unq[s]));
-        }
+        memory->graph_streams(ubatch, params.streams); // the streams its K/V views are built at (the step view's slots too)
     }
 }
 

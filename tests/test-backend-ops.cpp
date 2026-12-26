@@ -15189,6 +15189,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // the batched, broadcast shape a delta-net backward hands OUT_PROD on the 4B (16 value heads
     // over 4 key heads, head width 256 and 128), both gradient layouts
+    // Single-row LoRA backward: transposing [1,220] leaves both strides equal.
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, 220, 1, {1, 1}, {1, 1}, true));
     for (bool trans_b : {false, true}) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, 128, 256, {4, 1}, {4, 1}, trans_b));
     }
@@ -16229,6 +16231,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 128, 9, GGML_TYPE_F16)); // the tiled path's tiles exceed 32 KiB: the per-row path
     // dK/dV from a first key row: a frozen prefix, unaligned to any tile, and on the per-row path
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 300, 37, GGML_TYPE_F16, 300 - 37));
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_F16, 0, 0, true));   // masked keys hold NaN
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_F16, 203, 0, true)); // and with a frozen prefix
     test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_Q8_0, 203));
     test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_Q4_0, 203));
     test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 128, 9, GGML_TYPE_F16, 100));

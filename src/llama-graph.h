@@ -298,6 +298,10 @@ uint32_t llm_graph_n_kv_rows(const llama_cparams & cparams, const llama_kv_cache
 // Continuum (sage 84822e51): whether the walk attends through her kv_rows list, as serving does: a cache several minds
 // share (a pool), where her cells are not the cells [0, n_win), on devices whose backward reads a list (fa_back_rows)
 bool llm_graph_walk_listed(const llama_cparams & cparams);
+// Continuum: whether a graph node is a layer's output, the rows its next layer reads: what a recomputed backward keeps
+bool llm_graph_is_layer_output(const ggml_tensor * node);
+// how many of the model's layers have an output the recompute knows in this graph
+uint32_t llm_graph_layers_named(ggml_cgraph * graph, uint32_t n_layer);
 // whether this context CAN walk through a list: a shared cache whose flash attention reads row lists, forward and back
 bool llm_graph_pool_walks(const llama_cparams & cparams);
 
@@ -964,8 +968,9 @@ struct llm_graph_params {
     const llama_adapter_lora * shadow = nullptr;
     uint32_t                   n_shadow_rows = 0;
     bool                       reserve_mixed_inputs = false;
-    // the physical attention stream of each of the ubatch's unique sequences (seq_id_unq order): the graph's K/V
-    // views are built at these streams, so a graph is reused only when they match
+    // the attention stream each of the ubatch's unique sequences is viewed at (seq_id_unq order): its physical stream,
+    // or a slot of the step view (llama_memory_i::graph_streams). The graph's K/V views are built at these streams, so
+    // a graph is reused only when they match
     std::vector<uint32_t> streams = {};
     // the ubatch's rows grouped by the adapter set each sequence wears (llama-adapter-seq.h); empty: the context's set
     llama_adapter_seq_groups seq_groups = {};

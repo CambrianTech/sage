@@ -6,6 +6,7 @@
 #include "llama-cparams.h"
 
 #include <array>
+#include <functional>
 #include <vector>
 #include <set>
 #include <bitset>
@@ -216,6 +217,9 @@ struct llama_batch_ext {
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
+// Continuum: whether sequence `next` may follow sequence `last` in one ubatch (llama_batch_allocr::split_equal)
+using llama_seq_follows = std::function<bool(llama_seq_id last, llama_seq_id next)>;
+
 class llama_batch_allocr {
 public:
     llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed = false);
@@ -254,7 +258,9 @@ public:
     // make ubatches of equal-length sequences sets
     // if sequential == true, the tokens in the ubatch will have increasing sequential sequence ids
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
-    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t max_sequences = 0);
+    // Continuum: `follows` is the placing memory's own rule for which sequence may follow another in one ubatch of a
+    //   sequential split (llama_kv_cache::persona_seq_follows); unset, upstream's: the next sequence id
+    llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, uint32_t max_sequences = 0, const llama_seq_follows & follows = {});
 
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // TODO: extend to support multiple _full_ sequences in the ubatch

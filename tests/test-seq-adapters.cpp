@@ -25,6 +25,7 @@
 #include "llama.h"
 #include "gguf.h"
 #include "ggml-opt.h"
+#include "continuum-fresh-adapter.h"
 #include "../src/llama-ext.h" // llama_get_memory_breakdown: the compute buffers each arm holds
 
 #include <algorithm>
@@ -68,79 +69,6 @@ static set_t wears(uint32_t phase, uint32_t m, llama_adapter_lora * a, llama_ada
     if (m == 1 && phase >= 3) { set = {}; }
     if (m == 2 && phase >= 4) { set = { { a, 0.5f } }; }
     return set;
-}
-
-static bool ends_with(const std::string & s, const std::string & tail) {
-    return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
-}
-
-static void fill(ggml_tensor * t, std::mt19937 & rng, float bound) {
-    GGML_ASSERT(t->type == GGML_TYPE_F32);
-    std::uniform_real_distribution<float> u(-bound, bound);
-    float * v = (float *) t->data;
-    for (int64_t j = 0; j < ggml_nelements(t); ++j) {
-        v[j] = u(rng);
-    }
-}
-
-// a fresh adapter with B drawn as A is, so its delta is nonzero; on a mixture of experts it also adapts every expert
-// weight ([n_in, n_out, n_expert]: A [n_in, rank, n_expert], B [rank, n_out, n_expert]), so build_lora_mm_id is tested
-static llama_adapter_lora * adapter(llama_model * model, const std::string & model_path, uint32_t seed) {
-    constexpr int64_t rank = 8;
-    const std::string path = "test-seq-adapters." + std::to_string(seed) + "." +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gguf";
-    GGML_ASSERT(common_lora_write_fresh(model, path, (int32_t) rank, 16, { "attn_q", "attn_v", "ffn_up", "ffn_down" }, seed));
-    ggml_context * data = nullptr;
-    gguf_context * in = gguf_init_from_file(path.c_str(), { /*.no_alloc =*/ false, /*.ctx =*/ &data });
-    GGML_ASSERT(in != nullptr && data != nullptr);
-    gguf_context * out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    std::mt19937 rng(seed);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        ggml_tensor * t = ggml_get_tensor(data, gguf_get_tensor_name(in, i));
-        if (ends_with(ggml_get_name(t), ".lora_b")) {
-            fill(t, rng, 0.02f);
-        }
-        gguf_add_tensor(out, t);
-    }
-
-    ggml_context * shapes = nullptr;
-    gguf_context * base = gguf_init_from_file(model_path.c_str(), { /*.no_alloc =*/ true, /*.ctx =*/ &shapes });
-    GGML_ASSERT(base != nullptr && shapes != nullptr);
-    std::vector<std::pair<const ggml_tensor *, std::string>> experts;
-    for (int64_t i = 0; i < gguf_get_n_tensors(base); ++i) {
-        const std::string name = gguf_get_tensor_name(base, i);
-        if (ends_with(name, "_exps.weight")) {
-            experts.emplace_back(ggml_get_tensor(shapes, name.c_str()), name);
-        }
-    }
-    ggml_context * extra = ggml_init({ /*.mem_size =*/ experts.size() * 2 * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true });
-    std::vector<std::vector<float>> owned;
-    owned.reserve(experts.size() * 2);
-    for (const auto & [w, name] : experts) {
-        ggml_tensor * a = ggml_new_tensor_3d(extra, GGML_TYPE_F32, w->ne[0], rank, w->ne[2]);
-        ggml_tensor * b = ggml_new_tensor_3d(extra, GGML_TYPE_F32, rank, w->ne[1], w->ne[2]);
-        ggml_set_name(a, (name + ".lora_a").c_str());
-        ggml_set_name(b, (name + ".lora_b").c_str());
-        for (ggml_tensor * t : { a, b }) {
-            owned.emplace_back(ggml_nelements(t));
-            t->data = owned.back().data();
-            fill(t, rng, t == a ? 1.0f / std::sqrt((float) w->ne[0]) : 0.02f);
-            gguf_add_tensor(out, t);
-        }
-    }
-    GGML_ASSERT(gguf_write_to_file(out, path.c_str(), false));
-    printf("seq-adapters: adapter %u adapts %lld expert weights\n", seed, (long long) experts.size());
-    gguf_free(base);
-    ggml_free(shapes);
-    ggml_free(extra);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
-    llama_adapter_lora * loaded = llama_adapter_lora_init(model, path.c_str());
-    GGML_ASSERT(loaded != nullptr);
-    std::remove(path.c_str());
-    return loaded;
 }
 
 // reference_reversed: upstream adds a set's adapters in its map's order, so a two-adapter set's reference is taken in
@@ -272,7 +200,7 @@ static arm_result run_arm(const common_params & params, llama_model * model, con
             if (ph == FREES_AN_UNNAMED_ADAPTER && g == 2) {
                 // an adapter nobody wears comes and goes (genes page in and out): nothing named changes, so every later
                 // step decodes and reuses its graph as before
-                llama_adapter_lora_free(adapter(model, params.model.path, 99));
+                llama_adapter_lora_free(fresh_adapter::make(model, params.model.path, 99, "seq-adapters"));
             }
         }
         r.gathered[ph] = llama_seq_adapters_gathered(ctx) - gathered0;
@@ -285,7 +213,7 @@ static arm_result run_arm(const common_params & params, llama_model * model, con
         GGML_ASSERT(llama_batch_ext_add_seq(batch, i, 1));
         r.refused_shared = decode() != 0;
         // an adapter a sequence names is freed: her decode is refused until her set is named again
-        llama_adapter_lora * gone = adapter(model, params.model.path, 77);
+        llama_adapter_lora * gone = fresh_adapter::make(model, params.model.path, 77, "seq-adapters");
         seq_set(3, { { gone, 1.0f } });
         llama_adapter_lora_free(gone);
         // mind 3 is parked with it: mind 0 decodes alone (Codex, #172), mind 3 is refused until named again
@@ -344,8 +272,8 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), common_model_params_to_llama(params));
     GGML_ASSERT(model != nullptr);
-    llama_adapter_lora * a = adapter(model, params.model.path, 42);
-    llama_adapter_lora * b = adapter(model, params.model.path, 7);
+    llama_adapter_lora * a = fresh_adapter::make(model, params.model.path, 42, "seq-adapters");
+    llama_adapter_lora * b = fresh_adapter::make(model, params.model.path, 7, "seq-adapters");
 
     std::string text;
     for (int i = 0; i < 64; ++i) {
@@ -418,7 +346,7 @@ int main(int argc, char ** argv) {
         const arm_result few = run_arm(params, model, tokens, a, b, arm::batch, false);
         std::vector<llama_adapter_lora *> genome;
         for (uint32_t g = 0; g < 16; ++g) {
-            genome.push_back(adapter(model, params.model.path, 1000 + g));
+            genome.push_back(fresh_adapter::make(model, params.model.path, 1000 + g, "seq-adapters"));
         }
         const arm_result many = run_arm(params, model, tokens, a, b, arm::batch, false);
         const bool same = many.compute_bytes == few.compute_bytes;

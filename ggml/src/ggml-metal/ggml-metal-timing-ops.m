@@ -53,8 +53,16 @@ int ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, int c
     return n;
 }
 
-// Rolling sums by leading op, printed every REPORT_EVERY graphs.
-enum { REPORT_EVERY = 256 };
+// Rolling sums by leading op, printed every report_every() graphs: 256, or GGML_METAL_TIMING_EVERY (1 = each graph
+// by itself, which is how a training graph is read apart from the served ones around it).
+static int report_every(void) {
+    static int every = 0;
+    if (every == 0) {
+        const char * v = getenv("GGML_METAL_TIMING_EVERY");
+        every = v != NULL && atoi(v) > 0 ? atoi(v) : 256;
+    }
+    return every;
+}
 static double op_seconds[GGML_OP_COUNT];
 static long   op_kernels[GGML_OP_COUNT]; // command buffers that ran GPU work
 static long   op_nodes[GGML_OP_COUNT];   // kept graph nodes those covered (more than kernels where fused)
@@ -132,7 +140,7 @@ int ggml_metal_timing_run_per_op(struct ggml_metal_device * dev, struct ggml_cgr
     }
     free(kept);
 
-    if (status == GGML_STATUS_SUCCESS && every_graph() && ++n_graphs == REPORT_EVERY) {
+    if (status == GGML_STATUS_SUCCESS && every_graph() && ++n_graphs >= report_every()) {
         report();
     }
     return status;

@@ -123,6 +123,14 @@ inline void llama_memory_cells_append(std::vector<llama_memory_cells> & out, con
     }
 }
 
+// Continuum: one step of one sequence, as a plan prices it before anything is decoded: `rows` rows ending at position
+// `end`, in a cache holding `held` rows of hers. `held` 0 plans no one step: the sequence at the cache's whole capacity.
+struct llama_planned_step {
+    uint32_t held = 0;
+    uint32_t end  = 0;
+    uint32_t rows = 0;
+};
+
 struct llama_memory_i {
     // this callback is used to filter out layers that should not be included in the cache
     using layer_filter_cb = std::function<bool(int32_t il)>;
@@ -156,8 +164,8 @@ struct llama_memory_i {
 
     // Full served capacity for one learning sequence, without applying/cache mutation.
     // Unsupported memory owners refuse explicitly rather than building multi-stream backward.
-    // Continuum: rows > 0 bounds attention at that many cells (padded as a live step pads), 0 the whole capacity.
-    virtual llama_memory_context_ptr init_full_single_stream(uint32_t rows) { (void) rows; return nullptr; }
+    // Continuum: a planned step's view is what that step will read (cells padded as a live step pads them).
+    virtual llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) { (void) step; return nullptr; }
 
 
     // prepare for any pending memory updates, such as shifts, copies, etc.
@@ -267,6 +275,13 @@ struct llama_memory_i {
     // Continuum: how a mind's rows move when she has no storage the memory can view (llama-persona-rows.h); the
     // context's own copier, set once before its first move
     virtual void persona_copy_with(const llama_persona_copier * copier) { (void) copier; }
+    // Continuum (llama-kv-cache-step-view.cpp): the context's owner of waiting on the device, for a memory that changes
+    // device bytes no sequence names (the step view's slots); given once, right after the memory is made
+    virtual void persona_fences_with(llama_device_fences * fences) { (void) fences; }
+    // the streams a graph of this ubatch builds its K/V views at, in its unique sequences' order: each one's physical
+    // stream, or the step view's slots where the memory reads the step through it (llama-memory.cpp)
+    virtual void graph_streams(const llama_ubatch & ubatch, std::vector<uint32_t> & out) const;
+    virtual llama_step_view_stats persona_step_view_stats() const { return {}; }
     virtual void persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) { (void) seq_id; (void) out; }
     virtual void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) {
         (void) seq_id; (void) slot; (void) in;

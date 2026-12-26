@@ -135,6 +135,18 @@ void llama_kv_cache::persona_view(uint32_t s, llama_kv_storage * storage) {
     persona_viewed[s] = storage;
 }
 
+// Whether stream `s` is taken: it holds rows, or it views a mind's storage. A mind bound before her first row holds
+// none, and a load into her stream would leave her storage unviewed: her sequence is moved to the loader's old stream
+// (persona_commit_load keeps the map one to one), her rows are decoded into that stream's scratch, and her save copies
+// every one of them into her storage.
+bool llama_kv_cache::persona_occupied(uint32_t s) const {
+    if (v_cells[s].get_used() != 0) {
+        return true;
+    }
+    const llama_kv_storage * viewed = s < persona_viewed.size() ? persona_viewed[s] : nullptr;
+    return viewed != nullptr && !(persona_paged() && viewed == &persona_pages.scratch[s]);
+}
+
 // A clear of the data zeroes what the stream views. While that is a mind's storage, the stream's own memory is not
 // what it reads, so the upstream clear of its own buffers would miss her and is skipped.
 bool llama_kv_cache::persona_clear_view() {
