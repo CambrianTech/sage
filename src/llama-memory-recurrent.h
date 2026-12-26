@@ -44,7 +44,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
-    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override { (void) rows; return init_full(); } // recurrent state has no rows to bound
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
     bool has_pending_update() const override { return false; }
@@ -143,6 +143,10 @@ public:
     persona_slot persona_slot_tensors() const;
     void persona_view(llama_rs_storage * storage);
     void persona_copy_with(const llama_persona_copier * copier) override;
+    // Continuum: a step's graph rewrites every cell of its range, a sequence's outside its ubatch included (find_slot
+    // gathers the step's cells), so that sequence's next CPU access waits for the step too (llama-device-fences.h)
+    void persona_fences_with(llama_device_fences * fences) override { persona_fences = fences; }
+    void persona_fence_range() const;
     bool persona_copies_queued() const; // every state tensor's copy runs on its device's queue
     bool persona_clear_view(); // zero what the memory reads now, never a parked mind's storage
     size_t persona_storage_bytes() const override;
@@ -205,6 +209,7 @@ public:
 
 private:
     uint32_t protected_first = 0, protected_count = 0;
+    llama_device_fences * persona_fences = nullptr; // the context's owner of waiting on the device
 
     // this memory's persona layout fingerprint, computed once at construction (the allocation layout is immutable)
     uint64_t persona_layout_id = 0;
@@ -248,6 +253,11 @@ public:
     // used to create a full-cache or update context
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem);
+
+    // Continuum: one sequence's planned step: its own state gathered, nobody else's and none zeroed
+    llama_memory_recurrent_context(
+            llama_memory_recurrent * mem,
+            const llama_planned_step & step);
 
     // used to create a batch processing context from a batch
     llama_memory_recurrent_context(
@@ -307,4 +317,5 @@ private:
     //
 
     const bool is_full = false;
+    const bool planned = false; // Continuum: a planned step has shapes and no batch
 };

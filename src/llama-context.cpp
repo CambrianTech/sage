@@ -551,6 +551,9 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory) {
+            memory->persona_fences_with(&fences); // Continuum: the step view and a step's moved cells wait through the one owner
+        }
     }
 
     // init backends

@@ -292,7 +292,7 @@ llama_persona_move llama_kv_cache::persona_empty_stream(const llama_persona_bloc
     bool found = false;
     uint32_t fewest = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
-        if (v_cells[s].get_used() != 0) {
+        if (persona_occupied(s)) {
             continue;
         }
         const llama_persona_kept::range kept = s < persona_kept.size() ? persona_kept[s].of(kv.rows_id) : llama_persona_kept::range{};
@@ -321,7 +321,7 @@ llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint3
     if (v_trans) {
         return llama_persona_move::transposed_v;
     }
-    if (v_cells[stream].get_used() != 0) {
+    if (persona_occupied(stream)) {
         return llama_persona_move::stream_not_empty;
     }
     if (v_cells[seq_to_stream[seq_id]].seq_pos_max(seq_id) >= 0) {
@@ -429,8 +429,8 @@ void llama_kv_cache::persona_commit_load(llama_seq_id seq_id, llama_persona_slot
 }
 
 
-llama_memory_context_ptr llama_kv_cache::init_full_single_stream(uint32_t rows) {
-    return std::make_unique<llama_kv_cache_context>(this, true, rows);
+llama_memory_context_ptr llama_kv_cache::init_full_single_stream(const llama_planned_step & step) {
+    return std::make_unique<llama_kv_cache_context>(this, true, step.held);
 }
 
 

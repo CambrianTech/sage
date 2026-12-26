@@ -57,7 +57,7 @@ public:
     llama_memory_context_ptr init_full() override;
     // Continuum fork: the one-stream full context the learning measure and planner reserve on, with the indexer's
     // context beside the attention's, as every qwen4exp graph reads it (llama-memory-hybrid-idx.cpp)
-    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override;
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -85,6 +85,11 @@ public:
     llama_device_access persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const override;
     llama_device_access persona_load_access(const llama_persona_blocks & in) const override;
     void persona_copy_with(const llama_persona_copier * copier) override;
+    // Continuum: its indexer is stepped at its attention's slots, so the two view a step together or neither does
+    // (llama-persona-hybrid-idx.cpp)
+    void persona_fences_with(llama_device_fences * fences) override;
+    // a sequence whose stale pools the next graph re-pools, which its ubatch need not hold (kpool_build_state)
+    void persona_fence_repooled(llama_seq_id seq_id) const;
     void persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) override;
     void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) override;
     void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) override;
@@ -113,6 +118,9 @@ public:
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
     // the most pools the indexer cache can hold at once, over every sequence (llama-persona-hybrid-idx.cpp)
     uint32_t kpool_count_max() const;
+    // Continuum: the pools a planned graph scores, and those it writes (llama-persona-hybrid-idx.cpp)
+    struct kpool_plan { uint32_t pools; uint32_t written; };
+    kpool_plan kpool_planned(const llama_planned_step & step, uint32_t held) const;
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
@@ -166,6 +174,8 @@ private:
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
+    llama_device_fences * persona_fences = nullptr; // Continuum: the context's owner of waiting on the device
+
     stale_pos_t mem_idx_stale = stale_pos_clean();
 };
 
@@ -198,7 +208,7 @@ public:
     explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
 
     // used to create a one-stream full-cache context of `rows` cells (Continuum fork: the learning measure and planner)
-    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, uint32_t rows);
+    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, const llama_planned_step & step);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
@@ -245,7 +255,7 @@ public:
 
 private:
     // a full-cache context's k-pool state: every pool the cache can hold is new, so the graph reserves the worst case
-    void kpool_reserve();
+    void kpool_reserve(const llama_planned_step & step);
 
     llama_memory_hybrid_idx * mem = nullptr;
 
@@ -262,6 +272,9 @@ private:
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
+
+    // Continuum: the cells this ubatch's padded pools write, its own (llama-memory-hybrid-idx.cpp)
+    void kpool_pad_cells(const llama_ubatch & ubatch, uint32_t n_pads, std::vector<int64_t> & pads) const;
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;

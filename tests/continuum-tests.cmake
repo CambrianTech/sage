@@ -84,12 +84,47 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # the exact walk trains on the window's whole gradient whatever the chunking: run on a pure-attention AND a
     # hybrid model (-m), on a GPU backend as well as the CPU (a hybrid passed on the CPU while Metal tore its state)
     llama_build(test-walk-exact.cpp)
+    # a lesson priced and stepped as it is served, on a Qwen4 of eight layers, four attending: what adds up across
+    # layers shows in no generated model of two (the M5, 2026-12-25: every layer's intermediates kept, 82.4 GB asked)
+    set(DEEP_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-deep")
+    file(MAKE_DIRECTORY "${DEEP_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-deep-model LABEL main ARGS -a qwen4exp -l 8 -o "${DEEP_MODEL_DIR}")
+    set_tests_properties(test-generate-deep-model PROPERTIES FIXTURES_SETUP generate-deep-model)
+    llama_test(test-walk-exact NAME test-walk-exact-served LABEL main ARGS -m "${DEEP_MODEL_DIR}/qwen4exp-moe.gguf" -ngl 99)
+    set_tests_properties(test-walk-exact-served PROPERTIES FIXTURES_REQUIRED generate-deep-model
+        ENVIRONMENT "WALK_SERVED_COST=1024,128,128/8192,512,512/8192,512,64")
     llama_build(test-graph-slots.cpp)
     # one decode serves minds wearing different adapters, each on her own rows (src/llama-adapter-seq.h): -m a model
     llama_build(test-seq-adapters.cpp)
     llama_build(test-output-ring.cpp)
     # one mind's decode step on the Core's own context (whole window, her storage mapped): -m a model
     llama_build(test-core-step.cpp)
+    # one compute serves a step's minds wherever their streams are (src/llama-kv-cache-step-view.cpp): on the generated
+    # hybrid, whose recurrent cells a step gathers (the mind outside the step whose cell it moves)
+    llama_build(test-step-view.cpp)
+    llama_test(
+        test-step-view
+        NAME test-step-view-hybrid
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
+    )
+    set_tests_properties(test-step-view-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # and on the generated Qwen4 (attention + indexer + recurrent): the indexer's cache is viewed at its attention's slots
+    llama_test(
+        test-step-view
+        NAME test-step-view-indexer
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf"
+    )
+    set_tests_properties(test-step-view-indexer PROPERTIES FIXTURES_REQUIRED generate-models)
+    # and where no backend reads page tables (the CPU): no view, so a step splits into runs of neighbouring streams
+    llama_test(
+        test-step-view
+        NAME test-step-view-copying
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf" -ngl 0 --device none
+    )
+    set_tests_properties(test-step-view-copying PROPERTIES FIXTURES_REQUIRED generate-models)
     llama_build_and_test(test-server-tokens-range.cpp)
     target_include_directories(test-server-tokens-range PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     target_link_libraries(test-server-tokens-range PRIVATE server-context)

@@ -90,7 +90,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, split_sequences ? 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, split_sequences ? 1 : 0, mem_attn->persona_seq_follows()); // Continuum: the sequences its attention reads in one compute
             }
 
             if (ubatch.n_tokens == 0) {
@@ -135,8 +135,8 @@ llama_memory_context_ptr llama_memory_hybrid::init_full() {
     return std::make_unique<llama_memory_hybrid_context>(this);
 }
 
-llama_memory_context_ptr llama_memory_hybrid::init_full_single_stream(uint32_t rows) {
-    return std::make_unique<llama_memory_hybrid_context>(this, true, rows);
+llama_memory_context_ptr llama_memory_hybrid::init_full_single_stream(const llama_planned_step & step) {
+    return std::make_unique<llama_memory_hybrid_context>(this, step);
 }
 
 llama_memory_context_ptr llama_memory_hybrid::init_update(llama_context * lctx, bool optimize) {
@@ -293,9 +293,15 @@ llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
-llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem, bool single_stream, uint32_t rows) :
-    ctx_attn(single_stream ? mem->get_mem_attn()->init_full_single_stream(rows) : mem->get_mem_attn()->init_full()),
+llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem) :
+    ctx_attn(mem->get_mem_attn()->init_full()),
     ctx_recr(mem->get_mem_recr()->init_full()),
+    status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
+}
+
+llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem, const llama_planned_step & step) :
+    ctx_attn(mem->get_mem_attn()->init_full_single_stream(step)),
+    ctx_recr(mem->get_mem_recr()->init_full_single_stream(step)),
     status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
 }
 

@@ -38,8 +38,8 @@ struct ggml_opt_dataset {
 struct ggml_opt_context {
     // why the last ggml_opt_alloc refused ("" when it did not)
     std::string                refusal;
-    // forward nodes named with this prefix are kept; the rest are recomputed (empty = keep all)
-    std::string                checkpoint_prefix;
+    // the forward nodes this says yes to are kept; the rest are recomputed (null = keep all)
+    bool                     (*checkpoint)(const ggml_tensor *) = nullptr;
     ggml_backend_sched_t       backend_sched        = nullptr;
     ggml_cgraph              * allocated_graph      = nullptr;
     ggml_cgraph              * allocated_graph_copy = nullptr;
@@ -329,7 +329,7 @@ struct ggml_opt_params ggml_opt_default_params(
         /*get_opt_pars    =*/ ggml_opt_get_default_optimizer_params,
         /*get_opt_pars_ud =*/ nullptr,
         /*optimizer       =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
-        /*checkpoint_prefix =*/ nullptr,
+        /*checkpoint      =*/ nullptr,
     };
 }
 
@@ -407,12 +407,11 @@ static ggml_tensor * ggml_opt_recompute_node(
     return clone;
 }
 
-static void ggml_opt_checkpoint(ggml_context * ctx, ggml_cgraph * g, int n_fwd, const char * prefix) {
+static void ggml_opt_checkpoint(ggml_context * ctx, ggml_cgraph * g, int n_fwd, bool (*checkpoint)(const ggml_tensor *)) {
     std::unordered_set<ggml_tensor *> forward;
     std::unordered_set<ggml_tensor *> keep;
     // roots of the buffers the forward pass writes in place, each with its last write's position
     std::unordered_map<ggml_tensor *, int> mutated;
-    const size_t plen = strlen(prefix);
     for (int i = 0; i < n_fwd; ++i) {
         ggml_tensor * node = g->nodes[i];
         forward.insert(node);
@@ -450,14 +449,11 @@ static void ggml_opt_checkpoint(ggml_context * ctx, ggml_cgraph * g, int n_fwd, 
         // (an argsort is ne[0] wide; the top-k is a view of it), so its cost grows with the axis ranked: measured on the
         // 35B's router (256 candidates) as 2507.2 MiB for the chunk graph against 2507.9 MiB re-deciding it.
         const bool selection = node->op == GGML_OP_ARGSORT || node->op == GGML_OP_TOP_K || node->op == GGML_OP_ARGMAX;
-        if (selection || strncmp(ggml_get_name(node), prefix, plen) == 0 || (node->flags & GGML_TENSOR_FLAG_LOSS) ||
+        if (selection || checkpoint(node) || (node->flags & GGML_TENSOR_FLAG_LOSS) ||
                 (node->flags & GGML_TENSOR_FLAG_OUTPUT) || reads_mutated ||
                 (node->view_src != nullptr && written_after(node, i))) {
             keep.insert(node);
         }
-    }
-    if (keep.empty()) {
-        return; // no checkpoint named: nothing to rewrite
     }
     std::unordered_map<ggml_tensor *, ggml_tensor *> clones;
     std::vector<ggml_tensor *> backward(g->nodes + n_fwd, g->nodes + g->n_nodes);
@@ -889,6 +885,11 @@ static bool ggml_opt_build(ggml_opt_context_t opt_ctx, bool allocate = true) {
             return false;
         }
     }
+    if (opt_ctx->checkpoint && std::none_of(opt_ctx->gf->nodes, opt_ctx->gf->nodes + opt_ctx->gf->n_nodes, opt_ctx->checkpoint)) {
+        opt_ctx->refusal = "the training graph is to be recomputed from its layers' outputs and names none: every layer would be held at once";
+        GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
+        return false;
+    }
 
     if (!opt_ctx->accumulators_created) {
         GGML_ASSERT(opt_ctx->build_type_alloc >= GGML_OPT_BUILD_TYPE_GRAD);
@@ -964,8 +965,8 @@ static bool ggml_opt_build(ggml_opt_context_t opt_ctx, bool allocate = true) {
             }
         }
     }
-    if (!opt_ctx->checkpoint_prefix.empty()) {
-        ggml_opt_checkpoint(opt_ctx->ctx_compute, opt_ctx->gb_grad, opt_ctx->gf->n_nodes, opt_ctx->checkpoint_prefix.c_str());
+    if (opt_ctx->checkpoint) {
+        ggml_opt_checkpoint(opt_ctx->ctx_compute, opt_ctx->gb_grad, opt_ctx->gf->n_nodes, opt_ctx->checkpoint);
     }
 
     if (opt_ctx->buf_static) {
@@ -1050,7 +1051,7 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     result->get_opt_pars     = params.get_opt_pars;
     result->get_opt_pars_ud  = params.get_opt_pars_ud;
     result->optimizer        = params.optimizer;
-    result->checkpoint_prefix = params.checkpoint_prefix ? params.checkpoint_prefix : "";
+    result->checkpoint        = params.checkpoint;
 
     GGML_ASSERT(result->opt_period >= 1);
 
