@@ -3904,9 +3904,10 @@ static ggml_guid_t ggml_backend_cuda_guid() {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "frame-fit.cuh"
 
-bool ggml_backend_cuda_fit_frame(ggml_backend_t backend, ggml_tensor * target,
-        const ggml_cuda_frame_view * view, const float mean[3], const float stddev[3]) {
-    if (!ggml_backend_is_cuda(backend) || !target || !view || !target->buffer ||
+bool ggml_backend_cuda_resample_frame(ggml_backend_t backend, ggml_tensor * target,
+        const ggml_cuda_frame_view * view, const ggml_cuda_frame_fit * fit,
+        const float mean[3], const float stddev[3]) {
+    if (!ggml_backend_is_cuda(backend) || !target || !view || !fit || !target->buffer ||
         !target->data || target->type != GGML_TYPE_F32 || !ggml_is_contiguous(target) ||
         target->ne[0] <= 0 || target->ne[0] > INT_MAX || target->ne[1] <= 0 || target->ne[1] > INT_MAX ||
         target->ne[2] != 3 || target->ne[3] != 1) {
@@ -3918,7 +3919,7 @@ bool ggml_backend_cuda_fit_frame(ggml_backend_t backend, ggml_tensor * target,
         return false;
     }
     ggml_cuda_set_device(ctx->device);
-    return frame_fit::launch(ctx->stream(), ctx->device, *view, static_cast<float *>(target->data),
+    return frame_fit::launch(ctx->stream(), ctx->device, *view, *fit, static_cast<float *>(target->data),
                              target->ne[0], target->ne[1], mean, stddev);
 }
 #endif
