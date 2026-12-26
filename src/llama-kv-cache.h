@@ -281,6 +281,10 @@ public:
     llama_persona_move persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const override; // llama-persona-share.cpp
     void persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) override;
 
+    // Continuum (llama-kv-cache-share-streams.cpp): a stream per sequence takes the donor's rows below a head by copy
+    llama_persona_move persona_check_share_streams(llama_seq_id donor, llama_seq_id her, llama_pos head, llama_kv_share_rows & rows) const;
+    bool persona_commit_share_streams(llama_seq_id donor, llama_seq_id her, llama_kv_share_rows & rows, llama_persona_pending & pending);
+
     uint32_t seq_stream(llama_seq_id seq_id) const override { return seq_to_stream[seq_id]; }
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;

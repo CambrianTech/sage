@@ -666,6 +666,7 @@ private:
         ~device_rows_scope() { ctx.rows_read.end(ctx.fences.newest()); }
     };
     llama_persona_copier persona_copier; // Continuum: how a mind's rows move on a device that cannot view host memory
+    llama_persona_pending persona_share_pending; // the row copies of a head shared between streams (llama-persona-share.cpp)
     void output_ring_swap();
     void output_ring_record();
     void graph_slot_swap(llama_graph_slot & slot);

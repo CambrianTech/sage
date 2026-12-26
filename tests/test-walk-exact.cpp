@@ -2242,7 +2242,8 @@ int main(int argc, char ** argv) {
             auto cp = common_context_params_to_llama(params);
             cp.n_ctx = 2*WINDOW; cp.n_batch = WINDOW; cp.n_ubatch = WINDOW; cp.n_seq_max = 2; cp.kv_unified = !streams || pool;
             if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS")) { cp.n_ctx = 3*WINDOW; cp.n_seq_max = 3; }
-            if (getenv("WALK_LIVE_SHARED")) { cp.n_ctx = 4*WINDOW; cp.n_seq_max = 3; } // the donor is a third sequence
+            // the donor is a third sequence; a stream per mind divides the context by three, so its streams get whole pages
+            if (getenv("WALK_LIVE_SHARED")) { cp.n_ctx = (streams && !pool ? 6 : 4)*WINDOW; cp.n_seq_max = 3; }
             if (getenv("WALK_LIVE_GRAPH_SMALL_UBATCH")) { cp.n_ubatch = WINDOW / 8; }
             if (getenv("WALK_LIVE_SMALL_RESTORE_BATCH")) { cp.n_batch = cp.n_ubatch = WINDOW / 8; }
             cp.flash_attn_type = streams ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -2576,7 +2577,8 @@ int main(int argc, char ** argv) {
         const bool donor_cut     = shared != nullptr && strcmp(shared, "donor_cut") == 0;
         const bool donor_rewound = shared != nullptr && strcmp(shared, "donor_rewound") == 0;
         if (shared != nullptr) {
-            GGML_ASSERT(pool && "WALK_LIVE_SHARED shares cells inside one pool: run it with WALK_LIVE_POOL_ONLY=1");
+            // a pool shares the donor's cells by reference; a stream per mind takes her rows below the head by copy
+            // (llama-kv-cache-share-streams.cpp), so the same cases run on both layouts
             const int32_t replay = getenv("WALK_LIVE_SHARED_REPLAY") ? atoi(getenv("WALK_LIVE_SHARED_REPLAY")) : 0;
             GGML_ASSERT(replay >= 0 && replay < r0 / 4);
             const llama_pos head_end = r0 - replay;

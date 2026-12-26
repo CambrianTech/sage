@@ -293,11 +293,23 @@ inline const llama_kv_stream_blocks & llama_kv_part_of(const llama_persona_block
 
 // where a load puts her, reserved by the check phase: the attention stream, the recurrent cell, and the cell's
 // sequence-set node (built in the check phase so the commit inserts it without allocating)
+// The rows a stream takes from another's below a head, by copy: the donor's cells in position order (`src`), the cells
+// they land in (`dst`), and their positions and tokens as one cells object carrying the donor's sequence.
+struct llama_kv_share_rows {
+    std::vector<uint32_t> src, dst;
+    llama_kv_cells        cells;
+};
+
 struct llama_persona_slot {
     uint32_t                          stream = 0;
     int32_t                           cell   = -1;
     std::set<llama_seq_id>::node_type node;
     std::vector<uint32_t>             pool_cells; // a unified pool: the free cells her page-in writes, one per row
+    // a head shared between streams (llama-kv-cache-share-streams.cpp): the donor's rows below it and where they land,
+    // gathered at the check so the commit allocates nothing; the attention's, then the sparse-attention indexer's
+    llama_kv_share_rows               share, share_idx;
+    llama_persona_pending *           pending = nullptr; // the owner of the copies the commit queues
+    bool                              refused = false;   // the device refused a row copy: nothing of hers was published
 };
 
 enum class llama_persona_move {
@@ -323,6 +335,7 @@ enum class llama_persona_move {
     io_error,           // her blocks' file could not be written or read whole
     file_mismatch,      // her blocks' file is not hers or not this memory's (owner, epoch, layout, sizes): nothing was read
     rows_out,           // a page fault: rows of hers this needs are out of the pool (llama_persona_pool_fault names them)
+    copy_refused,       // a head shared between streams: the device refused a row copy; her stream holds nothing of it
 };
 
 // A copy of a bound persona at one of her positions, taken WITHOUT moving her: her recurrent rows (every snapshot

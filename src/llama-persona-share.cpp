@@ -13,10 +13,6 @@
 #include "llama-persona.h"
 
 llama_persona_move llama_kv_cache::persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
-    (void) slot;
-    if (!persona_pool()) {
-        return llama_persona_move::unsupported; // a stream per sequence: cells are shared only inside one pool
-    }
     if (her < 0 || (size_t) her >= seq_to_stream.size() || her == donor) {
         return llama_persona_move::invalid_seq;
     }
@@ -28,12 +24,16 @@ llama_persona_move llama_kv_cache::persona_check_share(llama_seq_id donor, llama
     if (v_cells[seq_to_stream[her]].seq_pos_max(her) >= 0) {
         return llama_persona_move::seq_holds_state;
     }
-    return llama_persona_move::done;
+    // a stream per sequence: her stream takes the donor's rows by copy (llama-kv-cache-share-streams.cpp)
+    return persona_pool() ? llama_persona_move::done : persona_check_share_streams(donor, her, head.pos, slot.share);
 }
 
 void llama_kv_cache::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
-    (void) slot;
-    seq_cp(donor, her, 0, head.pos + 1);
+    if (persona_pool()) {
+        seq_cp(donor, her, 0, head.pos + 1); // one stream: her sequence joins the donor's cells, no byte moves
+        return;
+    }
+    slot.refused = slot.refused || !persona_commit_share_streams(donor, her, slot.share, *slot.pending);
 }
 
 llama_persona_move llama_memory_recurrent::persona_check_share_rows(llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
@@ -114,6 +114,9 @@ llama_persona_move llama_memory_hybrid::persona_check_share(llama_seq_id donor, 
 
 void llama_memory_hybrid::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
     mem_attn->persona_commit_share(donor, her, head, slot);
+    if (slot.refused) {
+        return; // a row copy was refused: her attention holds nothing, so her recurrent rows are not set beside it
+    }
     mem_recr->persona_commit_share_rows(her, head, slot);
 }
 
@@ -135,13 +138,23 @@ llama_persona_move llama_memory_hybrid_idx::persona_check_share(llama_seq_id don
     if (mem_idx->seq_pos_max(donor) < head.pos || mem_idx->seq_pos_min(donor) != get_mem_attn()->seq_pos_min(donor)) {
         return llama_persona_move::checkpoint_stale;
     }
-    return llama_persona_move::done;
+    // a stream per sequence: her indexer stream takes the donor's keys by copy, as her attention does
+    return mem_idx->persona_pool() ? llama_persona_move::done : mem_idx->persona_check_share_streams(donor, her, head.pos, slot.share_idx);
 }
 
 void llama_memory_hybrid_idx::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
+    if (mem_idx != nullptr && !mem_idx->persona_pool()) {
+        // her keys first: a refused copy is known before her attention or her recurrent rows are published
+        slot.refused = !mem_idx->persona_commit_share_streams(donor, her, slot.share_idx, *slot.pending);
+        if (slot.refused) {
+            return;
+        }
+    }
     llama_memory_hybrid::persona_commit_share(donor, her, head, slot);
-    if (mem_idx != nullptr) {
-        mem_idx->seq_cp(donor, her, 0, head.pos + 1);
+    if (mem_idx != nullptr && !slot.refused) {
+        if (mem_idx->persona_pool()) {
+            mem_idx->seq_cp(donor, her, 0, head.pos + 1);
+        }
         persona_layout_share(donor, her, head.pos + 1);
     }
 }
@@ -150,16 +163,22 @@ llama_persona_move llama_context::persona_share(llama_seq_id donor, llama_seq_id
     if (!memory) {
         return llama_persona_move::unsupported;
     }
+    persona_copies_ready(); // between streams her rows move by copy: the copier exists before the first move
     fences.before_cpu(donor, llama_device_access::reads); // the donor's queued work lands before her cells are read as another's
     fences.before_cpu(her, llama_device_access::writes);
     llama_persona_slot slot;
+    slot.pending = &persona_share_pending;
     const llama_persona_move checked = memory->persona_check_share(donor, her, head, slot);
     if (checked != llama_persona_move::done) {
         return checked; // refused before anything is written
     }
     memory->persona_commit_share(donor, her, head, slot);
+    // the row copies of a head shared between streams: sealed once, and landed before either stream is touched again.
+    // On a device that queues them this is a wait, here and not yet at the completion owner (Codex's, with CUDA).
+    persona_share_pending.seal();
+    persona_share_pending.settle();
     persona_moved();
-    return llama_persona_move::done;
+    return slot.refused ? llama_persona_move::copy_refused : llama_persona_move::done;
 }
 
 int32_t llama_persona_share(llama_context * ctx, llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint * head) {
