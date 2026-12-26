@@ -123,13 +123,8 @@ static void gradient_rows(const llama_memory_recurrent * recr, F visit) {
 }
 
 size_t llama_walk_acc::state_bytes(const llama_memory_recurrent * recr) {
-    size_t bytes = 0;
-    if (recr) {
-        for (auto * row : recr->persona_tensors()) {
-            if (row) { bytes += row->nb[1]; }
-        }
-    }
-    return bytes;
+    // llama_context::state_seq_get_size: the format's mark and the sequence, then the memory's own
+    return recr ? sizeof(uint32_t) + sizeof(llama_seq_id) + recr->state_cell_bytes() : 0;
 }
 
 size_t llama_walk_acc::acc_bytes(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos) {

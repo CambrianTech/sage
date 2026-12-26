@@ -15,6 +15,7 @@
 #include "llama-model.h"
 #include "llama.h"
 
+#include <new>
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -543,7 +544,15 @@ bool llama_context::opt_walk::checkpoint(std::vector<uint8_t> & snap) {
         return true;
     }
     lctx.synchronize();
-    snap.resize(lctx.state_seq_get_size(seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    const size_t bytes = lctx.state_seq_get_size(seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    try {
+        snap.resize(bytes);
+    } catch (const std::bad_alloc &) {
+        // the lesson ends by name and her stable self is restored; thrown past here it ends the process, and every
+        // mind on the node with it (the 5090, 2026-12-26 04:47Z)
+        lctx.opt_fail("the walk has no host memory for a recurrent checkpoint of " + std::to_string(bytes) + " bytes");
+        return false;
+    }
     if (lctx.state_seq_get_data(seq, snap.data(), snap.size(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != snap.size()) {
         lctx.opt_fail("the walk could not read the recurrent state of sequence " + std::to_string(seq) + " at a checkpoint");
         return false;

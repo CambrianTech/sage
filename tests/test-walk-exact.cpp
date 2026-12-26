@@ -22,6 +22,8 @@
 #include "llama.h"
 #include "../src/llama-adapter.h"
 #include "../src/llama-context.h"
+#include "../src/llama-context-learn-tiles.h"
+#include "../src/llama-model.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-recurrent.h"
 
@@ -40,7 +42,19 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <new>
 #endif
+
+// WALK_LIVE_NO_HOST_MEMORY: this process refuses one allocation of exactly this many bytes, after letting some through
+static size_t refuse_bytes = 0;
+static int    refuse_after = 0;
+void * operator new(size_t bytes) {
+    if (refuse_bytes != 0 && bytes == refuse_bytes && refuse_after-- == 0) { refuse_bytes = 0; throw std::bad_alloc(); }
+    if (void * at = malloc(bytes ? bytes : 1)) { return at; }
+    throw std::bad_alloc();
+}
+void operator delete(void * at) noexcept { free(at); }
+void operator delete(void * at, size_t) noexcept { free(at); }
 
 // The test drives the labelled public llama_batch (llama_opt_batch_init, decoded by walk_decode below); upstream removed
 // common_batch_clear/common_batch_add with the move to llama_batch_ext, so the test keeps its own two.
@@ -2377,6 +2391,7 @@ int main(int argc, char ** argv) {
         GGML_ASSERT(!llama_opt_state_write(ctx, partial_state, "active-live-reply"));
         fclose(partial_state);
         llama_opt_learn_status progress;
+        size_t snaps_most = 0, walk_most = 0; // the walk's checkpoints, and its host bytes with its gradient
         uint32_t tiled_units = 0, tiled_decoded = 0, tiled_most = 0; // every tiled step's work, for the receipt
         int yielded = 0;
         int parks = 0;
@@ -2390,6 +2405,14 @@ int main(int argc, char ** argv) {
         int graph_neighbour_turns = 0;
         bool shifted_neighbour_pending = false;
         bool injected_graph_failure = false;
+        // What this catches (the 5090, 2026-12-26 04:47Z): a checkpoint the machine has no memory for ends the process, and
+        // every mind on the node with it. The lesson ends by name, nothing is applied, she is as served, and the next learns.
+        const bool no_host_memory = streams && getenv("WALK_LIVE_NO_HOST_MEMORY") != nullptr;
+        const std::vector<float> untaught = no_host_memory ? adapter_params(adapter) : std::vector<float>();
+        if (no_host_memory) {
+            refuse_bytes = llama_walk_acc::state_bytes(ctx->opt_reply->tiles->walk.recr);
+            refuse_after = atoi(getenv("WALK_LIVE_NO_HOST_MEMORY"));
+        }
         std::vector<float> uncertain_weights;
         do {
             if (getenv("WALK_LIVE_SMALL_CHUNKS") && !llama_opt_learn_needs_gradient(ctx)) {
@@ -2411,6 +2434,27 @@ int main(int argc, char ** argv) {
                 llama_synchronize(ctx);
                 if (evaluated() != landed) {
                     fprintf(stderr, "FAILED: a tiled step returned with %d tokens submitted and not landed\n", evaluated() - landed);
+                    ++failures;
+                }
+            }
+            // what this catches (the 5090, 2026-12-26: one checkpoint a tile over 87,608 one-row tiles, until the process
+            // ended): checkpoints that take more host memory than the walk said it would, or than it was given. Read from
+            // the bytes held, after every unit.
+            if (tiled && ctx->opt_reply && ctx->opt_reply->tiles) {
+                const auto & walk = ctx->opt_reply->tiles->walk;
+                size_t held = 0, count = 0;
+                for (const auto & snap : ctx->opt_reply->tiles->snaps) { held += snap.capacity(); count += !snap.empty(); }
+                const size_t gradient = llama_walk_acc::acc_bytes(ctx->get_model().hparams, walk.recr, walk.plan.longest_run());
+                snaps_most = std::max(snaps_most, count);
+                walk_most  = std::max(walk_most, gradient + held);
+                const size_t given = getenv("WALK_LIVE_HOST_BUDGET") ? (size_t) atoll(getenv("WALK_LIVE_HOST_BUDGET")) : 0;
+                if (held != count*llama_walk_acc::state_bytes(walk.recr)) {
+                    fprintf(stderr, "FAILED: %zu checkpoints hold %zu bytes, each was priced at %zu\n", count, held, llama_walk_acc::state_bytes(walk.recr));
+                    ++failures;
+                }
+                if (gradient + held > llama_opt_walk_host_bytes(ctx) || (given > 0 && gradient + held > given)) {
+                    fprintf(stderr, "FAILED: the walk holds %zu bytes (%zu checkpoints), it said %zu and was given %zu\n",
+                        gradient + held, count, llama_opt_walk_host_bytes(ctx), given);
                     ++failures;
                 }
             }
@@ -2628,6 +2672,7 @@ int main(int argc, char ** argv) {
             }
         } while (progress == LLAMA_OPT_LEARN_MORE);
         if (tiled_units > 0) { printf("  tiled units: %u, %u rows decoded, at most %u in one\n", tiled_units, tiled_decoded, tiled_most); }
+        if (tiled_units > 0) { printf("  the walk's host memory: %zu bytes at most with %zu checkpoints, said %zu\n", walk_most, snaps_most, llama_opt_walk_host_bytes(ctx)); }
         if (cancelled_away) {
             // she never returns: her blocks are freed, and the context learns its next lesson
             llama_persona_free(parked);
@@ -2680,6 +2725,22 @@ int main(int argc, char ** argv) {
             printf("  adapter after the lesson: digest %016llx, norm %.9f, %zu weights\n", (unsigned long long) digest, sqrt(norm), learned.size());
         }
         GGML_ASSERT(yielded >= 1);
+        if (no_host_memory) {
+            GGML_ASSERT(refuse_bytes == 0 && "the allocation was asked for and refused");
+            GGML_ASSERT(progress == LLAMA_OPT_LEARN_FAILED && !ctx->opt_reply);
+            GGML_ASSERT(std::string(llama_opt_failure(ctx)).find("no host memory for a recurrent checkpoint") != std::string::npos);
+            GGML_ASSERT(adapter_params(adapter) == untaught && seq_state(ctx, 0) == want_her);
+            GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), 1) == neighbour_before.size());
+            decode_span(ctx, 1, neighbour + 200, 200, 1);
+            GGML_ASSERT(seq_state(ctx, 1) == want_neighbour_turn);
+            GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+            GGML_ASSERT(llama_opt_learn(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, nullptr));
+            GGML_ASSERT(adapter_params(adapter) != untaught);
+            llama_free(ctx);
+            llama_adapter_lora_free(adapter);
+            printf("  no memory for a checkpoint: the lesson ended by name, nothing applied, her neighbour serves, the next lesson learns\n");
+            continue;
+        }
         if (injected_graph_failure) {
             GGML_ASSERT(progress == LLAMA_OPT_LEARN_FAILED && !ctx->opt_reply);
             GGML_ASSERT(adapter->restore_quarantined && adapter_params(adapter) == uncertain_weights);

@@ -63,7 +63,9 @@ static bool check(bool ple, bool quote, bool replay) {
     CHECK(!acc.resolve_states(result, why) && why.find("unknown_state") != std::string::npos);
     result.t_walk_state.pop_back();
     CHECK(acc.resolve_states(result, why));
-    CHECK(bytes == acc.state_bytes(&mem));
+    // a checkpoint is what the memory writes: its adjoint rows and their framing (test-walk-exact holds real ones to this)
+    CHECK(acc.state_bytes(&mem) == sizeof(uint32_t) + sizeof(llama_seq_id) + mem.state_cell_bytes());
+    CHECK(acc.state_bytes(&mem) > gradients);
     CHECK(replay ? bytes > gradients : bytes == gradients);
     CHECK(gradients == acc.acc_bytes(hp, &mem, 4));
     return true;

@@ -3435,32 +3435,6 @@ llm_graph_cb llama_context::graph_get_cb() const {
 // state save/load
 //
 
-class llama_io_write_dummy : public llama_io_write_i {
-public:
-    llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
-
-    void write(const void * /* src */, size_t size) override {
-        size_written += size;
-    }
-
-    void write_tensor(ggml_tensor * /* tensor */, size_t /* offset */, size_t size) override {
-        if (skip_tensors) {
-            return;
-        }
-
-        size_written += size;
-    }
-
-    size_t n_bytes() override {
-        return size_written;
-    }
-
-private:
-    const bool skip_tensors;
-
-    size_t size_written = 0;
-};
-
 class llama_io_write_host : public llama_io_write_i {
 public:
     llama_io_write_host(
