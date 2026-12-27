@@ -2044,6 +2044,40 @@ static void a_lineage_begins_fresh_and_lasts(llama_model * model, const std::str
     printf("  lineage: begins with a fresh write, outlives its saves, never a seed's\n");
 }
 
+// A normal placement refusal must not enter the exception path. On Windows
+// unwinding the refusal crashed the serving process. The previous loader
+// returned null too, but also reported a loader error on every refusal.
+static void refusal_is_not_a_load_failure(llama_model * model, const std::string & path) {
+    struct admission {
+        bool allow;
+        size_t calls;
+        size_t errors;
+    };
+    const auto admit = [](const char *, const char *, size_t, bool, void * data) {
+        auto & state = *static_cast<admission *>(data);
+        ++state.calls;
+        return state.allow;
+    };
+    ggml_log_callback previous;
+    void * user_data;
+    llama_log_get(&previous, &user_data);
+    admission state = {};
+    llama_log_set([](ggml_log_level level, const char *, void * data) {
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            ++static_cast<admission *>(data)->errors;
+        }
+    }, &state);
+    auto * refused = llama_adapter_lora_init_admitted(model, path.c_str(), admit, &state);
+    llama_log_set(previous, user_data);
+    GGML_ASSERT(!refused && state.calls > 0 && state.errors == 0);
+
+    state.allow = true;
+    state.calls = 0;
+    auto * accepted = llama_adapter_lora_init_admitted(model, path.c_str(), admit, &state);
+    GGML_ASSERT(accepted && state.calls > 0);
+    llama_adapter_lora_free(accepted);
+}
+
 int main(int argc, char ** argv) {
     common_params params;
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
@@ -2062,6 +2096,7 @@ int main(int argc, char ** argv) {
     // does in the generated models, where no gradient goes through a recurrent state and a wrong one shows in nothing.
     const std::vector<std::string> targets = { "attn_q", "attn_v", "attn_qkv" };
     GGML_ASSERT(common_lora_write_fresh(model, init, 8, 16, targets, 42));
+    refusal_is_not_a_load_failure(model, init);
     a_lineage_begins_fresh_and_lasts(model, init, targets);
     if (const char * env = getenv("WALK_LIVE_FROZEN")) {
         GGML_ASSERT(sscanf(env, "%f,%f", &g_frozen_scale, &g_shadow_scale) == 2 && g_frozen_scale != 0.0f && g_shadow_scale != 0.0f);
