@@ -888,6 +888,12 @@ extern "C" {
     // Get metadata value as a string by index
     LLAMA_API int32_t llama_adapter_meta_val_str_by_index(const struct llama_adapter_lora * adapter, int32_t i, char * buf, size_t buf_size);
 
+    // Continuum: which lineage an adapter is of, 32 hex digits in its file's metadata (llama_adapter_meta_val_str). Minted
+    // where a fresh adapter is written (common_lora_write_fresh) and nowhere else, and written again by every save, so two
+    // files that name one lineage are versions of one adapter, whatever their names, paths and bytes. An adapter that names
+    // none is of an unknown one: never assumed new, never assumed another's.
+    #define LLAMA_ADAPTER_LINEAGE "adapter.lineage"
+
     // Write the adapter's CURRENT A/B tensors (and its alpha and the model's architecture)
     // as a GGUF LoRA that llama_adapter_lora_init loads back: the output of LoRA-only
     // training (llama_opt_params.adapter). Returns 0 on success.
@@ -2316,6 +2322,15 @@ extern "C" {
         // must be F32. NULL keeps the full-model walk.
         struct llama_adapter_lora * adapter;
 
+        // Continuum: the gene the shadow is a moved copy of, for this selection of the shadow only (each selection
+        // says it again; released with the shadow). The lesson's sequence names its set (llama_set_seq_adapters_lora)
+        // and that set holds this gene: her unlabelled rows wear it as served, and on her labelled rows the shadow
+        // stands in its place, so those rows never carry it twice. It is the caller's to name, never inferred: it must
+        // be loaded on the model, hold the shadow's targets at the shadow's rank, and be worn by the lesson's sequence
+        // at the scale the context wears the shadow at, or the selection (or the decode of a labelled row) is refused
+        // by name. NULL: the shadow only adds to what her rows wear.
+        struct llama_adapter_lora * replaces;
+
         // Recompute each layer's intermediates in the backward pass from its input (the
         // per-layer residual, "l_out") instead of keeping every layer's alive: about one extra
         // forward, and one layer's attention scores in memory instead of all of them.
@@ -2437,7 +2452,10 @@ extern "C" {
     // Reports *_required static/host/workspace and shared_compute_held by buffer type.
     // Measurement is not a lease: admission must revalidate before actual allocation.
     // Select only in disposable metadata: preserve serving scheduler buffers and optimizer state.
-    LLAMA_API bool llama_opt_measure_shadow(struct llama_context * ctx, struct llama_opt_params params,
+    // `seq`, here and in every measure below, is the sequence the lesson runs on: the graph is built under the adapter
+    // set that sequence wears (her own named set, llama_set_seq_adapters_lora, or the context's), so the frozen genes
+    // she trains under are priced. A sequence outside the context is refused.
+    LLAMA_API bool llama_opt_measure_shadow(struct llama_context * ctx, struct llama_opt_params params, llama_seq_id seq,
             llama_opt_memory_callback callback, void * user_data);
     // One whole-reply optimizer graph, yielded by graph nodes, never token batches.
     // Measures the commit graph only: accumulation-only callers use the general
@@ -2445,21 +2463,21 @@ extern "C" {
     // reply_rows are the rows it trains, lesson_rows the whole lesson its attention reads
     // (context and reply), so attention is priced at the lesson, never the served window.
     // Execution remeasures its geometry and re-admits growth before mutation.
-    LLAMA_API bool llama_opt_measure_shadow_graph(struct llama_context * ctx, struct llama_opt_params params,
+    LLAMA_API bool llama_opt_measure_shadow_graph(struct llama_context * ctx, struct llama_opt_params params, llama_seq_id seq,
             uint32_t reply_rows, uint32_t lesson_rows, llama_opt_memory_callback callback, void * user_data);
     // Continuum (IN-PROCESS-LEARNING.md, "Memory"): what learning a reply of `reply` rows ending a lesson of `lesson`
     // rows in tiles of `tile` needs, allocating nothing on the device: the graph of its last tile (the most any tile
     // reads and taps), with no second arena (a tile keeps nothing between units), and walk_host_required, the walk's
     // host accumulator and checkpoints by its own plan. Briefly holds the reply's accumulator to build the graph.
     // Rows: optimizer_*_required, walk_host_required, shared_compute_required/held per buffer type.
-    LLAMA_API bool llama_opt_learn_cost(struct llama_context * ctx, struct llama_opt_params params,
+    LLAMA_API bool llama_opt_learn_cost(struct llama_context * ctx, struct llama_opt_params params, llama_seq_id seq,
             uint32_t tile, uint32_t reply, uint32_t lesson, llama_opt_memory_callback callback, void * user_data);
-    LLAMA_API bool llama_opt_measure_memory(struct llama_context * ctx,
+    LLAMA_API bool llama_opt_measure_memory(struct llama_context * ctx, llama_seq_id seq,
             llama_opt_memory_callback callback, void * user_data);
     // What one in-place step of `params.adapter` costs: her newest `rows` rows labelled in an ordinary decode at the end
     // of a context of `context` rows, committed in the step, nothing retained. Rows: optimizer_*_required,
     // shared_compute_required/held per buffer type.
-    LLAMA_API bool llama_opt_in_place_cost(struct llama_context * ctx, struct llama_opt_params params,
+    LLAMA_API bool llama_opt_in_place_cost(struct llama_context * ctx, struct llama_opt_params params, llama_seq_id seq,
             uint32_t rows, uint32_t context, llama_opt_memory_callback callback, void * user_data);
 
 

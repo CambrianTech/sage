@@ -287,6 +287,7 @@ struct llama_context {
     int32_t set_seq_adapters_lora(llama_seq_id seq, llama_adapter_lora ** adapters, size_t n_adapters, const float * scales);
     void clear_seq_adapters_lora(llama_seq_id seq);
     llama_adapter_set seq_adapters_context_set() const;
+    llama_adapter_lesson seq_adapters_lesson() const; // the selected shadow as grouping and refusal read it
     bool seq_adapters_refuse(const llama_batch_ext & batch) const;
     void seq_adapters_graph_params(llm_graph_params & params, const llama_ubatch & ubatch) const;
     uint32_t seq_adapters_max_nodes() const;
@@ -317,6 +318,7 @@ struct llama_context {
     bool opt_init(struct llama_model * model, struct llama_opt_params lopt_params);
     // why `adapter` cannot train on this context, or nullptr; checked before anything is changed
     const char * opt_untrainable(const llama_adapter_lora * adapter, const struct llama_opt_params & lopt_params) const;
+    const char * opt_unreplaceable(const llama_adapter_lora * shadow, const llama_adapter_lora * replaces) const;
     // make `adapter` the trained shadow, creating its optimizer the first time it trains
     bool opt_select(const llama_adapter_lora * adapter, struct llama_opt_params lopt_params);
     ggml_opt_context_t opt_new_optimizer(const llama_opt_params & lopt_params, const ggml_opt_params & params);
@@ -344,8 +346,9 @@ struct llama_context {
     size_t opt_graph_bytes() const;
     void opt_visit_memory(llama_opt_memory_callback callback, void * user_data) const;
     enum class opt_measure_phase { accumulation_and_commit, whole_reply_commit, tile, in_place_step };
-    bool opt_measure_memory(llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, ggml_backend_sched_t held = nullptr, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
-    bool opt_measure_shadow(llama_opt_params params, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
+    bool opt_measure_memory(llama_seq_id seq, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, ggml_backend_sched_t held = nullptr, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
+    size_t opt_measured_graph_nodes() const { return opt_measured_nodes; } // the largest learning graph the last measure built
+    bool opt_measure_shadow(llama_opt_params params, llama_seq_id seq, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
     ggml_opt_params opt_params_for(llama_opt_params params);
     int64_t opt_shadow_steps(const llama_adapter_lora * shadow) const;
 
@@ -744,11 +747,15 @@ private:
     uint32_t opt_n_ctx_train = 0;
     bool     opt_walk_exact   = false; // llama_opt_params::walk_exact
     uint32_t opt_walk_horizon_req = 0; // llama_opt_params::walk_horizon, as requested
+    size_t   opt_measured_nodes = 0;   // the largest learning graph the last measure built (llama-context-opt-measure.cpp)
     uint32_t opt_walk_horizon = 0;     // this window's: starts at the request, shrinks to fit the device
 
     // the adapter being trained (llama_opt_params::adapter): applied to labelled rows only
     // (llm_graph_params::shadow); null when the base itself trains
     const llama_adapter_lora * opt_shadow = nullptr;
+    // the gene the selected shadow stands in for on labelled rows (llama_opt_params::replaces): said with each
+    // selection, null when the shadow only adds, gone when the shadow is released
+    const llama_adapter_lora * opt_replaces = nullptr;
 
     // set by a walk for the decode it drives: whose taps join the graph, where the loss lands,
     // whether its labelled rows only fill the cache (the shadow on, no loss, no backward), and

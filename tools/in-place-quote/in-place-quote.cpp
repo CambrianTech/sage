@@ -133,7 +133,7 @@ int main(int argc, char ** argv) {
             continue;
         }
         quote q;
-        if (!llama_opt_in_place_cost(ctx, op, rows, extent, sum, &q)) { fail(llama_opt_failure(ctx)); }
+        if (!llama_opt_in_place_cost(ctx, op, 0, rows, extent, sum, &q)) { fail(llama_opt_failure(ctx)); }
         const long long short_by = (long long) q.required - (long long) q.held;
         printf("%10u %16zu %16zu %16lld %5s %16zu %16zu%s\n", extent, q.required, q.held, short_by > 0 ? short_by : 0LL,
                q.required <= q.held ? "yes" : "no", q.host_required, q.host_held, extent == whole ? "  (the whole context: serving's quote today)" : "");
