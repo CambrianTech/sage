@@ -4432,7 +4432,10 @@ ggml_tensor * llm_graph_context::build_rs(
     // the snapshot mode is fixed per context, so the graph shape is stable
     // Continuum: write rows keep a graph reusable across head moves (llama-graph-train.cpp), so its readers cannot view
     // the cache at this head: they read the gathered states
-    const bool from_cache = !gathered && !kv_state->get_rs_snapshots() && inp->s_write_main == nullptr;
+    // Continuum: nor does a graph that trains. Its backward reads the state it started from after the forward has stored the
+    // new one over it, so every gradient through a recurrent layer was taken at the wrong state (card 128a2332: 0.30 of the
+    // step apart with an adapter in the recurrent layer, 4e-7 with the gathered state)
+    const bool from_cache = !gathered && !cparams.training && !kv_state->get_rs_snapshots() && inp->s_write_main == nullptr;
     GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
