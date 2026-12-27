@@ -2600,6 +2600,15 @@ int main(int argc, char ** argv) {
         std::vector<uint8_t> donor_moved_on;
         llama_persona_checkpoint head;
         llama_persona_checkpoint early; // one of the donor's own below the head
+        // WALK_LIVE_SHARED_FROM: the head is a KEPT point, its recurrent rows in the caller's memory (an extent of her slab
+        // in production) and none in the checkpoint: taken by take_into, shared by share_from, rewound by rewind_from.
+        const bool head_kept = getenv("WALK_LIVE_SHARED_FROM") != nullptr;
+        const size_t head_rows_len = head_kept ? llama_persona_checkpoint_rows_bytes(ctx) : 0;
+        uint8_t * const head_rows = head_rows_len > 0 ? (uint8_t *) aligned_alloc(64, (head_rows_len + 63) / 64 * 64) : nullptr;
+        size_t head_rows_written = 0;
+        const auto share_head = [&](llama_seq_id her) {
+            return head_kept ? llama_persona_share_from(ctx, donor, her, &head, head_rows, head_rows_written) : llama_persona_share(ctx, donor, her, &head);
+        };
         const llama_persona_identity who { 0xD, 1 };
         const char * shared = getenv("WALK_LIVE_SHARED");
         bool donor_first         = shared != nullptr && strcmp(shared, "donor_first") == 0; // (cleared where her pages are lent: she cannot go first)
@@ -2784,10 +2793,29 @@ int main(int argc, char ** argv) {
             decode_span(ctx, donor, tokens.data(), 0, early_end);
             GGML_ASSERT(ctx->persona_checkpoint(donor, early.blocks, who) == llama_persona_move::done);
             decode_span(ctx, donor, tokens.data() + early_end, early_end, head_end - early_end);
-            GGML_ASSERT(ctx->persona_checkpoint(donor, head.blocks, who) == llama_persona_move::done);
+            if (head_kept) {
+                GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_take_into(ctx, donor, who.persona, who.epoch, &head, head_rows, head_rows_len, &head_rows_written) == llama_persona_move::done);
+            } else {
+                GGML_ASSERT(ctx->persona_checkpoint(donor, head.blocks, who) == llama_persona_move::done);
+            }
             decode_span(ctx, donor, neighbour, head_end, 32);
+            if (head_kept) {
+                // What this catches: a kept point shared by the ordinary share (its rows are not in it), a point that
+                // holds its own rows shared from outside bytes, and short bytes: each layout_mismatch, nothing taken.
+                const llama_persona_move plain = (llama_persona_move) llama_persona_share(ctx, donor, 0, &head);
+                const llama_persona_move own   = (llama_persona_move) llama_persona_share_from(ctx, donor, 0, &early, head_rows, head_rows_written);
+                const llama_persona_move brief = head_rows_written > 0 ? (llama_persona_move) llama_persona_share_from(ctx, donor, 0, &head, head_rows, head_rows_written - 64) : llama_persona_move::layout_mismatch;
+                const bool empty = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) < 0;
+                const bool named = (head_rows_written == 0 || plain == llama_persona_move::layout_mismatch) && own == llama_persona_move::layout_mismatch && brief == llama_persona_move::layout_mismatch;
+                printf("  shared head: a kept point (%zu bytes of rows outside it) %s\n", head_rows_written, named && empty ? "is refused the ordinary share, short bytes and a point with rows of its own, each by name" : "FAILED");
+                if (!named || !empty) {
+                    fprintf(stderr, "FAILED: a kept head (ordinary share: %s, own rows: %s, short: %s)\n", llama_persona_move_name(plain), llama_persona_move_name(own), llama_persona_move_name(brief));
+                    return 1;
+                }
+            }
             if (donor_rewound) {
-                GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &head) == llama_persona_move::done);
+                GGML_ASSERT((llama_persona_move) (head_kept ? llama_persona_checkpoint_rewind_from(ctx, donor, who.persona, who.epoch, &head, head_rows, head_rows_written)
+                                                              : llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &head)) == llama_persona_move::done);
             }
             // What this catches (Codex on bc2f58ec8d): a row copy the device refuses part way through a head between
             // streams leaving one cache of hers published (her indexer, or some layers) so the retry is refused as
@@ -2799,7 +2827,7 @@ int main(int argc, char ** argv) {
                 int refused = 0;
                 for (int nth = 1;; ++nth) {
                     llama_kv_cache::persona_share_refuse_copy(nth);
-                    const llama_persona_move got = (llama_persona_move) llama_persona_share(ctx, donor, 0, &head);
+                    const llama_persona_move got = (llama_persona_move) share_head(0);
                     llama_kv_cache::persona_share_refuse_copy(0);
                     if (got == llama_persona_move::done) {
                         GGML_ASSERT(refused > 0 && "no copy was reached: the fault never fired");
@@ -2812,7 +2840,7 @@ int main(int argc, char ** argv) {
                 }
                 printf("  shared head: %d copies refused in turn, each leaving her sequence empty, then taken\n", refused);
             }
-            const int32_t took_head = llama_persona_share(ctx, donor, 0, &head);
+            const int32_t took_head = share_head(0);
             if ((llama_persona_move) took_head != llama_persona_move::done) {
                 fprintf(stderr, "FAILED: the lesson's sequence was refused the donor's head: status %d\n", (int) took_head);
                 return 1;
@@ -3627,7 +3655,7 @@ int main(int argc, char ** argv) {
                 GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &early) == llama_persona_move::done);
                 decode_span(ctx, donor, neighbour + 40, llama_memory_seq_pos_max(llama_get_memory(ctx), donor) + 1, 40);
             }
-            const llama_persona_move again = donor_cut ? (llama_persona_move) llama_persona_share(ctx, donor, 0, &head) : llama_persona_move::checkpoint_stale;
+            const llama_persona_move again = donor_cut ? (llama_persona_move) share_head(0) : llama_persona_move::checkpoint_stale;
             const bool stale_refused = again == llama_persona_move::checkpoint_stale || again == llama_persona_move::checkpoint_ahead;
             if (!stale_refused) {
                 fprintf(stderr, "FAILED: a head the donor cut below was shared again: %s\n", llama_persona_move_name(again));

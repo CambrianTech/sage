@@ -185,6 +185,32 @@ llama_persona_move llama_context::persona_rewind_from(llama_seq_id seq_id, llama
     return moved;
 }
 
+// The share (llama-persona-share.cpp), reading the head's recurrent rows from `src` as `persona_rewind_from` does: a
+// kept point's rows lie in an extent of the donor's slab, never in the checkpoint, so without this the only heads a
+// lesson could take are the ones nobody keeps. Her recurrent cell is written before this returns, so `src` is not read
+// after it; whose head she may take is the caller's to decide, as for the share.
+llama_persona_move llama_context::persona_share_from(llama_seq_id donor, llama_seq_id her, llama_persona_checkpoint_blocks & head, const uint8_t * src, size_t len) {
+    std::vector<size_t> spans;
+    if (!memory || !memory->persona_checkpoint_spans(spans)) {
+        return llama_persona_move::unsupported;
+    }
+    if (!head.taken) {
+        return llama_persona_move::no_checkpoint;
+    }
+    if (persona_kept_owns(head.rs.rows)) {
+        return llama_persona_move::layout_mismatch; // its rows are its own: it is shared by the ordinary share
+    }
+    if (!head.rs.has_state) { // taken with no recurrent state: there is nothing to read
+        return len == 0 ? persona_share(donor, her, head) : llama_persona_move::layout_mismatch;
+    }
+    if (!persona_kept_bind(spans, head.rs.rows, const_cast<uint8_t *>(src), len)) { // viewed to be read only
+        return llama_persona_move::layout_mismatch;
+    }
+    const llama_persona_move moved = persona_share(donor, her, head);
+    persona_kept_unbind(head.rs.rows);
+    return moved;
+}
+
 llama_persona_move llama_context::persona_prepare(llama_persona_blocks & blocks) const {
     return memory ? memory->persona_prepare(blocks) : llama_persona_move::unsupported;
 }
@@ -393,6 +419,10 @@ int32_t llama_persona_checkpoint_take_into(llama_context * ctx, llama_seq_id seq
 
 int32_t llama_persona_checkpoint_rewind_from(llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, llama_persona_checkpoint * in, const uint8_t * src, size_t len) {
     return (int32_t) ctx->persona_rewind_from(seq_id, in->blocks, llama_persona_identity { persona_id, epoch }, src, len);
+}
+
+int32_t llama_persona_share_from(llama_context * ctx, llama_seq_id donor, llama_seq_id her, llama_persona_checkpoint * head, const uint8_t * src, size_t len) {
+    return (int32_t) ctx->persona_share_from(donor, her, head->blocks, src, len);
 }
 
 llama_pos llama_persona_checkpoint_pos(const llama_persona_checkpoint * checkpoint) {
