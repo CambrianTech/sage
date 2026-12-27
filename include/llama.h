@@ -888,6 +888,12 @@ extern "C" {
     // Get metadata value as a string by index
     LLAMA_API int32_t llama_adapter_meta_val_str_by_index(const struct llama_adapter_lora * adapter, int32_t i, char * buf, size_t buf_size);
 
+    // Continuum: which lineage an adapter is of, 32 hex digits in its file's metadata (llama_adapter_meta_val_str). Minted
+    // where a fresh adapter is written (common_lora_write_fresh) and nowhere else, and written again by every save, so two
+    // files that name one lineage are versions of one adapter, whatever their names, paths and bytes. An adapter that names
+    // none is of an unknown one: never assumed new, never assumed another's.
+    #define LLAMA_ADAPTER_LINEAGE "adapter.lineage"
+
     // Write the adapter's CURRENT A/B tensors (and its alpha and the model's architecture)
     // as a GGUF LoRA that llama_adapter_lora_init loads back: the output of LoRA-only
     // training (llama_opt_params.adapter). Returns 0 on success.

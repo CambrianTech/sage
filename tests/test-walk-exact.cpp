@@ -1975,6 +1975,32 @@ static void sparse_head_decode(const common_params & params, llama_model * model
     printf("sparse head: label-only rows, public logits, neighbour bytes and row reordering OK\n");
 }
 
+// the lineage the file at `path` names once it is loaded; empty for none
+static std::string lineage_of(llama_model * model, const std::string & path) {
+    llama_adapter_lora * adapter = llama_adapter_lora_init(model, path.c_str());
+    GGML_ASSERT(adapter != nullptr);
+    char named[64] = {0};
+    const bool names = llama_adapter_meta_val_str(adapter, LLAMA_ADAPTER_LINEAGE, named, sizeof(named)) >= 0;
+    llama_adapter_lora_free(adapter);
+    return names ? named : "";
+}
+
+// What this catches: a later version of a gene read as a stranger, so a mind who wears an earlier one wears it twice while
+// she learns; and two genes written from one seed read as one. A moved adapter saved is of the lineage it was loaded as.
+static void a_lineage_begins_fresh_and_lasts(llama_model * model, const std::string & path, const std::vector<std::string> & targets) {
+    const std::string other = path + ".other";
+    GGML_ASSERT(common_lora_write_fresh(model, other, 8, 16, targets, 42));
+    const std::string first = lineage_of(model, other);
+    GGML_ASSERT(first.size() == 32);
+    write_moved(model, other, other, 0.05f, 7);
+    write_moved(model, other, other, 0.05f, 8);
+    GGML_ASSERT(lineage_of(model, other) == first && "two saves on, it is still a version of the same adapter");
+    GGML_ASSERT(common_lora_write_fresh(model, other, 8, 16, targets, 42));
+    GGML_ASSERT(lineage_of(model, other) != first && "the same seed written again is another adapter");
+    std::remove(other.c_str());
+    printf("  lineage: begins with a fresh write, outlives its saves, never a seed's\n");
+}
+
 int main(int argc, char ** argv) {
     common_params params;
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
@@ -1993,6 +2019,7 @@ int main(int argc, char ** argv) {
     // does in the generated models, where no gradient goes through a recurrent state and a wrong one shows in nothing.
     const std::vector<std::string> targets = { "attn_q", "attn_v", "attn_qkv" };
     GGML_ASSERT(common_lora_write_fresh(model, init, 8, 16, targets, 42));
+    a_lineage_begins_fresh_and_lasts(model, init, targets);
     if (const char * env = getenv("WALK_LIVE_FROZEN")) {
         GGML_ASSERT(sscanf(env, "%f,%f", &g_frozen_scale, &g_shadow_scale) == 2 && g_frozen_scale != 0.0f && g_shadow_scale != 0.0f);
         write_spoken(model, init, targets, 42);
