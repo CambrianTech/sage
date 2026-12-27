@@ -30,7 +30,13 @@ struct llama_context::opt_tiles {
     // is pending here and decoded one tile per unit, so no unit holds the Core longer than the tile it was sized by.
     uint32_t span_at = 0, span_to = 0;
     bool span_shadow = false;
-    bool rewound = false;  // the reverse tile's checkpoint is set back; its replay (if any) is the pending span
+    bool rewound = false;  // the reverse unit's checkpoint is set back; its replay (if any) is the pending span
+    // THE REVERSE UNIT'S WIDTH (llama_opt_learn_widest): the reverse trains last row first, so a tile's tail can be one
+    // unit and what is left of it the next, and the gradient is exact whatever the cuts. The plan, the forward and its
+    // checkpoints stay the tile's.
+    uint32_t widest = 0;   // the most rows the next one trains; 0: a whole tile
+    uint32_t rows = 0;     // the rows of the one rewound for
+    uint32_t cut = 0;      // the rows of tile `chunk - 1` already trained, from its end
     // A KEPT WALK RESUMED (llama-context-learn-keep.cpp): the reverse frontier a stop kept, and the K/V and state
     // gradient at it. Until the replayed forward reaches that frontier the kept walk is the authority; then the
     // accumulator adopts it and the reverse goes on from there.
@@ -38,6 +44,7 @@ struct llama_context::opt_tiles {
         bool pending = false;     // the replayed forward has not reached the frontier
         bool stands = false;      // no tile trained since the resume: the kept walk is still the whole of it
         size_t chunk = 0;         // tiles [chunk, j1) of the run were trained before the stop
+        uint32_t cut = 0;         // and this many of the rows of the tile before them, from its end
         uint32_t base = 0;
         bool state_ready = false;
         std::vector<uint8_t> acc; // empty: the run's reverse had not begun

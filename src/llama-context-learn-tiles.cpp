@@ -266,25 +266,36 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
     // train it at the full horizon
     const size_t j = t.chunk - 1;
     const llama_walk_chunk & c = plan.chunks[j];
+    const uint32_t left = c.n - t.cut; // the tile's rows not trained yet: its first ones
     if (!t.rewound) {
+        t.rows = t.widest > 0 ? std::min(left, t.widest) : left;
+        const uint32_t from = c.c0 + left - t.rows;
         const size_t cp = walk.recr != nullptr ? (j - run.j0) - (j - run.j0) % t.stride : j - run.j0;
-        const uint32_t at = plan.chunks[run.j0 + cp].c0;
+        // with no recurrent state there is nothing to rebuild: the rows before the unit are still in the cache
+        const uint32_t at = walk.recr != nullptr ? plan.chunks[run.j0 + cp].c0 : from;
         if (!walk.rewind(at, t.snaps[cp], at)) {
             return fail("a tile's rewind to its checkpoint failed");
         }
         t.rewound = true;
-        if (at < c.c0) {
-            span(at, c.c0, /*shadow =*/ true); // the replay from the stride checkpoint to the tile
+        if (at < from) {
+            span(at, from, /*shadow =*/ true); // the replay from the stride checkpoint to the unit
             return true;
         }
     }
-    t.chunk = j;
+    const bool whole = t.rows == left;  // the tile's first rows are in this unit: the tile is done with it
+    const bool later = t.cut > 0;       // later rows of this same tile were trained: their gradient is on these
     t.rewound = false;
     if (getenv("WALK_TILES_DEBUG")) { fprintf(stderr, "TILES reverse j=%zu c0=%u pos_max(seq %d)=%d pos_min=%d\n", j, c.c0, (int) s.seq, (int) memory->seq_pos_max(s.seq), (int) memory->seq_pos_min(s.seq)); }
-    const bool state_surrogate = walk.recr != nullptr && j + 1 < run.j1 && walk.acc.state_ready;
+    const bool state_surrogate = walk.recr != nullptr && (later || j + 1 < run.j1) && walk.acc.state_ready;
     llama_walk_chunk cc = c;
-    cc.grad_from = std::max(r0, llama_walk_plan::grad_from(cc.c0, opt_walk_horizon));
-    walk.set_flags(true, cc.grad_from, c.surrogate, state_surrogate);
+    cc.c0         = c.c0 + left - t.rows;
+    cc.n          = t.rows;
+    cc.n_labels   = t.rows; // a run's rows are all labelled
+    cc.loss_scale = (float) cc.n_labels / (float) plan.n_labels;
+    cc.surrogate  = c.surrogate || later;
+    cc.period_end = c.period_end && whole;
+    cc.grad_from  = std::max(r0, llama_walk_plan::grad_from(cc.c0, opt_walk_horizon));
+    walk.set_flags(true, cc.grad_from, cc.surrogate, state_surrogate);
     walk.xc = &cc;
     opt_last_unit.decoded += cc.n;
     opt_last_unit.trained += cc.n;
@@ -295,8 +306,12 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
     if (!ok) {
         return fail("a tile did not fit at its full gradient horizon: learn this reply at a smaller tile");
     }
-    t.kept.stands = false; // a tile past the kept frontier: the walk is ahead of what was kept
-    if (j != run.j0) {
+    t.kept.stands = false; // a unit past the kept frontier: the walk is ahead of what was kept
+    t.cut = whole ? 0 : t.cut + t.rows;
+    if (whole) {
+        t.chunk = j;
+    }
+    if (!whole || j != run.j0) {
         return true;
     }
     walk.acc.state_ready = false;
@@ -319,6 +334,13 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
 }
 
 bool llama_opt_learn_tile(llama_context * ctx, uint32_t tile) { return ctx && ctx->opt_learn_tile(tile); }
+bool llama_opt_learn_widest(llama_context * ctx, uint32_t rows) {
+    if (ctx == nullptr || rows == 0 || !ctx->opt_reply || !ctx->opt_reply->tiles) {
+        return false;
+    }
+    ctx->opt_reply->tiles->widest = rows;
+    return true;
+}
 bool llama_opt_learn_windows(llama_context * ctx, const uint32_t * ends, uint32_t n_ends) {
     return ctx && ctx->opt_learn_windows(ends, n_ends);
 }
