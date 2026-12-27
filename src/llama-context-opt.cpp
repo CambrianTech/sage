@@ -432,9 +432,17 @@ ggml_opt_context_t llama_context::opt_new_optimizer(const llama_opt_params & lop
 // shadow keeps its own optimizer (moments, accumulators), so a switch back resumes where it was.
 bool llama_context::opt_select(const llama_adapter_lora * adapter, struct llama_opt_params lopt_params) {
     if (adapter == opt_shadow) {
+        // each selection says what the shadow stands in for, the same shadow's too: a lesson that replaces nothing after
+        // one that did must not inherit its gene (and a refused gene changes nothing)
+        if (const char * why = opt_unreplaceable(adapter, lopt_params.replaces)) {
+            opt_failure = why;
+            return false;
+        }
         opt_bind_admission(opt_ctx, lopt_params);
         opt_workspace_admission = lopt_params.workspace_admission;
         opt_workspace_admission_data = lopt_params.workspace_admission_data;
+        opt_replaces = lopt_params.replaces;
+        sched_need_reserve = sched_need_reserve || graph_max_nodes() > sched_max_nodes;
         return true;
     }
     // checked before the previous shadow's parameters are cleared: a refused switch changes nothing
