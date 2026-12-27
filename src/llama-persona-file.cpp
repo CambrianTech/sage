@@ -389,6 +389,9 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     if (!b.owned) {
         return (int32_t) llama_persona_move::file_mismatch; // never saved: these blocks hold nothing of hers to write
     }
+    if (!b.kv.storage.whole()) {
+        return (int32_t) llama_persona_move::lent; // llama-kv-cache-fork.cpp: her rows are not all in her own storage (before any file is opened)
+    }
     const std::string tmp = std::string(path) + ".tmp";
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
     std::FILE * f = std::fopen(tmp.c_str(), "wb");
@@ -462,6 +465,12 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
 int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint64_t generation) {
     auto & b = persona->blocks;
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
+    if (!b.kv.storage.never_lent()) {
+        // llama-kv-cache-fork.cpp: a record lands in her storage, and a storage in a borrow has one writer: rows read
+        // into a parked lender would change under the streams reading her pages, into a borrower would land in pages
+        // it reads of another's, and a revoked one is only freed
+        return (int32_t) llama_persona_move::lent;
+    }
     std::FILE * f = std::fopen(path, "rb");
     if (f == nullptr) {
         return io_failed(b, LLAMA_PERSONA_IO_OPEN, errno);

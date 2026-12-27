@@ -1186,6 +1186,10 @@ extern "C" {
         LLAMA_PERSONA_STATUS_DONE         = 0,
         LLAMA_PERSONA_STATUS_NO_FREE_CELL = 10,
         LLAMA_PERSONA_STATUS_ROWS_OUT     = 21, // a page fault: llama_persona_pool_fault names the rows to bring in
+        // A stream reads pages of another's (a head taken by llama_persona_share, llama-kv-cache-fork.cpp) and this would
+        // change, write alone or take again rows in them. Nothing changed; the caller lets the borrower go first (its
+        // whole sequence removed), then asks again.
+        LLAMA_PERSONA_STATUS_LENT         = 23,
     };
 
     // A checkpoint of a BOUND sequence at its current position, taken without moving her: her recurrent rows (every
@@ -1272,6 +1276,10 @@ extern "C" {
     LLAMA_API size_t  llama_persona_checkpoint_rows_bytes(const struct llama_context * ctx);
     LLAMA_API int32_t llama_persona_checkpoint_take_into(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * out, uint8_t * dst, size_t len, size_t * written);
     LLAMA_API int32_t llama_persona_checkpoint_rewind_from(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * in, const uint8_t * src, size_t len);
+    // llama_persona_share for a head taken by `take_into`: its recurrent rows are read from `src` (the bytes take_into
+    // wrote, or `len` 0 for a head taken with no recurrent state), as `rewind_from` reads them. A head that holds its
+    // own rows is refused here and one that does not is refused by llama_persona_share, each layout_mismatch.
+    LLAMA_API int32_t llama_persona_share_from(struct llama_context * ctx, llama_seq_id donor, llama_seq_id her, struct llama_persona_checkpoint * head, const uint8_t * src, size_t len);
     LLAMA_API llama_pos llama_persona_checkpoint_pos(const struct llama_persona_checkpoint * checkpoint);
     // What a taken checkpoint's header says, by value: whose it is, the recurrent layout it was taken under, where she
     // was, and every recurrent field a rewind checks. It is what the caller binds a kept point's rows to (a digest

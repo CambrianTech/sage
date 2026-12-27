@@ -131,6 +131,9 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
         return llama_persona_move::transposed_v;
     }
     auto & kv = llama_kv_part_of(out, persona_part);
+    if (kv.storage.borrow.revoked) {
+        return llama_persona_move::lent; // llama-kv-cache-fork.cpp: a revoked storage is only freed, never saved into
+    }
     if (kv.layout != persona_layout()) {
         return llama_persona_move::layout_mismatch;
     }
@@ -138,6 +141,9 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
         return llama_persona_move::cells_not_prepared;
     }
     const uint32_t n_rows = v_cells[seq_to_stream[seq_id]].used_max_p1();
+    if (persona_save_leaves_borrow(seq_to_stream[seq_id], kv.storage)) {
+        return llama_persona_move::lent; // llama-kv-cache-fork.cpp: pages lent or borrowed go out only with the storage in the borrow
+    }
     if (kv.storage.held()) {
         // she holds her own storage, stream-sized, so nothing is reserved: viewed, her rows are already there and the
         // commit points the stream away (or, decoded before she was attached, carries them in on the device once);
@@ -271,7 +277,8 @@ llama_persona_move llama_kv_cache::persona_check_rewind(llama_seq_id seq_id, con
     if (cells.lineage(seq_id) != in.lineage || !cells.holds_checkpoint(seq_id, in.mark)) {
         return llama_persona_move::checkpoint_stale;
     }
-    return llama_persona_move::done;
+    // last, so `lent` says the checkpoint is otherwise good: the cut it asks reaches rows another stream reads
+    return persona_cut_reaches_lent(seq_id, in.pos + 1) ? llama_persona_move::lent : llama_persona_move::done;
 }
 
 void llama_kv_cache::persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) {
@@ -314,6 +321,9 @@ llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint3
     }
     if (stream >= n_stream) {
         return llama_persona_move::no_such_stream;
+    }
+    if (in.kv.storage.borrow.revoked) {
+        return llama_persona_move::lent; // llama-kv-cache-fork.cpp: the rows she read of another's were cleared while she was parked
     }
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         return llama_persona_move::invalid_seq;

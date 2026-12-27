@@ -185,6 +185,32 @@ llama_persona_move llama_context::persona_rewind_from(llama_seq_id seq_id, llama
     return moved;
 }
 
+// The share (llama-persona-share.cpp), reading the head's recurrent rows from `src` as `persona_rewind_from` does: a
+// kept point's rows lie in an extent of the donor's slab, never in the checkpoint, so without this the only heads a
+// lesson could take are the ones nobody keeps. Her recurrent cell is written before this returns, so `src` is not read
+// after it; whose head she may take is the caller's to decide, as for the share.
+llama_persona_move llama_context::persona_share_from(llama_seq_id donor, llama_seq_id her, llama_persona_checkpoint_blocks & head, const uint8_t * src, size_t len) {
+    std::vector<size_t> spans;
+    if (!memory || !memory->persona_checkpoint_spans(spans)) {
+        return llama_persona_move::unsupported;
+    }
+    if (!head.taken) {
+        return llama_persona_move::no_checkpoint;
+    }
+    if (persona_kept_owns(head.rs.rows)) {
+        return llama_persona_move::layout_mismatch; // its rows are its own: it is shared by the ordinary share
+    }
+    if (!head.rs.has_state) { // taken with no recurrent state: there is nothing to read
+        return len == 0 ? persona_share(donor, her, head) : llama_persona_move::layout_mismatch;
+    }
+    if (!persona_kept_bind(spans, head.rs.rows, const_cast<uint8_t *>(src), len)) { // viewed to be read only
+        return llama_persona_move::layout_mismatch;
+    }
+    const llama_persona_move moved = persona_share(donor, her, head);
+    persona_kept_unbind(head.rs.rows);
+    return moved;
+}
+
 llama_persona_move llama_context::persona_prepare(llama_persona_blocks & blocks) const {
     return memory ? memory->persona_prepare(blocks) : llama_persona_move::unsupported;
 }
@@ -395,6 +421,10 @@ int32_t llama_persona_checkpoint_rewind_from(llama_context * ctx, llama_seq_id s
     return (int32_t) ctx->persona_rewind_from(seq_id, in->blocks, llama_persona_identity { persona_id, epoch }, src, len);
 }
 
+int32_t llama_persona_share_from(llama_context * ctx, llama_seq_id donor, llama_seq_id her, llama_persona_checkpoint * head, const uint8_t * src, size_t len) {
+    return (int32_t) ctx->persona_share_from(donor, her, head->blocks, src, len);
+}
+
 llama_pos llama_persona_checkpoint_pos(const llama_persona_checkpoint * checkpoint) {
     return checkpoint->blocks.taken ? checkpoint->blocks.pos : -1;
 }
@@ -456,9 +486,15 @@ int32_t llama_persona_set_pages_resident(llama_persona * persona, int32_t first,
     if (first < 0 || count < 0 || first > n || count > n - first) {
         return -3;
     }
+    // A page another stream reads where it lies (llama-kv-cache-fork.cpp) stays resident, whole: a step reads it, and a
+    // page is one unit in every storage of hers. It is not counted, so the pager reads back that it was not given.
+    int32_t lent = 0;
+    for (const llama_kv_storage * storage : parts) {
+        lent = std::max(lent, resident ? 0 : (int32_t) storage->lent_end());
+    }
     // a page counts once whichever of her storages it changed in: the indexer may hold none of a page her rows reach
     int32_t changed = 0;
-    for (int32_t p = first; p < first + count; ++p) {
+    for (int32_t p = std::max(first, lent); p < first + count; ++p) {
         uint32_t here = 0;
         for (llama_kv_storage * storage : parts) {
             here += storage->set_pages_resident((uint32_t) p, 1, resident);
@@ -622,6 +658,7 @@ size_t llama_persona_checkpoint_bytes(const llama_persona_checkpoint * checkpoin
 static_assert((int32_t) llama_persona_move::done == LLAMA_PERSONA_STATUS_DONE, "llama_persona_status: done");
 static_assert((int32_t) llama_persona_move::no_free_cell == LLAMA_PERSONA_STATUS_NO_FREE_CELL, "llama_persona_status: no_free_cell");
 static_assert((int32_t) llama_persona_move::rows_out == LLAMA_PERSONA_STATUS_ROWS_OUT, "llama_persona_status: rows_out");
+static_assert((int32_t) llama_persona_move::lent == LLAMA_PERSONA_STATUS_LENT, "llama_persona_status: lent");
 
 const char * llama_persona_status_name(int32_t status) {
     return llama_persona_move_name((llama_persona_move) status);

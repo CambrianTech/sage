@@ -58,6 +58,41 @@ struct llama_kv_storage {
     // whole 6.6 GB mind let go for a 1 GB deficit, refaulted 1.7 s later, 20 times a minute). Where the cache does not
     // page, page 0 is her whole storage's buffer. Empty: nothing was ever let go.
     std::vector<uint8_t> let_go;
+    // Whole pages below a head read where another storage holds them (llama-kv-cache-fork.cpp): for pages `[0, pages)`
+    // her table entries are placed at the lender's memory through wrappers of her own (`wraps`: [tensor * pages + p]),
+    // `base` each tensor's memory in the lender. She never writes them, and they are not hers to count or let go.
+    struct llama_kv_borrow {
+        llama_kv_storage *                   from  = nullptr;
+        uint32_t                             pages = 0;
+        std::vector<ggml_backend_buffer_ptr> wraps;
+        std::vector<const char *>            base;
+        // the lender's rows below this borrow are gone (her streams were cleared or overwritten while this storage was
+        // parked): it reads nothing of hers any more and is refused wherever it would be read again
+        bool                                 revoked = false;
+    };
+    llama_kv_borrow                 borrow;
+    std::vector<llama_kv_storage *> borrowers; // the storages reading pages of this one: its rows below them stay as they are
+    bool borrows(uint32_t p) const { return p < borrow.pages; }
+    // the pages of this storage others read: [0, lent_end), the longest borrow (a sibling's shorter one is inside it)
+    uint32_t lent_end() const;
+    // let go of what she borrows; her entries must be placed again by the cache viewing her
+    void release_borrow();
+    // the rows she borrows are gone: she reads no page of the lender's again, and says so where she is read (`revoked`)
+    void revoke_borrow();
+    // The one answer to "can this storage be read on its own": every row her cells name is in it. Not while it reads
+    // pages of another's (a record of it would lack them), and never again once those were revoked (her cells name
+    // rows no one holds): a revoked storage is only freed. Asked wherever her rows leave or enter by themselves: a
+    // record written or read, a save by copy, a load.
+    bool whole() const { return borrow.from == nullptr && !borrow.revoked; }
+    // nothing of a borrow, past or present: the only state a storage may be moved in
+    bool never_lent() const { return whole() && borrow.pages == 0 && borrowers.empty(); }
+    // where page `p` of tensor `tensor` is read: its device buffer (nullptr: not reached) and its memory
+    std::pair<ggml_backend_buffer_t, const char *> page_at(size_t tensor, uint32_t n, uint32_t p, const ggml_tensor * hers, size_t bytes) const {
+        if (borrows(p)) {
+            return { borrow.wraps[tensor * borrow.pages + p].get(), borrow.base[tensor] + size_t(p) * bytes };
+        }
+        return { pages.empty() ? nullptr : pages[tensor * n + p].get(), static_cast<const char *>(hers->data) + size_t(p) * bytes };
+    }
     bool held() const { return !k.empty(); }
     // the device buffers over her storage: the pages her rows reached where the cache pages, else her whole storage's
     // buffer where the device views it (none where her rows are copied)
@@ -293,11 +328,29 @@ inline const llama_kv_stream_blocks & llama_kv_part_of(const llama_persona_block
 
 // where a load puts her, reserved by the check phase: the attention stream, the recurrent cell, and the cell's
 // sequence-set node (built in the check phase so the commit inserts it without allocating)
+// The rows a stream takes from another's below a head, by copy: the donor's cells in position order (`src`), the cells
+// they land in (`dst`), and their positions and tokens as one cells object carrying the donor's sequence.
+struct llama_kv_share_rows {
+    struct run { uint32_t src, dst, count; }; // one physical run of the donor's cells and where it lands
+    std::vector<uint32_t> src, dst;
+    std::vector<run>      runs; // found once, at the check: every layer's K and V copy the same runs
+    llama_kv_cells        cells;
+    // whole pages below the head read where the donor holds them, never copied (llama-kv-cache-fork.cpp): how many,
+    // decided at the check; the wrappers over them, made before any copy and installed only at the publish
+    uint32_t                          borrow = 0;
+    llama_kv_storage::llama_kv_borrow lent;
+};
+
 struct llama_persona_slot {
     uint32_t                          stream = 0;
     int32_t                           cell   = -1;
     std::set<llama_seq_id>::node_type node;
     std::vector<uint32_t>             pool_cells; // a unified pool: the free cells her page-in writes, one per row
+    // a head shared between streams (llama-kv-cache-share-streams.cpp): the donor's rows below it and where they land,
+    // gathered at the check so the commit allocates nothing; the attention's, then the sparse-attention indexer's
+    llama_kv_share_rows               share, share_idx;
+    llama_persona_pending *           pending = nullptr; // the owner of the copies the commit queues
+    bool                              refused = false;   // the device refused a row copy: nothing of hers was published
 };
 
 enum class llama_persona_move {
@@ -323,6 +376,8 @@ enum class llama_persona_move {
     io_error,           // her blocks' file could not be written or read whole
     file_mismatch,      // her blocks' file is not hers or not this memory's (owner, epoch, layout, sizes): nothing was read
     rows_out,           // a page fault: rows of hers this needs are out of the pool (llama_persona_pool_fault names them)
+    copy_refused,       // a head shared between streams: the device refused a row copy; her stream holds nothing of it
+    lent,               // a cut, a record or a second share reaches rows in pages one stream reads of another's (llama-kv-cache-fork.cpp)
 };
 
 // A copy of a bound persona at one of her positions, taken WITHOUT moving her: her recurrent rows (every snapshot

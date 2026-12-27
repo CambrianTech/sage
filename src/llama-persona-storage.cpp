@@ -217,10 +217,12 @@ llama_kv_storage::llama_kv_storage(llama_kv_storage && other) noexcept
       pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), device_views(other.device_views), by_page(other.by_page),
       n_pages(other.n_pages), let_go(std::move(other.let_go)) {
     GGML_ASSERT(other.viewer == nullptr && "a viewed storage never moves");
+    GGML_ASSERT(other.never_lent() && "a storage in a borrow, or revoked from one, never moves");
 }
 
 llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexcept {
     GGML_ASSERT(viewer == nullptr && other.viewer == nullptr && "a viewed storage never moves");
+    GGML_ASSERT(never_lent() && other.never_lent() && "a storage in a borrow, or revoked from one, never moves");
     ctxs = std::move(other.ctxs);
     bufs = std::move(other.bufs);
     k    = std::move(other.k);
@@ -283,12 +285,15 @@ bool llama_kv_storage::request_all() {
 }
 
 llama_kv_storage::~llama_kv_storage() {
+    release_borrow(); // llama-kv-cache-fork.cpp
+    GGML_ASSERT(borrowers.empty() && "a storage other streams read pages of was destroyed before them");
     if (viewer != nullptr) {
         viewer->persona_view(viewer_stream, nullptr);
     }
 }
 
 llama_kv_cache::~llama_kv_cache() {
+    persona_release_borrows(); // llama-kv-cache-fork.cpp: before any viewed storage goes, in whatever order
     for (uint32_t s = 0; s < persona_viewed.size(); ++s) {
         if (persona_viewed[s] == nullptr) {
             continue;

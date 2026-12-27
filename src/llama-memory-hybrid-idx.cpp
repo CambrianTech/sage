@@ -184,6 +184,9 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
+    if (get_mem_attn()->persona_cut_refused(seq_id, p0, p1)) { // Continuum (llama-kv-cache-fork.cpp): refused before any is cut
+        return false;
+    }
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
     }
@@ -1113,6 +1116,22 @@ void llama_memory_hybrid_idx::persona_layout_take(llama_seq_id seq_id, llama_per
     sq.cells.clear();
     sq.pools.clear();
     sq.j_next = 0;
+}
+
+// Continuum fork (llama-persona-share.cpp): `her` sequence has just taken the donor's cells below `head_end` by
+// reference. A pool's key lies in its LAST member's row (kpool_build_state), and both sequences group from the same
+// first position, so every pool that ends below the head is one pool for both, pooled once in a row they both read;
+// the pool that straddles the head ends in a cell of her own. Her layout is regrouped from the cells she now holds
+// (whatever her sequence id grouped before is not hers), and only pools ending at or past the head are hers to pool:
+// nothing is written to a row the donor reads. A regroup the donor still has pending below the head is hers too.
+void llama_memory_hybrid_idx::persona_layout_share(llama_seq_id donor, llama_seq_id her, llama_pos head_end) {
+    if (kpool_lay != nullptr) {
+        auto & sq = kpool_lay->seqs[her];
+        sq.cells.clear();
+        sq.pools.clear();
+        sq.j_next = 0;
+    }
+    mem_idx_stale[her] = std::min(head_end, mem_idx_stale[donor]);
 }
 
 bool llama_memory_hybrid_idx::persona_layout_give(llama_seq_id seq_id, llama_persona_idx_layout & in) {
