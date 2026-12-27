@@ -9004,7 +9004,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         ggml_tensor * dst,
         int ir0, int ir1,
         int64_t ic_start, int64_t ic_end,
-        float * partials, int64_t partial_stride, bool resume) {
+        float * partials, int64_t partial_stride, bool resume, bool add_sinks) {
 
     const bool write_partials = (partials != nullptr);
     const ggml_tensor * q     = dst->src[0];
@@ -9198,8 +9198,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             S = S*ms + vs; // scale and increment sum with partial sum
         }
 
-        // sinks - apply only on the first kv-chunk
-        if (sinks && ic_start == 0) {
+        // sinks - once a query, after the last row of the first kv-chunk
+        if (sinks && add_sinks) {
             const float s = ((float *)((char *) sinks->data))[h];
 
             float ms = 1.0f;
@@ -9702,11 +9702,13 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             // instead of each streaming the whole chunk from memory
             // (i7-8850H, 39000 rows, 16 heads on 4 K/V heads of 256 F16, ms a layer: whole chunk 56.6, 512 rows 36.5, 128
             // 20.5, 64 18.9, 32 18.0, 16 17.8)
-            constexpr int64_t block = 32;
+            // that block is 128 KiB of K and V, half the smallest L2 we run on: the curve is flat from there down
+            const int64_t block = std::max<int64_t>(8, (128 << 10) / std::max<int64_t>(1, nek2*(DK*ggml_type_size(k->type) + DV*ggml_type_size(v->type))));
             for (int64_t ic = ic_start; ic < ic_end; ic += block) {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                     params, dst, 0, neq2*neq3, ic, std::min(ic + block, ic_end),
-                    chunk_partials, partial_stride, ic > ic_start);
+                    chunk_partials, partial_stride, ic > ic_start,
+                    ic_start == 0 && ic + block >= ic_end);
             }
         } else {
             for (int64_t iq = 0; iq < neq2*neq3; iq++) {
@@ -9766,7 +9768,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
             } else {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0, false);
+                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0, false, true);
             }
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
