@@ -1180,6 +1180,10 @@ extern "C" {
         LLAMA_PERSONA_STATUS_DONE         = 0,
         LLAMA_PERSONA_STATUS_NO_FREE_CELL = 10,
         LLAMA_PERSONA_STATUS_ROWS_OUT     = 21, // a page fault: llama_persona_pool_fault names the rows to bring in
+        // A stream reads pages of another's (a head taken by llama_persona_share, llama-kv-cache-fork.cpp) and this would
+        // change, write alone or take again rows in them. Nothing changed; the caller lets the borrower go first (its
+        // whole sequence removed), then asks again.
+        LLAMA_PERSONA_STATUS_LENT         = 23,
     };
 
     // A checkpoint of a BOUND sequence at its current position, taken without moving her: her recurrent rows (every
