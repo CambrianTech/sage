@@ -3211,15 +3211,19 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(after_learned && llama_opt_state_write(ctx, after_learned, "learned"));
             fclose(after_learned);
             GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
-            GGML_ASSERT(llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, nullptr));
+            // Revoke a separate fully labelled reply after one reverse row. Even when the
+            // measured reply fits a single tile or has one label, this one must still have
+            // a gradient pending. Draining after the last row cannot undo a committed step.
+            GGML_ASSERT(llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, tokens.data() + r0 + 1, WINDOW - r0, tokens.data() + r0, WINDOW - r0, nullptr));
             GGML_ASSERT(llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8));
+            GGML_ASSERT(llama_opt_learn_widest(ctx, 1));
             uint32_t trained = 0;
             llama_opt_learn_status revoked = LLAMA_OPT_LEARN_MORE;
             while (revoked == LLAMA_OPT_LEARN_MORE && trained == 0) {
                 revoked = llama_opt_learn_step(ctx);
                 trained += llama_opt_learn_last_unit(ctx).trained;
             }
-            GGML_ASSERT(revoked == LLAMA_OPT_LEARN_MORE && trained > 0); // a gradient is accumulated, the update not made
+            GGML_ASSERT(revoked == LLAMA_OPT_LEARN_MORE && trained == 1); // a gradient is accumulated, the update not made
             GGML_ASSERT(llama_opt_learn_drain(ctx));
             do { revoked = llama_opt_learn_step(ctx); } while (revoked == LLAMA_OPT_LEARN_MORE);
             GGML_ASSERT(revoked == LLAMA_OPT_LEARN_DONE);
