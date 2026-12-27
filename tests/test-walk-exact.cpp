@@ -47,7 +47,49 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <new>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
+#include <windows.h>
+#endif
+
+// Whole anonymous pages a test attaches a mind's storage to, given back when it goes: at least `want` bytes, none for 0.
+struct test_pages {
+    void * base = nullptr;
+    size_t bytes = 0;
+
+    explicit test_pages(size_t want) {
+        if (want == 0) {
+            return;
+        }
+#if defined(_WIN32)
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        const size_t page = (size_t) info.dwPageSize;
+        bytes = (want + page - 1) / page * page;
+        base = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        const size_t page = (size_t) getpagesize();
+        bytes = (want + page - 1) / page * page;
+        void * mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : mapped;
+#endif
+    }
+    ~test_pages() {
+        if (base == nullptr) {
+            return;
+        }
+#if defined(_WIN32)
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, bytes);
+#endif
+    }
+    test_pages(const test_pages &) = delete;
+    test_pages & operator=(const test_pages &) = delete;
+};
 
 // WALK_LIVE_NO_HOST_MEMORY: this process refuses one allocation of exactly this many bytes, after letting some through
 // A vector may ask operator new for more than its payload (alignment).
@@ -2640,14 +2682,13 @@ int main(int argc, char ** argv) {
                     const char * const said = order == 0 ? "the shorter cancelled first" : order == 1 ? "the longer cancelled first" : order == 2 ? "cleared, the longer parked" : "the donor parked";
                     llama_context * sib = two_seq_ctx();
                     // (the donor is a mind on storage of her own where she will park: a lender leaves a stream only whole)
-                    const size_t home_page = (size_t) getpagesize();
-                    const size_t home_bytes = (llama_persona_storage_bytes(sib) + home_page - 1) / home_page * home_page;
+                    // (declared before the minds on them, so each is given back after its mind is freed)
+                    const test_pages home_store(order == 3 ? llama_persona_storage_bytes(sib) : 0);
+                    const test_pages away_store(order == 2 ? llama_persona_storage_bytes(sib) : 0);
                     llama_persona * home = order == 3 ? llama_persona_init(sib, who.persona, who.epoch) : nullptr;
-                    void * home_memory = nullptr;
                     if (order == 3) {
-                        home_memory = mmap(nullptr, home_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-                        GGML_ASSERT(home != nullptr && home_memory != MAP_FAILED && llama_persona_storage_viewable(sib));
-                        GGML_ASSERT(llama_persona_storage_attach(sib, home, home_memory, home_bytes) == 0 && llama_persona_bind(sib, donor, home) == 0);
+                        GGML_ASSERT(home != nullptr && home_store.base != nullptr && llama_persona_storage_viewable(sib));
+                        GGML_ASSERT(llama_persona_storage_attach(sib, home, home_store.base, home_store.bytes) == 0 && llama_persona_bind(sib, donor, home) == 0);
                     }
                     auto * mem = llama_get_memory(sib);
                     auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem);
@@ -2663,13 +2704,9 @@ int main(int argc, char ** argv) {
                     // the longer sibling is a mind of its own where it will park (her storage hers, as a lesson stream's
                     // is): pages in a borrow leave a stream only with the storage that borrows them
                     llama_persona * away = order == 2 ? llama_persona_init(sib, 0x51B, 1) : nullptr;
-                    const size_t page_bytes = (size_t) getpagesize();
-                    const size_t away_bytes = (llama_persona_storage_bytes(sib) + page_bytes - 1) / page_bytes * page_bytes;
-                    void * away_memory = nullptr;
                     if (order == 2) {
-                        away_memory = mmap(nullptr, away_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-                        GGML_ASSERT(away != nullptr && away_memory != MAP_FAILED && llama_persona_storage_viewable(sib));
-                        GGML_ASSERT(llama_persona_storage_attach(sib, away, away_memory, away_bytes) == 0 && llama_persona_bind(sib, 1, away) == 0);
+                        GGML_ASSERT(away != nullptr && away_store.base != nullptr && llama_persona_storage_viewable(sib));
+                        GGML_ASSERT(llama_persona_storage_attach(sib, away, away_store.base, away_store.bytes) == 0 && llama_persona_bind(sib, 1, away) == 0);
                     }
                     // the second share is refused once at its first step (the wrappers): nothing of it is registered
                     const std::vector<uint8_t> before_parent = seq_state(sib, donor), before_shorter = seq_state(sib, 0);
@@ -2733,7 +2770,6 @@ int main(int argc, char ** argv) {
                         }
                         llama_free(sib);
                         llama_persona_free(home);
-                        munmap(home_memory, home_bytes);
                         continue;
                     }
                     if (order == 2) {
@@ -2767,7 +2803,6 @@ int main(int argc, char ** argv) {
                         const llama_persona_move back = (llama_persona_move) llama_persona_bind(sib, 1, away);
                         ok = ok && read == llama_persona_move::lent && saved == llama_persona_move::lent && back == llama_persona_move::lent;
                         llama_persona_free(away);
-                        munmap(away_memory, away_bytes);
                         printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n", said, short_pages, long_pages, rows,
                                 ok ? "the cleared borrower writes its own pages, the parked one is refused by name" : "FAILED");
                         if (!ok) {
