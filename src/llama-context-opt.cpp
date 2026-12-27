@@ -109,6 +109,36 @@ const char * llama_context::opt_untrainable(const llama_adapter_lora * adapter, 
     if (!selected) {
         return "the parameter filter selected none of the adapter's tensors";
     }
+    return opt_unreplaceable(adapter, lopt_params.replaces);
+}
+
+// why `shadow` cannot stand in for `replaces` on labelled rows, or nullptr (also for no gene to replace). The caller
+// names the gene; these are what must hold of it, never how it is found.
+const char * llama_context::opt_unreplaceable(const llama_adapter_lora * shadow, const llama_adapter_lora * replaces) const {
+    if (replaces == nullptr) {
+        return nullptr;
+    }
+    if (replaces == shadow) {
+        return "the shadow cannot replace itself";
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(model.loras_mutex); // an adapter may load or free on another thread
+        if (model.loras.count(const_cast<llama_adapter_lora *>(replaces)) == 0) {
+            return "the gene the shadow replaces is not loaded on this model";
+        }
+    }
+    if (replaces->ab_map.size() != shadow->ab_map.size()) {
+        return "the gene the shadow replaces holds other targets than the shadow";
+    }
+    for (const auto & [name, ab] : shadow->ab_map) {
+        const auto theirs = replaces->ab_map.find(name);
+        if (theirs == replaces->ab_map.end()) {
+            return "the gene the shadow replaces holds other targets than the shadow";
+        }
+        if (!ggml_are_same_shape(theirs->second.a, ab.a) || !ggml_are_same_shape(theirs->second.b, ab.b)) {
+            return "the gene the shadow replaces holds a target at another rank than the shadow";
+        }
+    }
     return nullptr;
 }
 
@@ -139,6 +169,7 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_seq_id seq
         ggml_opt_params opt_params;
         uint32_t window;
         const llama_adapter_lora * shadow;
+        const llama_adapter_lora * replaces;
         // constructed before the owners below are taken: a map whose construction throws (MSVC's
         // allocates) leaves the scheduler and graph slots where they were, since the guard's
         // destructor never runs for a guard not fully built (the 5090's bad_alloc, 2026-11-26)
@@ -153,9 +184,10 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_seq_id seq
             ctx.opt_params_base = opt_params;
             ctx.opt_n_ctx_train = window;
             ctx.opt_shadow = shadow;
+            ctx.opt_replaces = replaces;
             for (const auto & item : flags) { item.first->flags = item.second; }
         }
-    } restore{*this, cparams, opt_params_base, opt_n_ctx_train, opt_shadow, {},
+    } restore{*this, cparams, opt_params_base, opt_n_ctx_train, opt_shadow, opt_replaces, {},
               std::move(sched), std::move(gf_res_prev)};
     for (const auto * adapter : {opt_shadow, static_cast<const llama_adapter_lora *>(params.adapter)}) {
         if (!adapter) { continue; }
@@ -171,6 +203,7 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_seq_id seq
         llama_set_param(item.second.b, params.param_filter, params.param_filter_ud);
     }
     opt_shadow = params.adapter;
+    opt_replaces = params.replaces;
     opt_n_ctx_train = n_ctx();
     cparams.training = true;
     cparams.fa_back_native = opt_fa_back_native(false);
@@ -350,6 +383,7 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
         }
         // the trained adapter is the shadow: labelled rows only, never a serving row
         opt_shadow = lopt_params.adapter;
+        opt_replaces = lopt_params.replaces;
         opt_minds.emplace(lopt_params.adapter, opt_ctx);
         LLAMA_LOG_INFO("%s: LoRA-only training: %lld adapter tensors trainable, base frozen\n", __func__, (long long) n_params);
         return true;
@@ -436,6 +470,9 @@ bool llama_context::opt_select(const llama_adapter_lora * adapter, struct llama_
     opt_workspace_admission = lopt_params.workspace_admission;
     opt_workspace_admission_data = lopt_params.workspace_admission_data;
     opt_shadow = adapter;
+    opt_replaces = lopt_params.replaces;
+    // her set's rows are two groups in a lesson's ubatch (seq_adapters_max_nodes): re-reserve only if they could exceed
+    sched_need_reserve = sched_need_reserve || graph_max_nodes() > sched_max_nodes;
     return true;
 }
 
@@ -457,6 +494,7 @@ bool llama_context::opt_release(const llama_adapter_lora * adapter) {
             ab.b->flags &= ~GGML_TENSOR_FLAG_PARAM;
         }
         opt_shadow = nullptr;
+        opt_replaces = nullptr;
         opt_ctx    = nullptr;
         // no optimizer is selected: the next graph is a serving graph (a reply that restored no tail
         // left training on, and a serving decode built in training mode aborts the engine)
