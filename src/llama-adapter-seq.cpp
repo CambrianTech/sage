@@ -33,6 +33,17 @@ llama_adapter_set llama_adapter_set_of(const llama_adapter_loras & loras, const 
     return set;
 }
 
+llama_adapter_set llama_adapter_lesson::labelled(const llama_adapter_set & set) const {
+    llama_adapter_set out;
+    out.adapters.reserve(set.adapters.size());
+    for (const auto & entry : set.adapters) {
+        if (entry.adapter != replaces) {
+            out.adapters.push_back(entry);
+        }
+    }
+    return out;
+}
+
 void llama_adapter_seq_rows::add(int32_t row) {
     if (n == 0) {
         begin = row;
@@ -58,7 +69,7 @@ const llama_adapter_set & llama_adapter_seq_sets::wears(llama_seq_id seq, const 
     return it == by_seq.end() ? context_set : it->second;
 }
 
-llama_adapter_seq_groups llama_adapter_seq_sets::group(const llama_ubatch & ubatch, const llama_adapter_set & context_set) const {
+llama_adapter_seq_groups llama_adapter_seq_sets::group(const llama_ubatch & ubatch, const llama_adapter_set & context_set, const llama_adapter_lesson & lesson) const {
     llama_adapter_seq_groups out;
     for (uint32_t s = 0; s < ubatch.n_seqs_unq && !by_seq.empty(); ++s) {
         out.named = out.named || by_seq.count(ubatch.seq_id_unq[s]) > 0;
@@ -73,7 +84,12 @@ llama_adapter_seq_groups llama_adapter_seq_sets::group(const llama_ubatch & ubat
         const bool outputs = ubatch.output == nullptr || ubatch.output[i];
         // every row of a built graph carries its sequence (a reserved ubatch gets them before its graph is built)
         GGML_ASSERT(ubatch.n_seq_id[i] > 0 && ubatch.seq_id[i] != nullptr && "a graph row with no sequence");
-        const llama_adapter_set & set = wears(ubatch.seq_id[i][0], context_set);
+        const llama_adapter_set & worn = wears(ubatch.seq_id[i][0], context_set);
+        // a labelled row of a lesson whose shadow replaces a gene: her set without that gene (the shadow is added apart,
+        // on the labelled rows, at the scale that gene had: refuses)
+        const bool stands_in = lesson.replaces != nullptr && ubatch.label != nullptr && ubatch.label[i] >= 0;
+        const llama_adapter_set   moved = stands_in ? lesson.labelled(worn) : llama_adapter_set{};
+        const llama_adapter_set & set   = stands_in ? moved : worn;
         if (!set.adapters.empty()) { // the base: no delta, no group
             auto it = std::find_if(out.groups.begin(), out.groups.end(), [&](const llama_adapter_seq_group & group) { return group.set == set; });
             if (it == out.groups.end()) {
@@ -92,7 +108,32 @@ llama_adapter_seq_groups llama_adapter_seq_sets::group(const llama_ubatch & ubat
     return out;
 }
 
-const char * llama_adapter_seq_sets::refuses(const llama_batch_ext & batch, const llama_adapter_set & context_set, const llama_model & model, const llama_adapter_lora * shadow) const {
+const char * llama_adapter_seq_sets::refuses(const llama_batch_ext & batch, const llama_adapter_set & context_set, const llama_model & model, const llama_adapter_lesson & lesson) const {
+    const llama_adapter_lora * shadow = lesson.shadow;
+    if (lesson.replaces != nullptr) {
+        // every labelled row's sequence names its own set, holding the gene the shadow stands in for at the shadow's
+        // scale: only a named set is grouped (group), and at another scale her labelled rows would step off what she
+        // serves with
+        for (const auto & token : batch.tokens) {
+            for (const llama_seq_id seq : token.seq_ids) {
+                if (token.label < 0) {
+                    continue;
+                }
+                const auto named = by_seq.find(seq);
+                if (named == by_seq.end()) {
+                    return "the shadow replaces a gene, and a labelled row's sequence names no set of its own to hold it";
+                }
+                const auto & worn = named->second.adapters;
+                const auto held = std::find_if(worn.begin(), worn.end(), [&](const llama_adapter_set_entry & entry) { return entry.adapter == lesson.replaces; });
+                if (held == worn.end()) {
+                    return "the shadow replaces a gene a labelled row's sequence does not name in its set";
+                }
+                if (held->scale != lesson.scale) {
+                    return "the shadow replaces a gene a labelled row's sequence wears at another scale than the shadow's";
+                }
+            }
+        }
+    }
     if (by_seq.empty()) {
         return nullptr;
     }
@@ -171,11 +212,18 @@ llama_adapter_set llama_context::seq_adapters_context_set() const {
     return llama_adapter_set_of(*loras, opt_shadow);
 }
 
-bool llama_context::seq_adapters_refuse(const llama_batch_ext & batch) const {
-    // the shadow counts only while the context's set applies it: selected and off, a mind may wear it as any gene
+llama_adapter_lesson llama_context::seq_adapters_lesson() const {
+    // the shadow counts only while the context's set applies it: selected and off, a mind may wear it as any gene, and
+    // then it stands in for nothing
     const auto worn = opt_shadow != nullptr ? loras->find(const_cast<llama_adapter_lora *>(opt_shadow)) : loras->end();
-    const llama_adapter_lora * shadow = worn != loras->end() && worn->second != 0.0f ? opt_shadow : nullptr;
-    const char * why = seq_adapters.refuses(batch, seq_adapters_context_set(), model, shadow);
+    if (worn == loras->end() || worn->second == 0.0f) {
+        return {};
+    }
+    return { opt_shadow, worn->second, opt_replaces };
+}
+
+bool llama_context::seq_adapters_refuse(const llama_batch_ext & batch) const {
+    const char * why = seq_adapters.refuses(batch, seq_adapters_context_set(), model, seq_adapters_lesson());
     if (why != nullptr) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, why);
     }
@@ -183,7 +231,7 @@ bool llama_context::seq_adapters_refuse(const llama_batch_ext & batch) const {
 }
 
 void llama_context::seq_adapters_graph_params(llm_graph_params & params, const llama_ubatch & ubatch) const {
-    params.seq_groups = seq_adapters.group(ubatch, seq_adapters_context_set());
+    params.seq_groups = seq_adapters.group(ubatch, seq_adapters_context_set(), seq_adapters_lesson());
 }
 
 uint32_t llama_context::seq_adapters_max_nodes() const {
@@ -203,9 +251,13 @@ uint32_t llama_context::seq_adapters_max_nodes() const {
             continue;
         }
         counted.push_back(&set);
+        // a set holding the gene a shadow replaces is two groups in a lesson's ubatch: her unlabelled rows wear it
+        // whole, her labelled rows without that gene
+        const bool split = opt_replaces != nullptr && std::any_of(set.adapters.begin(), set.adapters.end(),
+                [&](const llama_adapter_set_entry & entry) { return entry.adapter == opt_replaces; });
         for (const auto & entry : set.adapters) {
             if (model.loras.count(entry.adapter) > 0 && entry.adapter->serial == entry.serial) {
-                nodes += entry.adapter->get_n_nodes() * 2u;
+                nodes += entry.adapter->get_n_nodes() * (split && entry.adapter != opt_replaces ? 4u : 2u);
             }
         }
     }

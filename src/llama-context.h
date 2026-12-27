@@ -286,6 +286,7 @@ struct llama_context {
     int32_t set_seq_adapters_lora(llama_seq_id seq, llama_adapter_lora ** adapters, size_t n_adapters, const float * scales);
     void clear_seq_adapters_lora(llama_seq_id seq);
     llama_adapter_set seq_adapters_context_set() const;
+    llama_adapter_lesson seq_adapters_lesson() const; // the selected shadow as grouping and refusal read it
     bool seq_adapters_refuse(const llama_batch_ext & batch) const;
     void seq_adapters_graph_params(llm_graph_params & params, const llama_ubatch & ubatch) const;
     uint32_t seq_adapters_max_nodes() const;
@@ -316,6 +317,7 @@ struct llama_context {
     bool opt_init(struct llama_model * model, struct llama_opt_params lopt_params);
     // why `adapter` cannot train on this context, or nullptr; checked before anything is changed
     const char * opt_untrainable(const llama_adapter_lora * adapter, const struct llama_opt_params & lopt_params) const;
+    const char * opt_unreplaceable(const llama_adapter_lora * shadow, const llama_adapter_lora * replaces) const;
     // make `adapter` the trained shadow, creating its optimizer the first time it trains
     bool opt_select(const llama_adapter_lora * adapter, struct llama_opt_params lopt_params);
     ggml_opt_context_t opt_new_optimizer(const llama_opt_params & lopt_params, const ggml_opt_params & params);
@@ -749,6 +751,9 @@ private:
     // the adapter being trained (llama_opt_params::adapter): applied to labelled rows only
     // (llm_graph_params::shadow); null when the base itself trains
     const llama_adapter_lora * opt_shadow = nullptr;
+    // the gene the selected shadow stands in for on labelled rows (llama_opt_params::replaces): said with each
+    // selection, null when the shadow only adds, gone when the shadow is released
+    const llama_adapter_lora * opt_replaces = nullptr;
 
     // set by a walk for the decode it drives: whose taps join the graph, where the loss lands,
     // whether its labelled rows only fill the cache (the shadow on, no loss, no backward), and

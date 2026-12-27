@@ -2308,6 +2308,15 @@ extern "C" {
         // must be F32. NULL keeps the full-model walk.
         struct llama_adapter_lora * adapter;
 
+        // Continuum: the gene the shadow is a moved copy of, for this selection of the shadow only (each selection
+        // says it again; released with the shadow). The lesson's sequence names its set (llama_set_seq_adapters_lora)
+        // and that set holds this gene: her unlabelled rows wear it as served, and on her labelled rows the shadow
+        // stands in its place, so those rows never carry it twice. It is the caller's to name, never inferred: it must
+        // be loaded on the model, hold the shadow's targets at the shadow's rank, and be worn by the lesson's sequence
+        // at the scale the context wears the shadow at, or the selection (or the decode of a labelled row) is refused
+        // by name. NULL: the shadow only adds to what her rows wear.
+        struct llama_adapter_lora * replaces;
+
         // Recompute each layer's intermediates in the backward pass from its input (the
         // per-layer residual, "l_out") instead of keeping every layer's alive: about one extra
         // forward, and one layer's attention scores in memory instead of all of them.
