@@ -282,6 +282,8 @@ void llama_kv_cache::persona_borrow_overwritten(uint32_t src, uint32_t dst) {
 // then travels with it, a parked borrower still guarding the lender's rows and a parked lender's memory still read.
 // Saved any other way her rows would be copied out of a storage that stays behind: a borrower's are not all there,
 // and a lender's would be overwritten under her borrowers by the stream's next occupant.
+// The destination is held to the same rule as the source: rows copied INTO a storage in a borrow (a parked lender's,
+// a parked borrower's) would be written under whoever reads it.
 bool llama_kv_cache::persona_save_leaves_borrow(uint32_t stream, const llama_kv_storage & hers) const {
-    return persona_in_borrow(stream) && persona_viewed[stream] != &hers;
+    return (persona_in_borrow(stream) || !hers.never_lent()) && persona_viewed[stream] != &hers;
 }

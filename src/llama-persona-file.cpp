@@ -465,8 +465,11 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
 int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint64_t generation) {
     auto & b = persona->blocks;
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
-    if (b.kv.storage.borrow.revoked) {
-        return (int32_t) llama_persona_move::lent; // llama-kv-cache-fork.cpp: a revoked storage is only freed, never filled again
+    if (!b.kv.storage.never_lent()) {
+        // llama-kv-cache-fork.cpp: a record lands in her storage, and a storage in a borrow has one writer: rows read
+        // into a parked lender would change under the streams reading her pages, into a borrower would land in pages
+        // it reads of another's, and a revoked one is only freed
+        return (int32_t) llama_persona_move::lent;
     }
     std::FILE * f = std::fopen(path, "rb");
     if (f == nullptr) {

@@ -2622,10 +2622,20 @@ int main(int argc, char ** argv) {
             // land in hers); a borrower parked through that clear read again though its rows are gone.
             if (getenv("WALK_LIVE_SHARED_SIBLINGS")) {
                 GGML_ASSERT(streams && !pool && getenv("WALK_LIVE_SHARED_PAGE_ROWS") && "siblings borrow pages between streams");
-                for (const int order : { 0, 1, 2 }) {
+                for (const int order : { 0, 1, 2, 3 }) {
                     const bool shorter_first = order == 0;
-                    const char * const said = order == 0 ? "the shorter cancelled first" : order == 1 ? "the longer cancelled first" : "cleared, the longer parked";
+                    const char * const said = order == 0 ? "the shorter cancelled first" : order == 1 ? "the longer cancelled first" : order == 2 ? "cleared, the longer parked" : "the donor parked";
                     llama_context * sib = two_seq_ctx();
+                    // (the donor is a mind on storage of her own where she will park: a lender leaves a stream only whole)
+                    const size_t home_page = (size_t) getpagesize();
+                    const size_t home_bytes = (llama_persona_storage_bytes(sib) + home_page - 1) / home_page * home_page;
+                    llama_persona * home = order == 3 ? llama_persona_init(sib, who.persona, who.epoch) : nullptr;
+                    void * home_memory = nullptr;
+                    if (order == 3) {
+                        home_memory = mmap(nullptr, home_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                        GGML_ASSERT(home != nullptr && home_memory != MAP_FAILED && llama_persona_storage_viewable(sib));
+                        GGML_ASSERT(llama_persona_storage_attach(sib, home, home_memory, home_bytes) == 0 && llama_persona_bind(sib, donor, home) == 0);
+                    }
                     auto * mem = llama_get_memory(sib);
                     auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem);
                     auto * attn = hyb != nullptr ? hyb->get_mem_attn() : dynamic_cast<llama_kv_cache *>(mem);
@@ -2664,6 +2674,36 @@ int main(int argc, char ** argv) {
                     ok = ok && !llama_memory_seq_rm(mem, 1, early_end, -1) && !llama_memory_seq_rm(mem, donor, -1, -1);
                     ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
                     ok = ok && seq_state(sib, donor) == parent && seq_state(sib, 0) == shorter && seq_state(sib, 1) == longer;
+                    if (order == 3) {
+                        // What this catches (Codex on sage #228 at 002e0e76d8): a record read into a parked LENDER while
+                        // streams still read her pages (her rows would change under them). She parks whole with her
+                        // borrowers, is written (a lender holds all of her rows), is refused the read by name while either
+                        // borrows, and takes it once both let go; bound again she is byte for byte.
+                        const std::string record = "test-walk-exact." + std::to_string(ggml_time_us()) + ".lender.kv";
+                        const llama_persona_move out = (llama_persona_move) llama_persona_save(sib, donor, home);
+                        const llama_persona_move wrote = (llama_persona_move) llama_persona_write_file(home, record.c_str(), 1);
+                        const llama_persona_move read_lent = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1);
+                        ok = ok && out == llama_persona_move::done && wrote == llama_persona_move::done && read_lent == llama_persona_move::lent;
+                        ok = ok && seq_state(sib, 0) == shorter && seq_state(sib, 1) == longer;
+                        ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
+                        const llama_persona_move still = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1); // one sibling still reads her
+                        ok = ok && still == llama_persona_move::lent && llama_memory_seq_rm(mem, 1, -1, -1);
+                        const llama_persona_move read_free = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1);
+                        const llama_persona_move back = (llama_persona_move) llama_persona_bind(sib, donor, home);
+                        ok = ok && read_free == llama_persona_move::done && back == llama_persona_move::done && seq_state(sib, donor) == parent;
+                        std::remove(record.c_str());
+                        printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n", said, short_pages, long_pages, rows,
+                                ok ? "her record is refused while she is read and taken once she is not" : "FAILED");
+                        if (!ok) {
+                            fprintf(stderr, "FAILED: a parked lender (saved: %s, written: %s, read while lent: %s, with one left: %s, read after: %s, bound: %s)\n", llama_persona_move_name(out),
+                                    llama_persona_move_name(wrote), llama_persona_move_name(read_lent), llama_persona_move_name(still), llama_persona_move_name(read_free), llama_persona_move_name(back));
+                            ++failures;
+                        }
+                        llama_free(sib);
+                        llama_persona_free(home);
+                        munmap(home_memory, home_bytes);
+                        continue;
+                    }
                     if (order == 2) {
                         // the longer sibling parks: it still guards the donor's rows, and bound again it is byte for byte
                         // (the shorter one, decoded into a stream no mind is bound to, cannot be saved out: its rows would be copied from a storage that holds only some of them)
