@@ -282,10 +282,24 @@ public:
     void persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) override;
 
     // Continuum (llama-kv-cache-share-streams.cpp): a stream per sequence takes the donor's rows below a head by copy
-    llama_persona_move persona_check_share_streams(llama_seq_id donor, llama_seq_id her, llama_pos head, llama_kv_share_rows & rows) const;
+    // `by_reference`: whole pages below the head may be read where the donor holds them (llama-kv-cache-fork.cpp)
+    llama_persona_move persona_check_share_streams(llama_seq_id donor, llama_seq_id her, llama_pos head, llama_kv_share_rows & rows, bool by_reference) const;
     // copies, then publishes, apart: a memory of several caches publishes none of them until every copy was accepted
-    bool persona_copy_share_streams(llama_seq_id donor, llama_seq_id her, const llama_kv_share_rows & rows, llama_persona_pending & pending);
-    void persona_publish_share_streams(llama_seq_id her, const llama_kv_share_rows & rows);
+    bool persona_copy_share_streams(llama_seq_id donor, llama_seq_id her, llama_kv_share_rows & rows, llama_persona_pending & pending);
+    void persona_publish_share_streams(llama_seq_id her, llama_kv_share_rows & rows);
+    // Continuum (llama-kv-cache-fork.cpp): pages one stream reads of another's
+    uint32_t persona_borrowable(uint32_t from, uint32_t to, const std::vector<uint32_t> & src) const;
+    bool persona_wrap_borrow(uint32_t from, uint32_t to, llama_kv_share_rows & rows);
+    void persona_publish_borrow(uint32_t to, llama_kv_share_rows & rows);
+    // whether a cut of `seq_id` from position `p0` on reaches rows in pages lent or borrowed
+    bool persona_cut_reaches_lent(llama_seq_id seq_id, llama_pos p0) const;
+    // a cut about to happen: one that empties a borrower lets go of what it borrows; true: refused, nothing changes
+    bool persona_cut_refused(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    void persona_release_borrows(); // every viewed storage lets go (the cache is going away)
+    // rows `[first, last)` of a stream's K (or V) written out, each from where it is read: hers, or the lender's below her borrow
+    void persona_write_rows(llama_io_write_i & io, ggml_tensor * own, size_t layer, bool is_v, uint32_t strm, uint32_t first, uint32_t last, size_t row_bytes) const;
+    uint32_t persona_borrowed_pages(llama_seq_id seq_id) const; // how many pages her stream reads of another's
+    static void persona_page_rows_at_most(uint32_t rows); // a test's pages: at most this many rows (0: as measured)
     static void persona_share_refuse_copy(int nth); // a test's fault: the nth row copy from now is refused (0: none)
 
     uint32_t seq_stream(llama_seq_id seq_id) const override { return seq_to_stream[seq_id]; }

@@ -466,6 +466,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (other) {
         return true;
     }
+    if (persona_cut_refused(seq_id, p0, p1)) { // Continuum (llama-kv-cache-fork.cpp): rows in pages lent or borrowed stay
+        return false;
+    }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
@@ -2702,7 +2705,8 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         for (const auto & range : cr.data) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            GGML_UNUSED(buf_size);
+            persona_write_rows(io, k, &layer - layers.data(), false, cr.strm, range.first, range.second, k_size_row); // Continuum (llama-kv-cache-fork.cpp): a borrower's rows in borrowed pages are the lender's
         }
     }
 
@@ -2729,7 +2733,8 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             for (const auto & range : cr.data) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * v_size_row;
-                io.write_tensor(v, range.first * v_size_row, buf_size);
+                GGML_UNUSED(buf_size);
+                persona_write_rows(io, v, &layer - layers.data(), true, cr.strm, range.first, range.second, v_size_row); // Continuum (llama-kv-cache-fork.cpp)
             }
         }
     } else {

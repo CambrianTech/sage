@@ -17,15 +17,16 @@ llama_persona_move llama_kv_cache::persona_check_share(llama_seq_id donor, llama
         return llama_persona_move::invalid_seq;
     }
     // the donor still holds the cells the checkpoint was taken from, uncut at or below it
+    // (`lent`: a sibling already reads pages below this head; the cells are still the checkpoint's)
     const llama_persona_move held = persona_check_rewind(donor, head);
-    if (held != llama_persona_move::done) {
+    if (held != llama_persona_move::done && held != llama_persona_move::lent) {
         return held;
     }
     if (v_cells[seq_to_stream[her]].seq_pos_max(her) >= 0) {
         return llama_persona_move::seq_holds_state;
     }
     // a stream per sequence: her stream takes the donor's rows by copy (llama-kv-cache-share-streams.cpp)
-    return persona_pool() ? llama_persona_move::done : persona_check_share_streams(donor, her, head.pos, slot.share);
+    return persona_pool() ? llama_persona_move::done : persona_check_share_streams(donor, her, head.pos, slot.share, true);
 }
 
 void llama_kv_cache::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
@@ -143,7 +144,7 @@ llama_persona_move llama_memory_hybrid_idx::persona_check_share(llama_seq_id don
         return llama_persona_move::checkpoint_stale;
     }
     // a stream per sequence: her indexer stream takes the donor's keys by copy, as her attention does
-    return mem_idx->persona_pool() ? llama_persona_move::done : mem_idx->persona_check_share_streams(donor, her, head.pos, slot.share_idx);
+    return mem_idx->persona_pool() ? llama_persona_move::done : mem_idx->persona_check_share_streams(donor, her, head.pos, slot.share_idx, false); // keys are copied: her regroup writes them
 }
 
 void llama_memory_hybrid_idx::persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {

@@ -184,6 +184,9 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
+    if (get_mem_attn()->persona_cut_refused(seq_id, p0, p1)) { // Continuum (llama-kv-cache-fork.cpp): refused before any is cut
+        return false;
+    }
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
     }

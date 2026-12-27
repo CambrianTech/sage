@@ -95,10 +95,15 @@ int64_t page_entry(const ggml_tensor * table, ggml_backend_buffer_t buf, const v
 // holds whole tiles of the attention kernels (at most 64 rows) wherever the stream does. 65,536 rows bound the residency
 // a bound mind over-reaches by (at most one partly used page per layer's K and V: 19 MB of Q4_0 K at 512 values a row)
 // and the device buffers a long mind needs (16 per tensor at a 1,048,576-token window).
+uint32_t page_rows_cap = 65536u; // a test's smaller pages (llama_kv_cache::persona_page_rows_at_most)
 uint32_t page_rows_of(uint32_t kv_size) {
-    return std::gcd(kv_size, 65536u);
+    return std::gcd(kv_size, page_rows_cap);
 }
 } // namespace
+
+void llama_kv_cache::persona_page_rows_at_most(uint32_t rows) {
+    page_rows_cap = rows == 0 ? 65536u : rows;
+}
 
 // Paged where every layer's buffer type reserves address space (its backend reads page tables), V is not transposed,
 // the streams are not one pool, and a stream divides into pages of whole attention tiles. A measuring cache (no_alloc)
@@ -282,7 +287,7 @@ void llama_kv_cache::persona_reach(llama_kv_storage & storage, uint32_t from, ui
             const size_t bytes = size_t(persona_pages.rows) * hers->nb[1];
             for (uint32_t p = from; p < to; ++p) {
                 auto & page = storage.pages[at * n + p];
-                if (page != nullptr) {
+                if (page != nullptr || storage.borrows(p)) { // Continuum (llama-kv-cache-fork.cpp): a borrowed page is read where its lender holds it
                     continue;
                 }
                 char * memory = static_cast<char *>(hers->data) + p * bytes;
@@ -337,8 +342,8 @@ void llama_kv_cache::persona_point_pages(uint32_t s, llama_kv_storage & storage)
             const size_t bytes = size_t(persona_pages.rows) * root->nb[1];
             for (uint32_t p = 0; p < n; ++p) {
                 GGML_ASSERT(ggml_nbytes(hers) == root->nb[2] && "her storage is one stream's cells");
-                const ggml_backend_buffer_t page = storage.pages.empty() ? nullptr : storage.pages[at * n + p].get();
-                entries[p] = page != nullptr ? page_entry(table, page, static_cast<const char *>(hers->data) + p * bytes)
+                const auto [page, memory] = storage.page_at(at, n, p, hers, bytes); // hers, or a lender's (llama-kv-cache-fork.cpp)
+                entries[p] = page != nullptr ? page_entry(table, page, memory)
                                              : page_entry(table, persona_pages.zero.get(), ggml_backend_buffer_get_base(persona_pages.zero.get()));
             }
             ggml_backend_tensor_set(table, entries.data(), size_t(s) * n * sizeof(int64_t), n * sizeof(int64_t));

@@ -271,7 +271,8 @@ llama_persona_move llama_kv_cache::persona_check_rewind(llama_seq_id seq_id, con
     if (cells.lineage(seq_id) != in.lineage || !cells.holds_checkpoint(seq_id, in.mark)) {
         return llama_persona_move::checkpoint_stale;
     }
-    return llama_persona_move::done;
+    // last, so `lent` says the checkpoint is otherwise good: the cut it asks reaches rows another stream reads
+    return persona_cut_reaches_lent(seq_id, in.pos + 1) ? llama_persona_move::lent : llama_persona_move::done;
 }
 
 void llama_kv_cache::persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) {

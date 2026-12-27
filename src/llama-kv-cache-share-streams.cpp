@@ -13,7 +13,7 @@
 #include <numeric>
 
 // Everything the commit needs, decided and allocated here: the donor's rows and the cells they land in.
-llama_persona_move llama_kv_cache::persona_check_share_streams(llama_seq_id donor, llama_seq_id her, llama_pos head, llama_kv_share_rows & rows) const {
+llama_persona_move llama_kv_cache::persona_check_share_streams(llama_seq_id donor, llama_seq_id her, llama_pos head, llama_kv_share_rows & rows, bool by_reference) const {
     if (persona_copier == nullptr) {
         return llama_persona_move::unsupported; // no owner of row copies on this context
     }
@@ -28,6 +28,9 @@ llama_persona_move llama_kv_cache::persona_check_share_streams(llama_seq_id dono
     if (v_cells[to].get_used() != 0) {
         return llama_persona_move::stream_not_empty; // her rows land from cell 0 of a stream that holds nothing
     }
+    if (persona_paged() && (persona_viewed[from]->borrow.pages != 0 || persona_viewed[to]->borrow.pages != 0)) {
+        return llama_persona_move::lent; // a borrower's rows are not all in its own storage: it is no donor, nor taken into again
+    }
     const auto & cells = v_cells[from];
     try {
         for (const auto & [pos, cell] : cells.seq_pos_get(donor)) {
@@ -41,7 +44,11 @@ llama_persona_move llama_kv_cache::persona_check_share_streams(llama_seq_id dono
         }
         rows.dst.resize(rows.src.size());
         std::iota(rows.dst.begin(), rows.dst.end(), 0u);
-        for (uint32_t first = 0, n = (uint32_t) rows.src.size(); first < n;) {
+        // whole pages the donor holds in the cells they land in are read where they lie; the rest is copied
+        rows.borrow = by_reference ? persona_borrowable(from, to, rows.src) : 0;
+        rows.lent.wraps.reserve(size_t(rows.borrow) * 2 * layers.size());
+        rows.lent.base.reserve(2 * layers.size());
+        for (uint32_t first = rows.borrow * persona_page_rows(), n = (uint32_t) rows.src.size(); first < n;) {
             uint32_t count = 1;
             while (first + count < n && rows.src[first + count] == rows.src[first] + count) {
                 ++count;
@@ -66,12 +73,16 @@ void llama_kv_cache::persona_share_refuse_copy(int nth) {
 
 // The copies alone. False: the device refused one; no cell of hers was touched, so her stream holds no row of the head
 // (bytes already copied lie under empty cells, which every step masks) and the share can be asked again.
-bool llama_kv_cache::persona_copy_share_streams(llama_seq_id donor, llama_seq_id her, const llama_kv_share_rows & rows, llama_persona_pending & pending) {
+bool llama_kv_cache::persona_copy_share_streams(llama_seq_id donor, llama_seq_id her, llama_kv_share_rows & rows, llama_persona_pending & pending) {
     const uint32_t from = seq_to_stream[donor];
     const uint32_t to   = seq_to_stream[her];
+    if (rows.borrow > 0 && ((refuse_copy_in > 0 && --refuse_copy_in == 0) || !persona_wrap_borrow(from, to, rows))) {
+        rows.lent = {}; // the device would not wrap a page of the donor's: nothing of hers was touched
+        return false;
+    }
     if (persona_paged()) {
         const size_t n = rows.src.size();
-        persona_reach(*persona_viewed[to], 0, uint32_t((n + persona_pages.rows - 1) / persona_pages.rows)); // the pages her rows land in
+        persona_reach(*persona_viewed[to], rows.borrow, uint32_t((n + persona_pages.rows - 1) / persona_pages.rows)); // the pages her copied rows land in
     }
     for (size_t i = 0; i < layers.size(); ++i) {
         for (auto [src, dst] : { std::pair { persona_stream_k(i, from), persona_stream_k(i, to) },
@@ -90,8 +101,11 @@ bool llama_kv_cache::persona_copy_share_streams(llama_seq_id donor, llama_seq_id
 }
 
 // Her cells, once every copy of the move was accepted (in every cache of her memory).
-void llama_kv_cache::persona_publish_share_streams(llama_seq_id her, const llama_kv_share_rows & rows) {
+void llama_kv_cache::persona_publish_share_streams(llama_seq_id her, llama_kv_share_rows & rows) {
     const uint32_t to = seq_to_stream[her];
+    if (rows.borrow > 0) {
+        persona_publish_borrow(to, rows);
+    }
     v_cells[to].scatter(rows.dst, rows.cells, her);
     persona_rewritten(to); // her stream's rows are no longer what it was last loaded from
 }

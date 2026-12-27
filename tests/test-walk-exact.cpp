@@ -2261,7 +2261,23 @@ int main(int argc, char ** argv) {
                 };
                 cp.cb_eval_user_data = &graph_segments;
             }
+            // WALK_LIVE_SHARED_PAGE_ROWS=n: pages of at most n rows, so a head lies past whole pages of the donor's and
+            // the lesson's stream reads them where they lie (llama-kv-cache-fork.cpp); 0 or unset: pages as measured
+            llama_kv_cache::persona_page_rows_at_most(getenv("WALK_LIVE_SHARED_PAGE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_SHARED_PAGE_ROWS")) : 0);
             llama_context * c = llama_init_from_model(model, cp);
+            // small pages: the paged reserve starts at one page (llama_kv_cache::persona_reserve_n_kv), which the lesson's
+            // worst-case graph (a whole stream here) does not fit, so the reserve is told the stream before one is built
+            if (getenv("WALK_LIVE_SHARED_PAGE_ROWS")) {
+                auto * memory = llama_get_memory(c);
+                auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory);
+                if (auto * attention = hybrid != nullptr ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory)) {
+                    attention->persona_reserve_meets(attention->get_size());
+                    if (auto * indexed = dynamic_cast<llama_memory_hybrid_idx *>(memory)) { // its keys track attention cell for cell
+                        indexed->get_mem_idx()->persona_reserve_meets(indexed->get_mem_idx()->get_size());
+                    }
+                    c->persona_reserve_grow();
+                }
+            }
             // her rows, said as a pool's owner says them: the lists a graph reads are sized by a mind, not the pool
             if (pool) { GGML_ASSERT(llama_persona_pool_set_rows(c, cp.n_ctx)); } // a mind may fill the context, as serving says it
             if (getenv("WALK_LIVE_PINNED")) { // serving records her routing; her lesson replays it
@@ -2583,9 +2599,10 @@ int main(int argc, char ** argv) {
         const llama_seq_id donor = 2;
         std::vector<uint8_t> donor_moved_on;
         llama_persona_checkpoint head;
+        llama_persona_checkpoint early; // one of the donor's own below the head
         const llama_persona_identity who { 0xD, 1 };
         const char * shared = getenv("WALK_LIVE_SHARED");
-        const bool donor_first   = shared != nullptr && strcmp(shared, "donor_first") == 0;
+        bool donor_first         = shared != nullptr && strcmp(shared, "donor_first") == 0; // (cleared where her pages are lent: she cannot go first)
         const bool donor_cut     = shared != nullptr && strcmp(shared, "donor_cut") == 0;
         const bool donor_rewound = shared != nullptr && strcmp(shared, "donor_rewound") == 0;
         if (shared != nullptr) {
@@ -2595,11 +2612,70 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(replay >= 0 && replay < r0 / 4);
             const llama_pos head_end = r0 - replay;
             const llama_pos early_end = r0 / 2; // 146 at the default window: inside a pool of 4, below the head
+            // What this catches (Codex on the fork verb, 12-27): two streams reading one donor's pages, a short head and a
+            // long one. The donor guards the LONGEST borrow, so cancelling the shorter sibling must not let her cut inside
+            // the longer one; a cut above the shorter borrow is hers once the longer is gone, and what she then decodes over
+            // those rows (pages the longer one read) leaves the shorter sibling byte for byte; a borrower's own cut inside
+            // its borrow is refused; nobody's refusal changes anybody. Both release orders, each on a context of its own.
+            if (getenv("WALK_LIVE_SHARED_SIBLINGS")) {
+                GGML_ASSERT(streams && !pool && getenv("WALK_LIVE_SHARED_PAGE_ROWS") && "siblings borrow pages between streams");
+                for (const bool shorter_first : { true, false }) {
+                    llama_context * sib = two_seq_ctx();
+                    auto * mem = llama_get_memory(sib);
+                    auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem);
+                    auto * attn = hyb != nullptr ? hyb->get_mem_attn() : dynamic_cast<llama_kv_cache *>(mem);
+                    GGML_ASSERT(attn != nullptr);
+                    llama_persona_checkpoint low, high;
+                    decode_span(sib, donor, tokens.data(), 0, early_end);
+                    GGML_ASSERT(sib->persona_checkpoint(donor, low.blocks, who) == llama_persona_move::done);
+                    decode_span(sib, donor, tokens.data() + early_end, early_end, head_end - early_end);
+                    GGML_ASSERT(sib->persona_checkpoint(donor, high.blocks, who) == llama_persona_move::done);
+                    decode_span(sib, donor, neighbour, head_end, 32);
+                    GGML_ASSERT((llama_persona_move) llama_persona_share(sib, donor, 0, &low) == llama_persona_move::done);
+                    GGML_ASSERT((llama_persona_move) llama_persona_share(sib, donor, 1, &high) == llama_persona_move::done);
+                    const uint32_t rows = attn->persona_page_rows();
+                    const uint32_t short_pages = attn->persona_borrowed_pages(0), long_pages = attn->persona_borrowed_pages(1);
+                    bool ok = short_pages == (uint32_t) early_end / rows && long_pages == (uint32_t) head_end / rows && short_pages > 0 && long_pages > short_pages;
+                    const std::vector<uint8_t> parent = seq_state(sib, donor), shorter = seq_state(sib, 0), longer = seq_state(sib, 1);
+                    // a borrower's own cut inside its borrow, and the lender's letting go, are refused; nothing moved
+                    ok = ok && !llama_memory_seq_rm(mem, 1, early_end, -1) && !llama_memory_seq_rm(mem, donor, -1, -1);
+                    ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
+                    ok = ok && seq_state(sib, donor) == parent && seq_state(sib, 0) == shorter && seq_state(sib, 1) == longer;
+                    if (shorter_first) {
+                        // the shorter sibling is cancelled: the donor's cut inside the longer borrow is still refused
+                        ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
+                        ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
+                        ok = ok && seq_state(sib, donor) == parent && seq_state(sib, 1) == longer;
+                        // the longer one decodes on above its head, on pages of its own, and the donor is as she was
+                        decode_span(sib, 1, neighbour + 80, head_end, 8);
+                        ok = ok && seq_state(sib, donor) == parent;
+                        ok = ok && llama_memory_seq_rm(mem, 1, -1, -1);
+                    } else {
+                        // the longer sibling is cancelled: the donor's cut above the shorter borrow is hers again, and
+                        // what she decodes over the rows the longer one read leaves the shorter sibling byte for byte
+                        ok = ok && llama_memory_seq_rm(mem, 1, -1, -1);
+                        ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::done;
+                        decode_span(sib, donor, neighbour + 40, early_end, 40);
+                        ok = ok && seq_state(sib, 0) == shorter;
+                        ok = ok && !llama_memory_seq_rm(mem, donor, -1, -1); // still lent below
+                        ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
+                    }
+                    // every borrower gone: she is whole, lets go, and the streams are taken again
+                    ok = ok && attn->persona_borrowed_pages(0) == 0 && attn->persona_borrowed_pages(1) == 0;
+                    ok = ok && llama_memory_seq_rm(mem, donor, -1, -1);
+                    printf("  shared head, siblings (%s cancelled first): %u and %u pages of %u rows read in place; %s\n",
+                            shorter_first ? "the shorter" : "the longer", short_pages, long_pages, rows, ok ? "every refusal by name, nobody changed" : "FAILED");
+                    if (!ok) {
+                        fprintf(stderr, "FAILED: siblings reading one donor's pages (%s cancelled first)\n", shorter_first ? "the shorter" : "the longer");
+                        ++failures;
+                    }
+                    llama_free(sib);
+                }
+            }
             // her own cells are let go first, so the donor's head takes the low cells she held and her reply lands
             // above them: a sequence's state is written in cell order, and the control's is position order
             const std::vector<uint8_t> prefilled = seq_state(ctx, 0);
             GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
-            llama_persona_checkpoint early;
             decode_span(ctx, donor, tokens.data(), 0, early_end);
             GGML_ASSERT(ctx->persona_checkpoint(donor, early.blocks, who) == llama_persona_move::done);
             decode_span(ctx, donor, tokens.data() + early_end, early_end, head_end - early_end);
@@ -2636,13 +2712,44 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "FAILED: the lesson's sequence was refused the donor's head: status %d\n", (int) took_head);
                 return 1;
             }
-            if (donor_cut) {
+            // What this catches (the fork verb, pages by reference): a head past whole pages copied all the same; a donor
+            // cut that reaches rows the lesson reads in place going through (the lesson then reads what the donor decodes
+            // over them); a donor let go whole while lent. Each is refused by name and changes nothing.
+            auto * attention = [&]() -> llama_kv_cache * {
+                auto * memory = llama_get_memory(ctx);
+                if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) { return hybrid->get_mem_attn(); }
+                return dynamic_cast<llama_kv_cache *>(memory);
+            }();
+            const uint32_t page_rows = getenv("WALK_LIVE_SHARED_PAGE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_SHARED_PAGE_ROWS")) : 0;
+            const uint32_t borrowed = attention != nullptr && streams && !pool ? attention->persona_borrowed_pages(0) : 0;
+            if (page_rows > 0 && streams && !pool && attention != nullptr && attention->persona_page_rows() == page_rows) {
+                printf("  shared head: %u pages of %u rows read where the donor holds them, %d rows copied\n", borrowed, page_rows, (int) head_end - (int) (borrowed * page_rows));
+                if (borrowed != (uint32_t) head_end / page_rows) {
+                    fprintf(stderr, "FAILED: a head at %d borrowed %u pages of %u rows\n", (int) head_end, borrowed, page_rows);
+                    ++failures;
+                }
+            }
+            if (donor_cut && borrowed > 0) {
+                const llama_persona_move cut = (llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &early);
+                const bool let_go = llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1);
+                if (cut != llama_persona_move::lent || let_go) {
+                    fprintf(stderr, "FAILED: a donor whose pages are read cut below them: rewind %s, let go %d\n", llama_persona_move_name(cut), (int) let_go);
+                    ++failures;
+                }
+                printf("  shared head: the donor's cut below the lent pages and her letting go were both refused by name\n");
+            } else if (donor_cut) {
                 GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &early) == llama_persona_move::done);
                 decode_span(ctx, donor, neighbour + 40, early_end, 40);
             }
             // the donor lets go before the lesson decodes a row of its own (and so her replayed rows and her reply take
             // the cells the donor frees in position order: state is compared in cell order)
-            if (donor_first) {
+            if (donor_first && borrowed > 0) {
+                // her pages are read in place: she cannot let go before the lesson does, by name, and the case goes on as
+                // the one where the lesson lets go first
+                GGML_ASSERT(!llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1));
+                printf("  shared head: the donor's letting go first was refused, her pages being read in place\n");
+                donor_first = false;
+            } else if (donor_first) {
                 GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1));
             }
             if (replay > 0) {
@@ -2662,7 +2769,7 @@ int main(int argc, char ** argv) {
             }
             printf("  shared head: the lesson's sequence holds %d tokens by reference and replayed %d, %s what prefilling them left; the donor %s\n",
                     (int) head_end, (int) replay, as_prefilled ? "byte-identical to" : "DIFFERENT from",
-                    donor_cut ? "rewound below the head and decoded 40 others" : donor_rewound ? "stands at the head, her regroup pending" : "is 32 past");
+                    donor_cut && borrowed > 0 ? "was refused her cut below the lent pages" : donor_cut ? "rewound below the head and decoded 40 others" : donor_rewound ? "stands at the head, her regroup pending" : "is 32 past");
             if (!as_prefilled) {
                 fprintf(stderr, "FAILED: a shared head is not the context the lesson would have prefilled\n");
                 ++failures;
@@ -3410,6 +3517,11 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
             const bool after_release = seq_state(ctx, donor) == donor_moved_on;
             // a head the donor has cut below is no one's to take any more
+            // (a donor whose cut was refused while lent cuts now, the lesson gone: the same answer by the same road)
+            if (donor_cut && seq_state(ctx, donor) == donor_moved_on && llama_memory_seq_pos_max(llama_get_memory(ctx), donor) >= r0) {
+                GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &early) == llama_persona_move::done);
+                decode_span(ctx, donor, neighbour + 40, llama_memory_seq_pos_max(llama_get_memory(ctx), donor) + 1, 40);
+            }
             const llama_persona_move again = donor_cut ? (llama_persona_move) llama_persona_share(ctx, donor, 0, &head) : llama_persona_move::checkpoint_stale;
             const bool stale_refused = again == llama_persona_move::checkpoint_stale || again == llama_persona_move::checkpoint_ahead;
             if (!stale_refused) {

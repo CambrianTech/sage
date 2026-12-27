@@ -389,6 +389,9 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     if (!b.owned) {
         return (int32_t) llama_persona_move::file_mismatch; // never saved: these blocks hold nothing of hers to write
     }
+    if (b.kv.storage.borrow.from != nullptr) {
+        return (int32_t) llama_persona_move::lent; // llama-kv-cache-fork.cpp: her rows are not all in her own storage
+    }
     const std::string tmp = std::string(path) + ".tmp";
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
     std::FILE * f = std::fopen(tmp.c_str(), "wb");
