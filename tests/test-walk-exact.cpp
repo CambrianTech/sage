@@ -600,6 +600,26 @@ static void adapter_switch_bench(const common_params & params, llama_model * mod
 static llama_adapter_lora * g_frozen       = nullptr;
 static float                g_frozen_scale = 0.0f;
 static float                g_shadow_scale = 1.0f;
+// WALK_LIVE_PARENT (with WALK_LIVE_FROZEN and WALK_LIVE_FROZEN_ON_SEQ): the shadow is a gene she wears, further on. Her
+// sequence names that parent at the shadow's scale; her labelled rows wear the shadow in its place, and no row wears both.
+static llama_adapter_lora * g_parent       = nullptr;
+
+// her own genes, named on the sequence she is bound to
+static bool names_hers(llama_context * ctx, llama_seq_id seq) {
+    std::vector<llama_adapter_lora *> named;
+    std::vector<float> scaled;
+    if (g_frozen) { named.push_back(g_frozen); scaled.push_back(g_frozen_scale); }
+    if (g_parent) { named.push_back(g_parent); scaled.push_back(g_shadow_scale); }
+    return llama_set_seq_adapters_lora(ctx, seq, named.data(), named.size(), scaled.data()) == 0;
+}
+
+// She was moved from sequence `from` to `to`: a bind moves her cache, and her genes are named where she is now (Codex on
+// CUDA, 2026-12-27: left behind, the mind that took her sequence wore them)
+static void genes_follow(llama_context * ctx, llama_seq_id from, llama_seq_id to) {
+    if (!getenv("WALK_LIVE_FROZEN_ON_SEQ") || from == to) { return; }
+    llama_clear_seq_adapters_lora(ctx, from);
+    GGML_ASSERT(names_hers(ctx, to));
+}
 
 // what she wears in a lesson: the shadow, and the frozen gene beside it. No shadow: her stable set.
 static bool wears(llama_context * ctx, llama_adapter_lora * shadow) {
@@ -607,29 +627,42 @@ static bool wears(llama_context * ctx, llama_adapter_lora * shadow) {
     std::vector<float> scales;
     if (shadow) { set.push_back(shadow); scales.push_back(g_shadow_scale); }
     if (getenv("WALK_LIVE_FROZEN_ON_SEQ")) {
-        if (llama_set_seq_adapters_lora(ctx, 0, &g_frozen, g_frozen ? 1 : 0, &g_frozen_scale) != 0) { return false; }
+        if (!names_hers(ctx, 0)) { return false; }
     } else if (g_frozen) { set.push_back(g_frozen); scales.push_back(g_frozen_scale); }
     return llama_set_adapters_lora(ctx, set.data(), set.size(), scales.data()) == 0;
 }
 
-// a gene that says something: a fresh one's B is zero, so its scale and its loss would show in nothing
-static void write_spoken(llama_model * model, const std::string & path, const std::vector<std::string> & targets, uint32_t seed) {
-    GGML_ASSERT(common_lora_write_fresh(model, path, 8, 16, targets, seed));
-    llama_adapter_lora * adapter = llama_adapter_lora_init(model, path.c_str());
+// `from` moved by up to `by` in every B, saved at `path`: what a gene is some lessons on
+static void write_moved(llama_model * model, const std::string & from, const std::string & path, float by, uint32_t seed) {
+    llama_adapter_lora * adapter = llama_adapter_lora_init(model, from.c_str());
     GGML_ASSERT(adapter != nullptr);
     std::map<std::string, ggml_tensor *> sorted;
     for (const auto & [name, w] : adapter->ab_map) { sorted[name] = w.b; }
     uint32_t lcg = seed;
     for (const auto & [name, b] : sorted) {
         std::vector<float> values(ggml_nelements(b));
+        ggml_backend_tensor_get(b, values.data(), 0, ggml_nbytes(b));
         for (float & v : values) {
             lcg = lcg * 1664525u + 1013904223u;
-            v = ((float) (lcg >> 16) / 65536.0f - 0.5f) * 0.5f;
+            v += ((float) (lcg >> 16) / 65536.0f - 0.5f) * 2.0f * by;
         }
         ggml_backend_tensor_set(b, values.data(), 0, ggml_nbytes(b));
     }
     GGML_ASSERT(llama_adapter_lora_save(adapter, path.c_str()) == 0);
     llama_adapter_lora_free(adapter);
+}
+
+// a gene that says something: a fresh one's B is zero, so its scale and its loss would show in nothing
+static void write_spoken(llama_model * model, const std::string & path, const std::vector<std::string> & targets, uint32_t seed) {
+    GGML_ASSERT(common_lora_write_fresh(model, path, 8, 16, targets, seed));
+    write_moved(model, path, path, 0.25f, seed);
+}
+
+// how far `a` is from `ref`, of its length
+static double apart_of(const std::vector<float> & a, const std::vector<float> & ref) {
+    double off = 0.0, all = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) { off += std::pow((double) a[i] - ref[i], 2); all += std::pow((double) ref[i], 2); }
+    return std::sqrt(off/all);
 }
 
 static std::vector<float> step_delta(const common_params & params, llama_model * model, const std::string & init,
@@ -652,6 +685,7 @@ static std::vector<float> step_delta(const common_params & params, llama_model *
     lopt.get_opt_pars    = sgd_pars;
     lopt.optimizer_type  = GGML_OPT_OPTIMIZER_TYPE_SGD;
     lopt.adapter         = adapter;
+    lopt.replaces        = g_parent;
     lopt.walk_exact      = exact;
     lopt.walk_horizon    = g_walk_horizon;
     lopt.recompute       = g_recompute;
@@ -1969,6 +2003,12 @@ int main(int argc, char ** argv) {
         g_frozen = llama_adapter_lora_init(model, frozen.c_str());
         GGML_ASSERT(g_frozen != nullptr);
         std::remove(frozen.c_str());
+        if (getenv("WALK_LIVE_PARENT")) {
+            GGML_ASSERT(getenv("WALK_LIVE_FROZEN_ON_SEQ") && "her own sequence names the parent");
+            g_parent = llama_adapter_lora_init(model, init.c_str()); // as served; the file is then the shadow's start
+            GGML_ASSERT(g_parent != nullptr);
+            write_moved(model, init, init, 0.05f, 44);
+        }
     }
 
     // Fixture provisioning for the real server protocol tests, using the same adapter owner.
@@ -2286,10 +2326,9 @@ int main(int argc, char ** argv) {
             g_frozen = nullptr;
             const auto lost = step_delta(params, model, init, tokens, reply, WINDOW, true);
             g_frozen = kept;
-            double off = 0.0, all = 0.0;
-            for (size_t i = 0; i < lost.size(); ++i) { off += std::pow((double) lost[i] - want_f32[i], 2); all += std::pow((double) want_f32[i], 2); }
-            printf("  a frozen gene at %.2f, the shadow at %.2f: her step without the gene is %.3e of the step apart\n", g_frozen_scale, g_shadow_scale, std::sqrt(off/all));
-            if (std::sqrt(off/all) < 1e-2) { // the walk is held to WALK_LIVE_CLOSE, a hundredth of it or less
+            const double apart = apart_of(lost, want_f32);
+            printf("  a frozen gene at %.2f, the shadow at %.2f: her step without the gene is %.3e of the step apart\n", g_frozen_scale, g_shadow_scale, apart);
+            if (apart < 1e-2) { // the walk is held to WALK_LIVE_CLOSE, a hundredth of it or less
                 fprintf(stderr, "FAILED: the frozen gene changes too little of the step to show its loss\n");
                 ++failures;
             }
@@ -2395,6 +2434,54 @@ int main(int argc, char ** argv) {
         };
         const llama_token * neighbour = tokens.data() + WINDOW + 1; // other text, beyond her window
 
+        // The step she must take when the shadow stands in for its parent, found without telling the engine so: her prefix
+        // is decoded under one set, her sequence is then told another, and every row left is labelled, so her reply is one
+        // graph and nothing of the prefix is decoded again before its step.
+        std::vector<float> want_parent;
+        if (g_parent) {
+            using set = std::vector<std::pair<llama_adapter_lora *, float>>;
+            const set both = { { g_frozen, g_frozen_scale }, { g_parent, g_shadow_scale } }, alone = { { g_frozen, g_frozen_scale } };
+            const auto step_over = [&](const set & prefix, const set & beside) {
+                llama_adapter_lora * shadow = llama_adapter_lora_init(model, init.c_str());
+                const std::vector<float> start = adapter_params(shadow);
+                llama_context * c = two_seq_ctx();
+                const auto names = [&](const set & worn) {
+                    std::vector<llama_adapter_lora *> genes;
+                    std::vector<float> scales;
+                    for (const auto & [gene, scale] : worn) { genes.push_back(gene); scales.push_back(scale); }
+                    GGML_ASSERT(llama_set_seq_adapters_lora(c, 0, genes.data(), genes.size(), scales.data()) == 0);
+                };
+                const int32_t r1 = r0 + (int32_t) late, n = WINDOW - r1;
+                names(prefix);
+                decode_span(c, 0, tokens.data(), 0, r1);
+                names(beside);
+                GGML_ASSERT(llama_set_adapters_lora(c, &shadow, 1, &g_shadow_scale) == 0);
+                llama_opt_params o{};
+                o.param_filter   = llama_opt_param_filter_all;
+                o.get_opt_pars   = sgd_pars;
+                o.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+                o.adapter        = shadow;
+                llama_opt_init(c, model, o);
+                const std::vector<llama_token> reply_labels(tokens.begin() + r1 + 1, tokens.begin() + WINDOW + 1);
+                GGML_ASSERT(llama_opt_learn_begin(c, 0, r1, tokens.data() + r1, reply_labels.data(), n, tokens.data() + r1, n, nullptr));
+                llama_opt_learn_status status;
+                do { status = llama_opt_learn_step(c); } while (status == LLAMA_OPT_LEARN_MORE);
+                GGML_ASSERT(status == LLAMA_OPT_LEARN_DONE);
+                llama_free(c);
+                std::vector<float> step = adapter_params(shadow);
+                llama_adapter_lora_free(shadow);
+                for (size_t i = 0; i < step.size(); ++i) { step[i] -= start[i]; }
+                return step;
+            };
+            want_parent = step_over(both, alone);
+            const double twice = apart_of(step_over(both, both), want_parent), lost = apart_of(step_over(alone, alone), want_parent);
+            printf("  a shadow in its parent's place: her step with the parent worn too is %.3e of the step apart, with it lost from her prefix %.3e\n", twice, lost);
+            if (twice < 1e-2 || lost < 1e-2) {
+                fprintf(stderr, "FAILED: the parent changes too little of the step to show it twice or lost\n");
+                ++failures;
+            }
+        }
+
         // the control: her context, then her reply, decoded plainly beside the same neighbour
         llama_context * ctl = two_seq_ctx();
         GGML_ASSERT(wears(ctl, nullptr));
@@ -2471,6 +2558,7 @@ int main(int argc, char ** argv) {
         lopt.get_opt_pars   = sgd_pars;
         lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
         lopt.adapter        = adapter;
+        lopt.replaces       = g_parent;
         // a reply learning in tiles walks exactly (UNIFIED-PAGING.md, "A long reply learns in tiles")
         // a reply past one ubatch learns only through the exact walk (llama_opt_learn refuses it otherwise)
         lopt.walk_exact     = getenv("WALK_LIVE_TILES") != nullptr || getenv("WALK_LIVE_WINDOWS") != nullptr || getenv("WALK_LIVE_EXACT_ONLY") != nullptr
@@ -2837,6 +2925,7 @@ int main(int argc, char ** argv) {
                 if (back != 0) { fprintf(stderr, "FAILED: her lesson could not return between tiles: %s\n", llama_persona_status_name(back)); }
                 GGML_ASSERT(back == 0);
                 llama_persona_settle(parked);
+                genes_follow(ctx, from, parked_on);
                 ++parks;
             }
             // WALK_LIVE_STOP=K. What this catches (the M5, 2026-12-25: one lesson retold from zero after each of seven
@@ -3024,6 +3113,7 @@ int main(int argc, char ** argv) {
             llama_persona_settle(parked);
             GGML_ASSERT(llama_persona_bind(ctx, 1, beside_her) == 0);
             llama_persona_settle(beside_her);
+            genes_follow(ctx, 1, 0);
             parked_on = 0;
         }
         if (getenv("WALK_LIVE_PARK")) {
@@ -3361,7 +3451,7 @@ int main(int argc, char ** argv) {
             ++failures;
         }
         printf("  live sequence: learned=%d \"%s\"\n", (int) learned, learned ? "" : "see the log");
-        const auto & want_live = getenv("WALK_LIVE_PINNED") ? want_pinned : (streams ? want_f16 : want_f32);
+        const auto & want_live = g_parent ? want_parent : getenv("WALK_LIVE_PINNED") ? want_pinned : (streams ? want_f16 : want_f32);
         double off = 0.0, all = 0.0;
         for (size_t i = 0; i < got.size() && i < want_live.size(); ++i) { off += std::pow((double) got[i] - want_live[i], 2); all += std::pow((double) want_live[i], 2); }
         const double apart = std::sqrt(off/all);
@@ -3369,7 +3459,7 @@ int main(int argc, char ** argv) {
         // On the CPU, 2026-12-27, the two generated models: 3e-7 to 5e-7 in whole tiles and in any widths; 1e-2 and more with
         // a tile's later rows' gradient lost, which the cosine below still passes. A device's kernels differ by batch
         // width (see same_step), so the bound is the CPU's.
-        if (!widths.empty() && getenv("WALK_LIVE_CLOSE") && apart > atof(getenv("WALK_LIVE_CLOSE"))) {
+        if (getenv("WALK_LIVE_CLOSE") && apart > atof(getenv("WALK_LIVE_CLOSE"))) {
             fprintf(stderr, "FAILED: the step is %.3e apart from the walk's exact one\n", apart);
             ++failures;
         }
