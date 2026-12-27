@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_runtime.h>
+#include <cstdint>
 #include <cstring>
 #include "ggml-cuda-frame.h"
 #include "ggml-cuda.h"
@@ -117,6 +118,7 @@ struct Submission {
 
 inline bool conforms(const Submission &s, const ggml_cuda_frame_target &dst) {
     if (!s.frame || !s.tables || !s.scratch || !dst.data || !dst.width || !dst.height ||
+        reinterpret_cast<std::uintptr_t>(s.scratch) % alignof(uchar4) != 0 ||
         s.device != dst.device || !s.count || s.count > 3) return false;
     const bool packed = s.count == 1;
     const auto &a = s.across[0];

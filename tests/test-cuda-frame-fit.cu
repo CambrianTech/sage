@@ -48,6 +48,9 @@ int main() {
     --s.scratch_bytes;
     REQUIRE(!queue(&dst,&s));
     ++s.scratch_bytes;
+    s.scratch = reinterpret_cast<uchar4 *>(reinterpret_cast<unsigned char *>(scratch) + 1);
+    REQUIRE(!conforms(s,dst));
+    s.scratch = scratch;
     ++s.device;
     REQUIRE(!queue(&dst,&s));
     --s.device;
