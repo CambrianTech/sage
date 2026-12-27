@@ -2618,6 +2618,11 @@ extern "C" {
     // Continuum (MIND-PARTS.md 8c): the same walk over a lesson's planned windows instead of equal tiles: `ends` are the
     // reply rows, ascending, where each window ends (the last = the reply's n). Exact whatever the windows.
     LLAMA_API bool llama_opt_learn_windows(struct llama_context * ctx, const uint32_t * ends, uint32_t n_ends);
+    // The most rows a reverse unit trains from the next one on (a tile is the most in any case): what one took is known
+    // when it ends, so its owner sizes the next by it. The reverse trains last row first, so a tile's tail is one unit and
+    // the rest the next: the step is exact whatever the widths, and the tiles, their checkpoints and the walk's host
+    // memory are as planned. false: no tiled walk is open, or zero rows.
+    LLAMA_API bool llama_opt_learn_widest(struct llama_context * ctx, uint32_t rows);
     // What the last tiled step did: the rows it decoded (a span tile, a forward tile, the rows its train decodes) and
     // the rows it trained. The lane's measure of one unit's work, and the proof no unit does more than its tile.
     struct llama_opt_learn_unit { uint32_t decoded; uint32_t trained; };

@@ -23,7 +23,7 @@
 namespace {
 
 constexpr uint32_t KEPT_MAGIC  = 0x54504b57; // "WKPT"
-constexpr uint32_t KEPT_FORMAT = 1;
+constexpr uint32_t KEPT_FORMAT = 2; // 2: a tile may be trained in part
 
 struct kept_header {
     uint32_t magic;
@@ -34,7 +34,7 @@ struct kept_header {
     uint32_t base;         // the accumulator's run base
     uint32_t state_ready;  // a recurrent-state gradient is carried across the frontier
     int32_t  period_index; // the optimizer's place in its period
-    uint32_t reserved;
+    uint32_t cut;          // and this many rows of the tile before them, from its end
     uint64_t acc_bytes;    // 0: the run's reverse had not begun (earlier runs' gradient only)
     uint64_t grad_bytes;
     uint64_t result_bytes;
@@ -85,7 +85,7 @@ static uint64_t kept_shape(const llama_context::opt_tiles & t, llama_pos prefix,
 
 // The frontier an open walk stands at between two units: the run, and how far down its reverse has come. A run whose
 // forward is still going (or not begun) has no reverse tile done: its frontier is its end, with no accumulator.
-static bool kept_frontier(const llama_context::opt_tiles & t, size_t & run, size_t & chunk, bool & acc) {
+static bool kept_frontier(const llama_context::opt_tiles & t, size_t & run, size_t & chunk, uint32_t & cut, bool & acc) {
     if (t.run >= t.walk.plan.runs.size()) {
         return false;
     }
@@ -93,7 +93,8 @@ static bool kept_frontier(const llama_context::opt_tiles & t, size_t & run, size
     const bool reversing = t.reverse && !t.before;
     run   = t.run;
     chunk = reversing ? t.chunk : r.j1;
-    acc   = reversing && t.chunk < r.j1;
+    cut   = reversing ? t.cut : 0;
+    acc   = reversing && (t.chunk < r.j1 || t.cut > 0);
     return t.run > 0 || acc; // something was trained: an earlier run whole, or a tile of this one
 }
 
@@ -116,9 +117,10 @@ llama_opt_learn_keeps llama_context::opt_learn_keepable(size_t * bytes) {
         return LLAMA_OPT_LEARN_KEEP_STANDS; // no tile trained since it was resumed: what its owner holds is the walk
     }
     size_t run = 0, chunk = 0;
+    uint32_t cut = 0;
     bool acc = false;
     const size_t grad = ggml_opt_period_size(opt_ctx);
-    if (!kept_frontier(t, run, chunk, acc) || grad == 0) {
+    if (!kept_frontier(t, run, chunk, cut, acc) || grad == 0) {
         return LLAMA_OPT_LEARN_KEEP_NOTHING;
     }
     if (bytes != nullptr) {
@@ -136,14 +138,16 @@ bool llama_context::opt_learn_keep(void * dst, size_t size) {
     const auto & s = *opt_reply;
     const auto & t = *s.tiles;
     size_t run = 0, chunk = 0;
+    uint32_t cut = 0;
     bool acc = false;
-    kept_frontier(t, run, chunk, acc);
+    kept_frontier(t, run, chunk, cut, acc);
     kept_header head{};
     head.magic        = KEPT_MAGIC;
     head.format       = KEPT_FORMAT;
     head.shape        = kept_shape(t, s.prefix, s.n_train, opt_walk_horizon);
     head.run          = run;
     head.chunk        = chunk;
+    head.cut          = cut;
     head.base         = t.walk.acc.run_base();
     head.state_ready  = acc && t.walk.acc.state_ready;
     head.acc_bytes    = acc ? t.walk.acc.kept_bytes() : 0;
@@ -199,9 +203,10 @@ bool llama_context::opt_learn_resume(const void * src, size_t size) {
     }
     const llama_walk_run & run = runs[head.run];
     const bool acc = head.acc_bytes != 0;
-    if (acc ? (head.chunk <= run.j0 || head.chunk >= run.j1 || head.acc_bytes != t.walk.acc.kept_bytes())
-            : (head.chunk != run.j1 || head.run == 0)) {
-        return refuse("the kept walk's frontier is not a tile boundary of its run");
+    const bool in_run = head.chunk > run.j0 && head.chunk <= run.j1 && head.cut < t.walk.plan.chunks[head.chunk - 1].n;
+    if (acc ? (!in_run || (head.chunk == run.j1 && head.cut == 0) || head.acc_bytes != t.walk.acc.kept_bytes())
+            : (head.chunk != run.j1 || head.cut != 0 || head.run == 0)) {
+        return refuse("the kept walk's frontier is not in its run");
     }
     const auto * at = static_cast<const uint8_t *>(src) + sizeof(head);
     const uint8_t * kept_acc = at;
@@ -217,6 +222,7 @@ bool llama_context::opt_learn_resume(const void * src, size_t size) {
     t.kept.pending     = true;
     t.kept.stands      = true;
     t.kept.chunk       = head.chunk;
+    t.kept.cut         = head.cut;
     t.kept.base        = head.base;
     t.kept.state_ready = head.state_ready != 0;
     t.kept.acc.assign(kept_acc, kept_acc + head.acc_bytes);
@@ -232,6 +238,7 @@ bool llama_context::opt_tiles_adopt(opt_tiles & t, uint32_t run_base) {
         return true;
     }
     t.kept.pending = false;
+    t.cut = t.kept.cut;
     bool ok = true;
     if (!t.kept.acc.empty()) {
         ok = t.kept.base == run_base && t.walk.acc.adopt(t.kept.acc.data(), t.kept.acc.size(), run_base, t.kept.state_ready);
