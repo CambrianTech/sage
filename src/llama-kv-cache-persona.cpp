@@ -131,6 +131,9 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
         return llama_persona_move::transposed_v;
     }
     auto & kv = llama_kv_part_of(out, persona_part);
+    if (kv.storage.borrow.revoked) {
+        return llama_persona_move::lent; // llama-kv-cache-fork.cpp: a revoked storage is only freed, never saved into
+    }
     if (kv.layout != persona_layout()) {
         return llama_persona_move::layout_mismatch;
     }

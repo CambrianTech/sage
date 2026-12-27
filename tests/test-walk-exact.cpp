@@ -2674,6 +2674,8 @@ int main(int argc, char ** argv) {
                         ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
                         ok = ok && llama_persona_bind(sib, 1, away) == 0 && seq_state(sib, 1) == longer && attn->persona_borrowed_pages(1) == long_pages;
                         ok = ok && llama_persona_save(sib, 1, away) == 0;
+                        const llama_persona_move parked_wrote = (llama_persona_move) llama_persona_write_file(away, "test-walk-exact.borrower.kv", 1); // a parked borrower is no record
+                        if (parked_wrote != llama_persona_move::lent) { fprintf(stderr, "FAILED: a parked borrower was written: %s\n", llama_persona_move_name(parked_wrote)); ok = false; }
                         llama_memory_clear(mem, true);
                         ok = ok && attn->persona_borrowed_pages(0) == 0;
                         // the streams are used again from cell 0: the donor's rows, then others into the stream that borrowed
@@ -2681,15 +2683,24 @@ int main(int argc, char ** argv) {
                         const std::vector<uint8_t> again = seq_state(sib, donor);
                         decode_span(sib, 0, tokens.data() + 100, 0, 100);
                         ok = ok && seq_state(sib, donor) == again;
-                        // the parked one's rows are gone: bound again it is refused by name
+                        // the parked one's rows are gone: it is refused by name wherever it would be read on its own (a
+                        // record written before any file is made, a record read into it, a save into it) and bound again
+                        const std::string record = "test-walk-exact." + std::to_string(ggml_time_us()) + ".revoked.kv";
+                        const llama_persona_move wrote = (llama_persona_move) llama_persona_write_file(away, record.c_str(), 1);
+                        std::FILE * made = std::fopen(record.c_str(), "rb");
+                        ok = ok && wrote == llama_persona_move::lent && made == nullptr;
+                        if (made != nullptr) { std::fclose(made); std::remove(record.c_str()); }
+                        const llama_persona_move read = (llama_persona_move) llama_persona_read_file(away, record.c_str(), 1);
+                        const llama_persona_move saved = (llama_persona_move) llama_persona_save(sib, 0, away);
                         const llama_persona_move back = (llama_persona_move) llama_persona_bind(sib, 1, away);
-                        ok = ok && back == llama_persona_move::lent;
+                        ok = ok && read == llama_persona_move::lent && saved == llama_persona_move::lent && back == llama_persona_move::lent;
                         llama_persona_free(away);
                         munmap(away_memory, away_bytes);
                         printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n", said, short_pages, long_pages, rows,
                                 ok ? "the cleared borrower writes its own pages, the parked one is refused by name" : "FAILED");
                         if (!ok) {
-                            fprintf(stderr, "FAILED: a clear under borrowed pages (bound again: %s)\n", llama_persona_move_name(back));
+                            fprintf(stderr, "FAILED: a clear under borrowed pages (written: %s, read: %s, saved into: %s, bound again: %s)\n",
+                                    llama_persona_move_name(wrote), llama_persona_move_name(read), llama_persona_move_name(saved), llama_persona_move_name(back));
                             ++failures;
                         }
                         llama_free(sib);

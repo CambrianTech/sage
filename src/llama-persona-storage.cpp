@@ -217,12 +217,12 @@ llama_kv_storage::llama_kv_storage(llama_kv_storage && other) noexcept
       pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), device_views(other.device_views), by_page(other.by_page),
       n_pages(other.n_pages), let_go(std::move(other.let_go)) {
     GGML_ASSERT(other.viewer == nullptr && "a viewed storage never moves");
-    GGML_ASSERT(other.borrow.from == nullptr && other.borrowers.empty() && "a storage in a borrow never moves");
+    GGML_ASSERT(other.never_lent() && "a storage in a borrow, or revoked from one, never moves");
 }
 
 llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexcept {
     GGML_ASSERT(viewer == nullptr && other.viewer == nullptr && "a viewed storage never moves");
-    GGML_ASSERT(borrow.from == nullptr && borrowers.empty() && other.borrow.from == nullptr && other.borrowers.empty() && "a storage in a borrow never moves");
+    GGML_ASSERT(never_lent() && other.never_lent() && "a storage in a borrow, or revoked from one, never moves");
     ctxs = std::move(other.ctxs);
     bufs = std::move(other.bufs);
     k    = std::move(other.k);

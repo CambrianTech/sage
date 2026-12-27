@@ -79,6 +79,13 @@ struct llama_kv_storage {
     void release_borrow();
     // the rows she borrows are gone: she reads no page of the lender's again, and says so where she is read (`revoked`)
     void revoke_borrow();
+    // The one answer to "can this storage be read on its own": every row her cells name is in it. Not while it reads
+    // pages of another's (a record of it would lack them), and never again once those were revoked (her cells name
+    // rows no one holds): a revoked storage is only freed. Asked wherever her rows leave or enter by themselves: a
+    // record written or read, a save by copy, a load.
+    bool whole() const { return borrow.from == nullptr && !borrow.revoked; }
+    // nothing of a borrow, past or present: the only state a storage may be moved in
+    bool never_lent() const { return whole() && borrow.pages == 0 && borrowers.empty(); }
     // where page `p` of tensor `tensor` is read: its device buffer (nullptr: not reached) and its memory
     std::pair<ggml_backend_buffer_t, const char *> page_at(size_t tensor, uint32_t n, uint32_t p, const ggml_tensor * hers, size_t bytes) const {
         if (borrows(p)) {

@@ -389,8 +389,8 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     if (!b.owned) {
         return (int32_t) llama_persona_move::file_mismatch; // never saved: these blocks hold nothing of hers to write
     }
-    if (b.kv.storage.borrow.from != nullptr) {
-        return (int32_t) llama_persona_move::lent; // llama-kv-cache-fork.cpp: her rows are not all in her own storage
+    if (!b.kv.storage.whole()) {
+        return (int32_t) llama_persona_move::lent; // llama-kv-cache-fork.cpp: her rows are not all in her own storage (before any file is opened)
     }
     const std::string tmp = std::string(path) + ".tmp";
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
@@ -465,6 +465,9 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
 int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint64_t generation) {
     auto & b = persona->blocks;
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
+    if (b.kv.storage.borrow.revoked) {
+        return (int32_t) llama_persona_move::lent; // llama-kv-cache-fork.cpp: a revoked storage is only freed, never filled again
+    }
     std::FILE * f = std::fopen(path, "rb");
     if (f == nullptr) {
         return io_failed(b, LLAMA_PERSONA_IO_OPEN, errno);
