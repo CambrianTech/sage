@@ -11,6 +11,14 @@ target_compile_features(test-metal-residency-counts PRIVATE cxx_std_17)
 add_test(NAME test-metal-residency-counts COMMAND test-metal-residency-counts)
 set_tests_properties(test-metal-residency-counts PROPERTIES LABELS "main")
 
+# A donor's physical runs land at independent lesson offsets, with no writes to gaps.
+add_executable(test-persona-runs test-persona-runs.cpp ${PROJECT_SOURCE_DIR}/src/llama-persona-rows.cpp)
+target_compile_features(test-persona-runs PRIVATE cxx_std_17)
+target_include_directories(test-persona-runs PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test-persona-runs PRIVATE ggml)
+add_test(NAME test-persona-runs COMMAND test-persona-runs)
+set_tests_properties(test-persona-runs PROPERTIES LABELS "main")
+
 add_executable(test-paged-tensor test-paged-tensor.cpp)
 target_link_libraries(test-paged-tensor PRIVATE ggml)
 add_test(NAME test-paged-tensor COMMAND test-paged-tensor)

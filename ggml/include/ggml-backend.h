@@ -114,6 +114,11 @@ extern "C" {
     GGML_API bool ggml_backend_supports_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft);
     GGML_API bool ggml_backend_offload_op(ggml_backend_t backend, const struct ggml_tensor * op);
 
+    // Direct local copy only. A queue submits asynchronously. With a null queue
+    // the caller has fenced mapped buffers and requests their direct buffer copy.
+    // Neither form retries through host staging if the native operation refuses.
+    GGML_API bool ggml_backend_try_copy_local(ggml_backend_t queue, const struct ggml_tensor * src, struct ggml_tensor * dst);
+
     // asynchronous copy
     // the copy is performed after all the currently queued operations in backend_src
     // backend_dst will wait for the copy to complete before performing other operations

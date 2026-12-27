@@ -924,6 +924,17 @@ void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct 
     }
 }
 
+bool ggml_backend_try_copy_local(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    if (!src || !dst || !src->buffer || !dst->buffer || !ggml_are_same_layout(src, dst)) {
+        return false;
+    }
+    if (backend) {
+        return backend->iface.cpy_tensor_async && backend->iface.cpy_tensor_async(backend, backend, src, dst);
+    }
+    return ggml_backend_buffer_get_type(src->buffer) == ggml_backend_buffer_get_type(dst->buffer) &&
+           ggml_backend_buffer_copy_tensor(src, dst);
+}
+
 void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
     GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
 
