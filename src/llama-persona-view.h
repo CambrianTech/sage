@@ -24,6 +24,10 @@ using tensors = llama_persona_tensors;
 // more than one device).
 size_t bytes(const std::vector<ggml_tensor *> & own);
 
+// Whether `buft`'s device wraps host memory where it lies: a GPU with its own memory does not. The one place the
+// question is asked: a cache is paged, and her storage viewed, only where it says yes.
+bool wraps_host_memory(ggml_backend_buffer_type_t buft);
+
 // Whether the device of `own` wraps host memory, so her storage can be the caller's (her mapped file).
 bool viewable(const std::vector<ggml_tensor *> & own);
 
