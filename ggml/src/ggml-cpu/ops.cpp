@@ -9360,7 +9360,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         // VKQ32:  Q_TILE_SZ * DV (FP32 output accumulator)
         // V32:    KV_TILE_SZ * DV (F32 buffer for V tile)
         // K_f32:  KV_TILE_SZ * DK (F32 buffer for K tile — GEMM path)
-        float * base  = (float *) params->wdata + ith*(Q_TILE_SZ*DK + 2*Q_TILE_SZ*KV_TILE_SZ + Q_TILE_SZ*DV + KV_TILE_SZ*DV + KV_TILE_SZ*DK + CACHE_LINE_SIZE_F32);
+        // K_rows: KV_TILE_SZ * DK (the K tile's rows as F32, before they are transposed into K_f32)
+        float * base  = (float *) params->wdata + ith*(Q_TILE_SZ*DK + 2*Q_TILE_SZ*KV_TILE_SZ + Q_TILE_SZ*DV + KV_TILE_SZ*DV + 2*KV_TILE_SZ*DK + CACHE_LINE_SIZE_F32);
 
         void  * Q_q    = base;
         float * KQ     = (float *)((char *)base + Q_TILE_SZ * DK * sizeof(float));
@@ -9368,6 +9369,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         float * VKQ32  = mask32 + Q_TILE_SZ * KV_TILE_SZ;
         float * V32    = VKQ32 + Q_TILE_SZ * DV;
         float * K_f32  = V32 + KV_TILE_SZ * DV;
+        float * K_rows = K_f32 + KV_TILE_SZ * DK;
 
         memset(VKQ32, 0, Q_TILE_SZ * DV * sizeof(float));
         memset(mask32, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
@@ -9404,17 +9406,20 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
-                    for (int tk = 0; tk < kv_tile; tk++) {
-                        float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
-                        if (bias_row) {
+                    float * m = mask32 + tq * KV_TILE_SZ;
+                    ggml_cpu_fp16_to_fp32(mp_row + ic, m, kv_tile);
+                    if (bias_row) {
+                        for (int tk = 0; tk < kv_tile; tk++) {
                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
-                            m += bias_row[bins[ic + tk]];
-                        }
-                        mask32[tq * KV_TILE_SZ + tk] = slope * m;
-                        if (mask32[tq * KV_TILE_SZ + tk] != -INFINITY) {
-                            can_skip = false;
+                            m[tk] += bias_row[bins[ic + tk]];
                         }
                     }
+                    int n_masked = 0;
+                    for (int tk = 0; tk < kv_tile; tk++) {
+                        m[tk] *= slope;
+                        n_masked += m[tk] == -INFINITY;
+                    }
+                    can_skip = can_skip && n_masked == kv_tile;
                     // Pad remaining mask entries with -inf
                     for (int tk = kv_tile; tk < KV_TILE_SZ; tk++) {
                         mask32[tq * KV_TILE_SZ + tk] = -INFINITY;
@@ -9431,14 +9436,21 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             for (int tk = 0; tk < kv_tile; tk++) {
                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (kv_type == GGML_TYPE_F16) {
-                    const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
-                    for (int64_t dk = 0; dk < DK; dk++) {
-                        K_f32[dk * KV_TILE_SZ + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
-                    }
+                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)k_data, K_rows + tk * DK, DK);
                 } else {
-                    const float * k_f32_src = (const float *)k_data;
-                    for (int64_t dk = 0; dk < DK; dk++) {
-                        K_f32[dk * KV_TILE_SZ + tk] = k_f32_src[dk];
+                    memcpy(K_rows + tk * DK, k_data, DK * sizeof(float));
+                }
+            }
+            // small blocks keep the rows read and the columns written in cache
+            constexpr int64_t T = 8;
+            for (int64_t dk0 = 0; dk0 < DK; dk0 += T) {
+                const int64_t dk1 = std::min(dk0 + T, DK);
+                for (int64_t tk0 = 0; tk0 < kv_tile; tk0 += T) {
+                    const int64_t tk1 = std::min<int64_t>(tk0 + T, kv_tile);
+                    for (int64_t dk = dk0; dk < dk1; dk++) {
+                        for (int64_t tk = tk0; tk < tk1; tk++) {
+                            K_f32[dk * KV_TILE_SZ + tk] = K_rows[tk * DK + dk];
+                        }
                     }
                 }
             }

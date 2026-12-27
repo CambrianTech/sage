@@ -132,7 +132,26 @@ static void simd_gemm(
         C += GEMM_RM * N;
     }
 
-    // Tail rows: one at a time
+    // Tail rows: four together where the main kernel takes more, so their sums are not one long chain of additions
+    if constexpr (GEMM_RM > 4) {
+        for (; ii + 4 <= M; ii += 4) {
+            int64_t jj = 0;
+            for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
+                simd_gemm_ukernel<4, GEMM_RN>(C + jj, A, B + jj, K, N);
+            }
+            for (; jj + KN <= N; jj += KN) {
+                simd_gemm_ukernel<4, 1>(C + jj, A, B + jj, K, N);
+            }
+            if (jj < N) {
+                simd_gemm_ukernel_tail<4>(C + jj, A, B + jj, K, N, N - jj);
+            }
+
+            A += 4 * K;
+            C += 4 * N;
+        }
+    }
+
+    // then one at a time
     for (; ii < M; ii++) {
         int64_t jj = 0;
         for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
