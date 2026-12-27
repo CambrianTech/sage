@@ -1989,10 +1989,9 @@ int main(int argc, char ** argv) {
     // one file per run: two runs in one directory (a measurement beside an exactness check)
     // overwrote each other's adapter and failed to load it (the M5, 2026-10-11)
     const std::string init = "test-walk-exact." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".init.gguf";
-    // WALK_LIVE_ADAPTS_STATE: the adapter is in the recurrent layers too. In attention alone it can sit past every recurrent
-    // layer (the generated models), where no gradient a recurrent state carries reaches it and none lost would show.
-    std::vector<std::string> targets = { "attn_q", "attn_v" };
-    if (getenv("WALK_LIVE_ADAPTS_STATE")) { targets.push_back("attn_qkv"); }
+    // The adapter is in the recurrent layers too (attn_qkv). In attention alone it can sit past every recurrent layer, as it
+    // does in the generated models, where no gradient goes through a recurrent state and a wrong one shows in nothing.
+    const std::vector<std::string> targets = { "attn_q", "attn_v", "attn_qkv" };
     GGML_ASSERT(common_lora_write_fresh(model, init, 8, 16, targets, 42));
     if (const char * env = getenv("WALK_LIVE_FROZEN")) {
         GGML_ASSERT(sscanf(env, "%f,%f", &g_frozen_scale, &g_shadow_scale) == 2 && g_frozen_scale != 0.0f && g_shadow_scale != 0.0f);
