@@ -2697,17 +2697,36 @@ int main(int argc, char ** argv) {
                         const llama_persona_move wrote = (llama_persona_move) llama_persona_write_file(home, record.c_str(), 1);
                         const llama_persona_move read_lent = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1);
                         ok = ok && out == llama_persona_move::done && wrote == llama_persona_move::done && read_lent == llama_persona_move::lent;
+                        // What this catches: the pager ending the residency of a parked lender's pages while a bound
+                        // stream's steps read them. Her lent pages stay resident through a let-go of all of hers, the
+                        // rest go, and once nobody reads her the same call lets them go too.
+                        bool resident_at[64] = {};
+                        const int32_t home_pages = llama_persona_pages(home, 0, nullptr, nullptr);
+                        GGML_ASSERT(home_pages > 0 && home_pages <= 64);
+                        std::vector<uint64_t> page_bytes((size_t) std::max(home_pages, 0));
+                        const int32_t gone = llama_persona_set_pages_resident(home, 0, home_pages, false);
+                        llama_persona_pages(home, std::min(home_pages, 64), page_bytes.data(), resident_at);
+                        bool lent_stay = home_pages >= (int32_t) long_pages && gone >= 0;
+                        for (uint32_t p = 0; p < long_pages && lent_stay; ++p) {
+                            lent_stay = resident_at[p];
+                        }
+                        ok = ok && lent_stay;
                         ok = ok && seq_state(sib, 0) == shorter && seq_state(sib, 1) == longer;
                         ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
                         const llama_persona_move still = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1); // one sibling still reads her
                         ok = ok && still == llama_persona_move::lent && llama_memory_seq_rm(mem, 1, -1, -1);
+                        const int32_t gone_free = llama_persona_set_pages_resident(home, 0, home_pages, false); // nobody reads her now
+                        llama_persona_pages(home, std::min(home_pages, 64), page_bytes.data(), resident_at);
+                        ok = ok && gone_free >= (int32_t) long_pages && !resident_at[0];
+                        ok = ok && llama_persona_set_pages_resident(home, 0, home_pages, true) >= gone_free;
                         const llama_persona_move read_free = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1);
                         const llama_persona_move back = (llama_persona_move) llama_persona_bind(sib, donor, home);
                         ok = ok && read_free == llama_persona_move::done && back == llama_persona_move::done && seq_state(sib, donor) == parent;
                         std::remove(record.c_str());
                         printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n", said, short_pages, long_pages, rows,
-                                ok ? "her record is refused while she is read and taken once she is not" : "FAILED");
+                                ok ? "her record is refused and her lent pages stay resident while she is read; both are given once she is not" : "FAILED");
                         if (!ok) {
+                            fprintf(stderr, "FAILED: a parked lender: %d pages, %d let go while lent (lent stay resident: %d), %d let go after\n", (int) home_pages, (int) gone, (int) lent_stay, (int) gone_free);
                             fprintf(stderr, "FAILED: a parked lender (saved: %s, written: %s, read while lent: %s, with one left: %s, read after: %s, bound: %s)\n", llama_persona_move_name(out),
                                     llama_persona_move_name(wrote), llama_persona_move_name(read_lent), llama_persona_move_name(still), llama_persona_move_name(read_free), llama_persona_move_name(back));
                             ++failures;

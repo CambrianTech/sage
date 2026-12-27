@@ -486,9 +486,15 @@ int32_t llama_persona_set_pages_resident(llama_persona * persona, int32_t first,
     if (first < 0 || count < 0 || first > n || count > n - first) {
         return -3;
     }
+    // A page another stream reads where it lies (llama-kv-cache-fork.cpp) stays resident, whole: a step reads it, and a
+    // page is one unit in every storage of hers. It is not counted, so the pager reads back that it was not given.
+    int32_t lent = 0;
+    for (const llama_kv_storage * storage : parts) {
+        lent = std::max(lent, resident ? 0 : (int32_t) storage->lent_end());
+    }
     // a page counts once whichever of her storages it changed in: the indexer may hold none of a page her rows reach
     int32_t changed = 0;
-    for (int32_t p = first; p < first + count; ++p) {
+    for (int32_t p = std::max(first, lent); p < first + count; ++p) {
         uint32_t here = 0;
         for (llama_kv_storage * storage : parts) {
             here += storage->set_pages_resident((uint32_t) p, 1, resident);
