@@ -2804,14 +2804,24 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
 }
 
 // Continuum: whether a frame of the device can stand for this chunk's pixels
-static bool mtmd_takes_frame(const mtmd_context * ctx, const mtmd_image_f32_batch & batch) {
-    if (ctx->ctx_v->model.proj_type != PROJECTOR_TYPE_QWEN3VL) {
+ggml_backend_t mtmd_frame_backend(const mtmd_context * ctx) {
+    return ctx && ctx->ctx_v ? ctx->ctx_v->backends.backend : nullptr;
+}
+
+bool mtmd_describe_frame(const mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                         mtmd_frame_profile * profile) {
+    if (!profile || !ctx || !ctx->ctx_v || !chunk || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+        !chunk->tokens_image || ctx->ctx_v->model.proj_type != PROJECTOR_TYPE_QWEN3VL) {
         return false;
     }
-    const auto & first = batch.entries.front();
-    return std::all_of(batch.entries.begin(), batch.entries.end(), [&](const auto & entry) {
-        return entry.is_placeholder() && entry.nx() > 0 && entry.ny() > 0 && entry.nx() == first.nx() && entry.ny() == first.ny();
-    });
+    const auto & batch = chunk->tokens_image->batch_f32;
+    // A frame writer supplies one planar input. A temporal batch cannot
+    // silently consume one lease and discard the others.
+    if (batch.is_audio || batch.entries.size() != 1) {
+        return false;
+    }
+    const auto & input = batch.entries.front();
+    return input.is_placeholder() && ctx->ctx_v->frame_profile(input.nx(), input.ny(), *profile);
 }
 
 enum mtmd_rows_status mtmd_encode_rows(mtmd_context * ctx, const mtmd_input_chunk * chunk, const mtmd_frame * frame,
@@ -2824,7 +2834,8 @@ enum mtmd_rows_status mtmd_encode_rows(mtmd_context * ctx, const mtmd_input_chun
     if (batch.is_audio || batch.entries.empty() || (!frame && image.is_placeholder())) {
         return MTMD_ROWS_NO_IMAGE;
     }
-    if (frame && !mtmd_takes_frame(ctx, batch)) {
+    mtmd_frame_profile profile{};
+    if (frame && !mtmd_describe_frame(ctx, chunk, &profile)) {
         return MTMD_ROWS_NO_FRAME;
     }
     const ggml_tensor * out = llama_device_rows_tensor(rows);

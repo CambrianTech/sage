@@ -282,6 +282,11 @@ enum common_chat_continuation {
     COMMON_CHAT_CONTINUATION_CONTENT,
 };
 
+// Indices refer to the exact ordered messages supplied to this render.
+struct common_chat_occurrence {
+    uint32_t message;
+};
+
 struct common_chat_templates_inputs {
     std::vector<common_chat_msg>          messages;
     std::string                           grammar;
@@ -304,6 +309,7 @@ struct common_chat_templates_inputs {
     bool                                  add_bos = false;
     bool                                  add_eos = false;
     bool                                  force_pure_content = false;
+    std::vector<common_chat_occurrence>   occurrences;
 };
 
 // marks of common_chat_prompt_part, bit 0 is the same as jinja::MARK_INPUT

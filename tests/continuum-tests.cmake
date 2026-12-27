@@ -85,6 +85,12 @@ llama_build_and_test(test-grad-leaf.cpp)
 # ggml-opt with per-step graphs (the llama training path) starts each optimizer period from zero accumulators
 llama_build_and_test(test-opt-dynamic-accum.cpp)
 llama_build_and_test(test-sched-measure.cpp)
+# The CUDA frame test requires a real device. Build explicitly on GPU nodes.
+if (GGML_CUDA AND TARGET ggml-cuda)
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(test-cuda-frame-target EXCLUDE_FROM_ALL test-cuda-frame-target.cpp)
+    target_link_libraries(test-cuda-frame-target PRIVATE ggml-cuda ggml-base CUDA::cudart)
+endif()
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-walk-plan.cpp)
     llama_build_and_test(test-walk-recurrent.cpp)
@@ -244,3 +250,11 @@ add_executable(test-moe-residency test-moe-residency.cpp)
 target_compile_features(test-moe-residency PRIVATE cxx_std_17)
 target_include_directories(test-moe-residency PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-moe-residency COMMAND test-moe-residency)
+
+# Only the fence is a test double. No model or GPU needed.
+add_executable(test-frame-permit test-frame-permit.cpp ${PROJECT_SOURCE_DIR}/tools/mtmd/mtmd-frame.cpp)
+target_compile_features(test-frame-permit PRIVATE cxx_std_17)
+target_include_directories(test-frame-permit PRIVATE
+    ${PROJECT_SOURCE_DIR}/tools/mtmd ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(test-frame-permit PRIVATE Threads::Threads)
+add_test(NAME test-frame-permit COMMAND test-frame-permit)
