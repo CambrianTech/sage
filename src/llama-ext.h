@@ -116,6 +116,11 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// Continuum: the nodes of the largest learning graph the last learning measure built (llama_opt_measure_*, _learn_cost,
+// _in_place_cost), 0 before any. What a measure built, said exactly: the bytes it reports can be equal for two graphs
+// (an allocator fits one's extra tensors into the other's holes; Metal, 2026-12-27), its nodes never are.
+LLAMA_API size_t llama_opt_measured_nodes(const struct llama_context * ctx);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

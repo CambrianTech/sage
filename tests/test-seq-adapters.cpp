@@ -28,6 +28,7 @@
 #include "continuum-fresh-adapter.h"
 #include "../src/llama-ext.h" // llama_get_memory_breakdown: the compute buffers each arm holds
 
+#include <cstring>
 #include <algorithm>
 #include <chrono>
 #include <cfloat>
@@ -83,6 +84,10 @@ struct arm_result {
     bool others_decode  = false; // a parked sequence's freed gene refuses only her
     bool renamed_decodes = false;
     bool measures_named  = false; // learning measured while a sequence names a set: its graphs are built from reserved ubatches
+    bool measures_her_set = false;        // a lesson is measured under its own sequence's set, never sequence 0's
+    bool measure_refuses_outside = false; // a measure naming a sequence outside the context is refused
+    bool refused_twice_shadow = false;    // a labelled row whose sequence names the shadow in its own set
+    bool shadow_worn_decodes  = false;    // the same row unlabelled: the shadow worn as any gene
     size_t compute_bytes = 0; // the compute buffers the context holds after its steps
     int32_t reused[PHASES] = {}; // graphs reused in each phase after its first step
 };
@@ -236,16 +241,57 @@ static arm_result run_arm(const common_params & params, llama_model * model, con
         float scale = 1.0f;
         GGML_ASSERT(llama_set_adapters_lora(ctx, &a, 1, &scale) == 0);
         llama_opt_params lopt{};
-        lopt.param_filter = llama_opt_param_filter_all;
+        // every tensor of the shadow but its experts': MUL_MAT_ID has no backward to an expert's adapter, so on a MoE a
+        // shadow that trains them is refused by the measure (the tiny generated MoE, 2026-12-27: this case never measured)
+        lopt.param_filter = [](const ggml_tensor * tensor, void *) { return std::strstr(tensor->name, "_exps") == nullptr; };
         lopt.get_opt_pars = ggml_opt_get_default_optimizer_params;
         lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
         lopt.adapter = a;
         size_t rows = 0;
-        r.measures_named = llama_opt_measure_shadow_graph(ctx, lopt, 8, 8, [](const llama_adapter_lora *, const char *, const char *,
+        r.measures_named = llama_opt_measure_shadow_graph(ctx, lopt, 0, 8, 8, [](const llama_adapter_lora *, const char *, const char *,
                 const char *, size_t, bool, void * data) { ++*static_cast<size_t *>(data); }, &rows) && rows > 0;
         if (!r.measures_named) {
             printf("seq-adapters:   the measure refused: %s\n", llama_opt_failure(ctx));
         }
+        // a lesson is measured under ITS sequence's set (Codex, 2026-12-27: every measure built its graph on sequence 0,
+        // so a lesson on another sequence was priced under sequence 0's genes and never under her own frozen ones).
+        // Sequence 0 wears a frozen gene, the lesson's sequence the base: her graph is the smaller; once her sequence
+        // wears the same gene, the same graph. By the graph's nodes, never the bytes it reports: an allocator fits a
+        // gene's tensors into holes, so the bytes of the two graphs were equal on Metal and, at 8 rows, on the CPU, and
+        // at 256 rows on the CPU the base measured 2,272 bytes MORE than the gene (2026-12-27).
+        const llama_seq_id lesson = N_MINDS - 1;
+        const auto needs = [&](llama_seq_id seq) {
+            size_t rows_said = 0;
+            const bool ok = llama_opt_measure_shadow_graph(ctx, lopt, seq, 8, 8, [](const llama_adapter_lora *, const char *, const char *,
+                    const char *, size_t, bool, void * data) { ++*static_cast<size_t *>(data); }, &rows_said);
+            return ok && rows_said > 0 ? llama_opt_measured_nodes(ctx) : (size_t) 0;
+        };
+        seq_set(0, { { b, 0.75f } });
+        seq_set(lesson, {});
+        const size_t frozen = needs(0), bare = needs(lesson);
+        seq_set(lesson, { { b, 0.75f } });
+        const size_t hers = needs(lesson);
+        r.measures_her_set = bare > 0 && bare < frozen && hers == frozen;
+        r.measure_refuses_outside = needs(N_MINDS) == 0;
+        printf("seq-adapters:   a lesson's graph: %zu nodes on the base, %zu under a frozen gene on sequence 0, %zu under the same gene on her own sequence %d\n",
+               bare, frozen, hers, (int) lesson);
+        // the shadow is the context's, on labelled rows over whatever set they wear: a labelled row whose sequence names
+        // it too would carry it twice. Refused; the same row unlabelled, wearing it as any gene, decodes
+        GGML_ASSERT(llama_opt_init(ctx, model, lopt));
+        seq_set(lesson, { { a, 1.0f } });
+        llama_memory_seq_rm(llama_get_memory(ctx), lesson, -1, -1);
+        llama_batch labelled = llama_opt_batch_init(1);
+        labelled.n_tokens     = 1;
+        labelled.token[0]     = tokens[0];
+        labelled.pos[0]       = 0;
+        labelled.n_seq_id[0]  = 1;
+        labelled.seq_id[0][0] = lesson;
+        labelled.logits[0]    = true;
+        labelled.label[0]     = tokens[1];
+        r.refused_twice_shadow = llama_decode(ctx, labelled) != 0;
+        labelled.label[0]     = -1;
+        r.shadow_worn_decodes = llama_decode(ctx, labelled) == 0;
+        llama_batch_free(labelled);
     }
     llama_batch_ext_free(batch);
     llama_free(ctx);
@@ -336,6 +382,12 @@ int main(int argc, char ** argv) {
         ok = ok && batch.others_decode && batch.renamed_decodes;
         printf("seq-adapters:   learning measured while a sequence names a set: %s\n", batch.measures_named ? "measured" : "NOT MEASURED  <-- FAILED");
         ok = ok && batch.measures_named;
+        printf("seq-adapters:   a lesson measured under her own sequence's set: %s; a sequence outside the context: %s\n",
+               batch.measures_her_set ? "hers" : "NOT HERS  <-- FAILED", batch.measure_refuses_outside ? "refused" : "MEASURED  <-- FAILED");
+        ok = ok && batch.measures_her_set && batch.measure_refuses_outside;
+        printf("seq-adapters:   a labelled row whose sequence names the shadow in its own set is %s; unlabelled it %s\n",
+               batch.refused_twice_shadow ? "refused" : "DECODED  <-- FAILED", batch.shadow_worn_decodes ? "decodes" : "is REFUSED  <-- FAILED");
+        ok = ok && batch.refused_twice_shadow && batch.shadow_worn_decodes;
         printf("seq-adapters:   compute buffers: batch %.2f MiB, upstream's batch with no adapter %.2f MiB, one mind at a time under the context's set %.2f MiB\n",
                batch.compute_bytes / 1048576.0, shape.compute_bytes / 1048576.0, ref.compute_bytes / 1048576.0);
     }

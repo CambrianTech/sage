@@ -98,7 +98,9 @@ struct llama_adapter_seq_sets {
     // why a batch cannot be decoded, or nullptr: a named set whose adapter is no longer that load on `model`, or a
     // token shared by sequences that wear different sets (each set needs its own evaluation of the token, so the
     // caller submits it once per set)
-    const char * refuses(const llama_batch_ext & batch, const llama_adapter_set & context_set, const llama_model & model) const;
+    // `shadow`: the context's training shadow while the context's set applies it, else null. It is added to labelled
+    // rows whatever set they wear, so a labelled row whose sequence also names it would carry it twice
+    const char * refuses(const llama_batch_ext & batch, const llama_adapter_set & context_set, const llama_model & model, const llama_adapter_lora * shadow) const;
 };
 
 // the context's set as a value, without the training shadow
