@@ -60,14 +60,22 @@ size_t bytes(const std::vector<ggml_tensor *> & own) {
     return p.one_device && p.dev != nullptr ? p.bytes : 0;
 }
 
-bool viewable(const std::vector<ggml_tensor *> & own) {
-    const placement p = lay_out(own, no_placement);
-    if (!p.one_device || p.dev == nullptr) {
+bool wraps_host_memory(ggml_backend_buffer_type_t buft) {
+    const ggml_backend_dev_t dev = device_of(buft);
+    if (dev == nullptr) {
         return false;
     }
     ggml_backend_dev_props props;
-    ggml_backend_dev_get_props(p.dev, &props);
+    ggml_backend_dev_get_props(dev, &props);
     return props.caps.buffer_from_host_ptr;
+}
+
+bool viewable(const std::vector<ggml_tensor *> & own) {
+    if (!lay_out(own, no_placement).one_device) {
+        return false;
+    }
+    const auto first = std::find_if(own.begin(), own.end(), [](const ggml_tensor * t) { return t != nullptr; });
+    return first != own.end() && wraps_host_memory(ggml_backend_buffer_get_type((*first)->buffer));
 }
 
 llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, viewing how, tensors & out) {
