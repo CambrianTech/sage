@@ -88,6 +88,12 @@ struct arm_result {
     bool measure_refuses_outside = false; // a measure naming a sequence outside the context is refused
     bool refused_twice_shadow = false;    // a labelled row whose sequence names the shadow in its own set
     bool shadow_worn_decodes  = false;    // the same row unlabelled: the shadow worn as any gene
+    bool replaces_itself_refused = false; // llama_opt_params::replaces naming the shadow
+    bool replaced_measures_bare  = false; // labelled rows of a set that is only the replaced gene build the base's graph
+    bool replaced_unnamed_refused = false;// a labelled row whose sequence names no set
+    bool replaced_absent_refused  = false;// ... names a set without the replaced gene
+    bool replaced_scale_refused   = false;// ... wears the replaced gene at another scale than the shadow's
+    bool replaced_decodes         = false;// ... wears it at the shadow's scale
     size_t compute_bytes = 0; // the compute buffers the context holds after its steps
     int32_t reused[PHASES] = {}; // graphs reused in each phase after its first step
 };
@@ -291,6 +297,35 @@ static arm_result run_arm(const common_params & params, llama_model * model, con
         r.refused_twice_shadow = llama_decode(ctx, labelled) != 0;
         labelled.label[0]     = -1;
         r.shadow_worn_decodes = llama_decode(ctx, labelled) == 0;
+        // THE SHADOW IN ITS PARENT'S PLACE (llama_opt_params::replaces): the lesson's sequence names the gene the
+        // shadow is a moved copy of, and on labelled rows the shadow stands in for it. What these catch: a labelled row
+        // that would carry the gene and the shadow both, or the shadow at a scale she does not serve the gene at.
+        llama_opt_params moved = lopt;
+        moved.replaces = a;
+        r.replaces_itself_refused = !llama_opt_measure_shadow_graph(ctx, moved, lesson, 8, 8, [](const llama_adapter_lora *, const char *,
+                const char *, const char *, size_t, bool, void *) {}, &rows);
+        moved.replaces = b;
+        // every row of a measured lesson graph is labelled: her set is the replaced gene alone, so they wear the base
+        seq_set(lesson, { { b, 1.0f } });
+        const bool measured = llama_opt_measure_shadow_graph(ctx, moved, lesson, 8, 8, [](const llama_adapter_lora *, const char *,
+                const char *, const char *, size_t, bool, void *) {}, &rows);
+        const size_t replaced = measured ? llama_opt_measured_nodes(ctx) : 0;
+        r.replaced_measures_bare = replaced == bare;
+        printf("seq-adapters:   a lesson's graph with the shadow in its parent's place: %zu nodes (the base's: %zu)\n", replaced, bare);
+        GGML_ASSERT(llama_opt_init(ctx, model, moved));
+        labelled.label[0] = tokens[1];
+        const auto learns = [&]() {
+            llama_memory_seq_rm(llama_get_memory(ctx), lesson, -1, -1);
+            return llama_decode(ctx, labelled) == 0;
+        };
+        llama_clear_seq_adapters_lora(ctx, lesson);
+        r.replaced_unnamed_refused = !learns();
+        seq_set(lesson, {});
+        r.replaced_absent_refused = !learns();
+        seq_set(lesson, { { b, 0.75f } });
+        r.replaced_scale_refused = !learns();
+        seq_set(lesson, { { b, 1.0f } });
+        r.replaced_decodes = learns();
         llama_batch_free(labelled);
     }
     llama_batch_ext_free(batch);
@@ -388,6 +423,12 @@ int main(int argc, char ** argv) {
         printf("seq-adapters:   a labelled row whose sequence names the shadow in its own set is %s; unlabelled it %s\n",
                batch.refused_twice_shadow ? "refused" : "DECODED  <-- FAILED", batch.shadow_worn_decodes ? "decodes" : "is REFUSED  <-- FAILED");
         ok = ok && batch.refused_twice_shadow && batch.shadow_worn_decodes;
+        printf("seq-adapters:   the shadow in its parent's place: naming itself %s, measured as %s; a labelled row with no set %s, a set without the parent %s, the parent at another scale %s, at the shadow's %s\n",
+               batch.replaces_itself_refused ? "refused" : "ACCEPTED  <-- FAILED", batch.replaced_measures_bare ? "the base's graph" : "ANOTHER GRAPH  <-- FAILED",
+               batch.replaced_unnamed_refused ? "refused" : "DECODED  <-- FAILED", batch.replaced_absent_refused ? "refused" : "DECODED  <-- FAILED",
+               batch.replaced_scale_refused ? "refused" : "DECODED  <-- FAILED", batch.replaced_decodes ? "decodes" : "is REFUSED  <-- FAILED");
+        ok = ok && batch.replaces_itself_refused && batch.replaced_measures_bare && batch.replaced_unnamed_refused && batch.replaced_absent_refused
+            && batch.replaced_scale_refused && batch.replaced_decodes;
         printf("seq-adapters:   compute buffers: batch %.2f MiB, upstream's batch with no adapter %.2f MiB, one mind at a time under the context's set %.2f MiB\n",
                batch.compute_bytes / 1048576.0, shape.compute_bytes / 1048576.0, ref.compute_bytes / 1048576.0);
     }
