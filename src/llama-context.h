@@ -343,8 +343,9 @@ struct llama_context {
     size_t opt_graph_bytes() const;
     void opt_visit_memory(llama_opt_memory_callback callback, void * user_data) const;
     enum class opt_measure_phase { accumulation_and_commit, whole_reply_commit, tile, in_place_step };
-    bool opt_measure_memory(llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, ggml_backend_sched_t held = nullptr, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
-    bool opt_measure_shadow(llama_opt_params params, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
+    bool opt_measure_memory(llama_seq_id seq, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, ggml_backend_sched_t held = nullptr, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
+    size_t opt_measured_graph_nodes() const { return opt_measured_nodes; } // the largest learning graph the last measure built
+    bool opt_measure_shadow(llama_opt_params params, llama_seq_id seq, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
     ggml_opt_params opt_params_for(llama_opt_params params);
     int64_t opt_shadow_steps(const llama_adapter_lora * shadow) const;
 
@@ -742,6 +743,7 @@ private:
     uint32_t opt_n_ctx_train = 0;
     bool     opt_walk_exact   = false; // llama_opt_params::walk_exact
     uint32_t opt_walk_horizon_req = 0; // llama_opt_params::walk_horizon, as requested
+    size_t   opt_measured_nodes = 0;   // the largest learning graph the last measure built (llama-context-opt-measure.cpp)
     uint32_t opt_walk_horizon = 0;     // this window's: starts at the request, shrinks to fit the device
 
     // the adapter being trained (llama_opt_params::adapter): applied to labelled rows only

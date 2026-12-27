@@ -41,10 +41,16 @@ static std::vector<priced_step> walk_steps(const llama_walk_plan & plan, bool re
 }
 
 // A measured graph is built from a reserved ubatch, whose rows carry no sequence (ubatch_reserve leaves seq_id null).
-// The graph reads each row's sequence (its adapter set, its memory), so every row is sequence 0, its logits asked for
-// where the live step it prices asks for them (the M5, 2026-11-29: the serving graph beside a retained learning graph left them
-// null, and a stream naming her genes made the adapter grouping read seq_id[i][0] through null, SIGSEGV).
-static void one_sequence(llama_ubatch & ubatch, uint32_t rows, bool logits) {
+// The graph reads each row's sequence (its adapter set, its memory), so every row is the sequence the lesson runs on,
+// its logits asked for where the live step it prices asks for them (the M5, 2026-11-29: the serving graph beside a
+// retained learning graph left them null, and a stream naming her genes made the adapter grouping read seq_id[i][0]
+// through null, SIGSEGV). Sequence 0 for every lesson priced the graph under sequence 0's adapter set: a lesson on
+// another sequence that names her frozen genes trains a graph with their deltas, which no measure had built.
+static void one_sequence(llama_ubatch & ubatch, uint32_t rows, bool logits, llama_seq_id seq) {
+    // the reserved ubatch's one unique sequence is 0 (ubatch_reserve): rename it, with its index
+    ubatch.seq_idx[ubatch.seq_id_unq[0]] = -1;
+    ubatch.seq_id_unq[0] = seq;
+    ubatch.seq_idx[seq] = 0;
     for (uint32_t i = 0; i < rows; ++i) {
         ubatch.output[i] = logits;
         ubatch.n_seq_id[i] = 1;
@@ -52,9 +58,13 @@ static void one_sequence(llama_ubatch & ubatch, uint32_t rows, bool logits) {
     }
 }
 
-bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void * user_data, opt_measure_phase phases, ggml_backend_sched_t held, uint32_t reply_rows, uint32_t lesson_rows, uint32_t tile_rows) {
+bool llama_context::opt_measure_memory(llama_seq_id seq, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phases, ggml_backend_sched_t held, uint32_t reply_rows, uint32_t lesson_rows, uint32_t tile_rows) {
     if (!callback || !opt_shadow || opt_reply || !memory) {
         opt_failure = "learning preflight requires a selected shadow and an idle learning boundary";
+        return false;
+    }
+    if (seq < 0 || (uint32_t) seq >= cparams.n_seq_max) {
+        opt_failure = "learning preflight names a sequence outside the context";
         return false;
     }
     if (reply_rows > cparams.n_ctx_seq || lesson_rows > cparams.n_ctx_seq) {
@@ -67,6 +77,7 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         return false;
     }
     synchronize();
+    opt_measured_nodes = 0;
     const auto saved_cparams = cparams;
     const auto saved_outputs = n_outputs;
     struct restore {
@@ -176,7 +187,7 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         std::vector<float> label_weights(chunk, 1.0f);
         ubatch.label_weight = label_weights.data();
         // a decode that learns publishes the logits of every labelled row; a tile publishes none (llama-walk.cpp)
-        one_sequence(ubatch, chunk, !tile);
+        one_sequence(ubatch, chunk, !tile, seq);
         n_outputs = tile ? 0 : chunk;
         if (tile || in_place) {
             // where its rows sit in the lesson: the cached positions it reads, and a tile's taps
@@ -204,6 +215,7 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
                 return false;
             }
             const size_t count = ggml_graph_size(graph);
+            opt_measured_nodes = std::max(opt_measured_nodes, (size_t) ggml_graph_n_nodes(graph)); // its nodes, not its capacity (count)
             ggml_context_ptr opt_meta(ggml_init({4*count*ggml_tensor_overhead() +
                 2*ggml_graph_overhead_custom(count, true), nullptr, true}));
             auto probe = ggml_opt_init(opt_params_base);
@@ -247,7 +259,8 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
         llama_batch_allocr serving_batch(model.hparams.n_pos_per_embd());
         const auto serving_tokens = std::min(saved_cparams.n_ubatch, saved_cparams.n_ctx_seq);
         auto ubatch = serving_batch.ubatch_reserve(serving_tokens, 1);
-        one_sequence(ubatch, serving_tokens, true);
+        // the neighbour that serves beside the retained graph is not known here: priced as her own sequence serving
+        one_sequence(ubatch, serving_tokens, true, seq);
         n_outputs = serving_tokens;
         const auto mctx = planned(lesson_rows, serving_tokens);
         if (!mctx) { return false; }
@@ -294,6 +307,10 @@ bool llama_context::opt_measure_memory(llama_opt_memory_callback callback, void 
     return true;
 }
 
-bool llama_opt_measure_memory(llama_context * ctx, llama_opt_memory_callback callback, void * user_data) {
-    return ctx && ctx->opt_measure_memory(callback, user_data, llama_context::opt_measure_phase::accumulation_and_commit);
+size_t llama_opt_measured_nodes(const llama_context * ctx) {
+    return ctx ? ctx->opt_measured_graph_nodes() : 0;
+}
+
+bool llama_opt_measure_memory(llama_context * ctx, llama_seq_id seq, llama_opt_memory_callback callback, void * user_data) {
+    return ctx && ctx->opt_measure_memory(seq, callback, user_data, llama_context::opt_measure_phase::accumulation_and_commit);
 }

@@ -92,7 +92,7 @@ llama_adapter_seq_groups llama_adapter_seq_sets::group(const llama_ubatch & ubat
     return out;
 }
 
-const char * llama_adapter_seq_sets::refuses(const llama_batch_ext & batch, const llama_adapter_set & context_set, const llama_model & model) const {
+const char * llama_adapter_seq_sets::refuses(const llama_batch_ext & batch, const llama_adapter_set & context_set, const llama_model & model, const llama_adapter_lora * shadow) const {
     if (by_seq.empty()) {
         return nullptr;
     }
@@ -110,6 +110,11 @@ const char * llama_adapter_seq_sets::refuses(const llama_batch_ext & batch, cons
                     // the address must still be loaded on the model, and be the same load (read only once known alive)
                     if (model.loras.count(entry.adapter) == 0 || entry.adapter->serial != entry.serial) {
                         return "an adapter a sequence of this batch names was freed; name its set again";
+                    }
+                    // the shadow is the context's, added to labelled rows over whatever set they wear (seq_lora_apply):
+                    // named in her set too, a labelled row would carry it twice and her unlabelled rows once
+                    if (entry.adapter == shadow && token.label >= 0) {
+                        return "a labelled row's sequence names the training shadow in its own set; the shadow is the context's alone";
                     }
                 }
             }
@@ -167,7 +172,10 @@ llama_adapter_set llama_context::seq_adapters_context_set() const {
 }
 
 bool llama_context::seq_adapters_refuse(const llama_batch_ext & batch) const {
-    const char * why = seq_adapters.refuses(batch, seq_adapters_context_set(), model);
+    // the shadow counts only while the context's set applies it: selected and off, a mind may wear it as any gene
+    const auto worn = opt_shadow != nullptr ? loras->find(const_cast<llama_adapter_lora *>(opt_shadow)) : loras->end();
+    const llama_adapter_lora * shadow = worn != loras->end() && worn->second != 0.0f ? opt_shadow : nullptr;
+    const char * why = seq_adapters.refuses(batch, seq_adapters_context_set(), model, shadow);
     if (why != nullptr) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, why);
     }

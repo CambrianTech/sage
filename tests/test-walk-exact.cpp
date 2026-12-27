@@ -1417,8 +1417,8 @@ static void host_shadow_same_step(const common_params & params, llama_model * mo
             // what this catches: an in-place step priced below what it allocates would grow the arena serving holds
             cost_rows priced, walked;
             const uint32_t end = (uint32_t) (context + (lesson + 1) * reply);
-            GGML_ASSERT(llama_opt_in_place_cost(ctx, op, reply, end, sum_cost_row, &priced));
-            GGML_ASSERT(llama_opt_learn_cost(ctx, op, reply, reply, end, sum_cost_row, &walked));
+            GGML_ASSERT(llama_opt_in_place_cost(ctx, op, 0, reply, end, sum_cost_row, &priced));
+            GGML_ASSERT(llama_opt_learn_cost(ctx, op, 0, reply, reply, end, sum_cost_row, &walked));
             GGML_ASSERT(llama_opt_lesson(ctx, reply));
             walk_batch_clear(batch);
             for (int32_t i = 0; i < reply; ++i) {
@@ -1693,7 +1693,7 @@ static int tile_cost_gate(const common_params & params, llama_model * model, con
         cost_rows rows;
         {
             auto l = make();
-            if (!llama_opt_learn_cost(l->ctx, l->lopt, tile, g_window, g_window, sum_cost_row, &rows)) {
+            if (!llama_opt_learn_cost(l->ctx, l->lopt, 0, tile, g_window, g_window, sum_cost_row, &rows)) {
                 fprintf(stderr, "FAILED: no cost for a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(l->ctx));
                 return 1;
             }
@@ -1795,7 +1795,7 @@ struct served_lesson {
             return !lesson.recompute || required <= quoted;
         };
         op.workspace_admission_data = this;
-        GGML_ASSERT(llama_opt_learn_cost(ctx, op, rows.tile, rows.reply, rows.context + rows.reply,
+        GGML_ASSERT(llama_opt_learn_cost(ctx, op, 0, rows.tile, rows.reply, rows.context + rows.reply,
             [](const llama_adapter_lora *, const char *, const char * buft, const char * kind, size_t bytes, bool, void * data) {
                 if (strcmp(kind, "shared_compute_required") == 0) { static_cast<served_lesson *>(data)->quoted[buft] += bytes; }
             }, this));
@@ -2501,7 +2501,7 @@ int main(int argc, char ** argv) {
             const auto neighbour_preflight = seq_state(ctx, 1);
             size_t requirements = 0, allocated = 0;
             struct measured_plan { size_t * total; admission_counts * admission; } plan{&requirements, &current_admission};
-            const bool measured = llama_opt_measure_memory(ctx,
+            const bool measured = llama_opt_measure_memory(ctx, 0,
                 [](const llama_adapter_lora *, const char *, const char * buft, const char * kind,
                         size_t bytes, bool, void * data) {
                     auto & plan = *static_cast<measured_plan *>(data);
