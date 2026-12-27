@@ -296,6 +296,18 @@ public:
     // a cut about to happen: one that empties a borrower lets go of what it borrows; true: refused, nothing changes
     bool persona_cut_refused(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
     void persona_release_borrows(); // every viewed storage lets go (the cache is going away)
+    // every stream is emptied (clear): viewed borrowers let go and read their own storage, parked ones are revoked
+    void persona_borrows_emptied();
+    // stream `dst` is about to be overwritten whole from `src` (a cross-stream seq_cp): its borrow is let go and its
+    // borrowers revoked; a source that borrows holds no whole copy of its rows and stops the process
+    void persona_borrow_overwritten(uint32_t src, uint32_t dst);
+    bool persona_in_borrow(uint32_t stream) const; // the storage it views lends or borrows pages
+    // whether saving `stream` out to `hers` would copy rows and leave the storage in a borrow behind: a borrower's rows
+    // are not all in the storage it views, and a lender's stay read after her cells are gone
+    bool persona_save_leaves_borrow(uint32_t stream, const llama_kv_storage & hers) const;
+    bool persona_any_borrow() const;
+    // whether the device reads `at` (inside `buf`) through `table` (llama-kv-cache-pages.cpp)
+    bool persona_page_addressable(const ggml_tensor * table, ggml_backend_buffer_t buf, const void * at) const;
     // rows `[first, last)` of a stream's K (or V) written out, each from where it is read: hers, or the lender's below her borrow
     void persona_write_rows(llama_io_write_i & io, ggml_tensor * own, size_t layer, bool is_v, uint32_t strm, uint32_t first, uint32_t last, size_t row_bytes) const;
     uint32_t persona_borrowed_pages(llama_seq_id seq_id) const; // how many pages her stream reads of another's
@@ -485,6 +497,7 @@ private:
         uint32_t                             n_stream = 0; // pages per stream
         uint32_t                             reserved = 0; // rows the worst-case graph was last reserved at (0: one page)
         uint32_t                             reached  = 0; // the widest n_kv a step has needed
+        std::vector<int64_t>                 placing;      // one stream's entries while they are placed (persona_point_pages): sized once, so a commit or a revoke allocates nothing
         ggml_backend_buffer_ptr              zero;         // the page a bound mind's unreached pages read: zeros
         // per stream: what it views while no mind is bound (a request no mind owns, a warmup), storage like hers over
         // anonymous memory the OS maps (zero where no row was written), reached a page at a time; it takes only the

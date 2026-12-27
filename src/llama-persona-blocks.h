@@ -66,6 +66,9 @@ struct llama_kv_storage {
         uint32_t                             pages = 0;
         std::vector<ggml_backend_buffer_ptr> wraps;
         std::vector<const char *>            base;
+        // the lender's rows below this borrow are gone (her streams were cleared or overwritten while this storage was
+        // parked): it reads nothing of hers any more and is refused wherever it would be read again
+        bool                                 revoked = false;
     };
     llama_kv_borrow                 borrow;
     std::vector<llama_kv_storage *> borrowers; // the storages reading pages of this one: its rows below them stay as they are
@@ -74,6 +77,8 @@ struct llama_kv_storage {
     uint32_t lent_end() const;
     // let go of what she borrows; her entries must be placed again by the cache viewing her
     void release_borrow();
+    // the rows she borrows are gone: she reads no page of the lender's again, and says so where she is read (`revoked`)
+    void revoke_borrow();
     // where page `p` of tensor `tensor` is read: its device buffer (nullptr: not reached) and its memory
     std::pair<ggml_backend_buffer_t, const char *> page_at(size_t tensor, uint32_t n, uint32_t p, const ggml_tensor * hers, size_t bytes) const {
         if (borrows(p)) {

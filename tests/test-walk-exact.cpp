@@ -2617,9 +2617,14 @@ int main(int argc, char ** argv) {
             // the longer one; a cut above the shorter borrow is hers once the longer is gone, and what she then decodes over
             // those rows (pages the longer one read) leaves the shorter sibling byte for byte; a borrower's own cut inside
             // its borrow is refused; nobody's refusal changes anybody. Both release orders, each on a context of its own.
+            // And (Codex on sage #228): a share refused while a sibling already borrows registers nothing; a clear, which
+            // no one can refuse, leaving a borrower's entries at the donor's pages (the rows decoded into it next would
+            // land in hers); a borrower parked through that clear read again though its rows are gone.
             if (getenv("WALK_LIVE_SHARED_SIBLINGS")) {
                 GGML_ASSERT(streams && !pool && getenv("WALK_LIVE_SHARED_PAGE_ROWS") && "siblings borrow pages between streams");
-                for (const bool shorter_first : { true, false }) {
+                for (const int order : { 0, 1, 2 }) {
+                    const bool shorter_first = order == 0;
+                    const char * const said = order == 0 ? "the shorter cancelled first" : order == 1 ? "the longer cancelled first" : "cleared, the longer parked";
                     llama_context * sib = two_seq_ctx();
                     auto * mem = llama_get_memory(sib);
                     auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem);
@@ -2632,15 +2637,64 @@ int main(int argc, char ** argv) {
                     GGML_ASSERT(sib->persona_checkpoint(donor, high.blocks, who) == llama_persona_move::done);
                     decode_span(sib, donor, neighbour, head_end, 32);
                     GGML_ASSERT((llama_persona_move) llama_persona_share(sib, donor, 0, &low) == llama_persona_move::done);
+                    // the longer sibling is a mind of its own where it will park (her storage hers, as a lesson stream's
+                    // is): pages in a borrow leave a stream only with the storage that borrows them
+                    llama_persona * away = order == 2 ? llama_persona_init(sib, 0x51B, 1) : nullptr;
+                    const size_t page_bytes = (size_t) getpagesize();
+                    const size_t away_bytes = (llama_persona_storage_bytes(sib) + page_bytes - 1) / page_bytes * page_bytes;
+                    void * away_memory = nullptr;
+                    if (order == 2) {
+                        away_memory = mmap(nullptr, away_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                        GGML_ASSERT(away != nullptr && away_memory != MAP_FAILED && llama_persona_storage_viewable(sib));
+                        GGML_ASSERT(llama_persona_storage_attach(sib, away, away_memory, away_bytes) == 0 && llama_persona_bind(sib, 1, away) == 0);
+                    }
+                    // the second share is refused once at its first step (the wrappers): nothing of it is registered
+                    const std::vector<uint8_t> before_parent = seq_state(sib, donor), before_shorter = seq_state(sib, 0);
+                    llama_kv_cache::persona_share_refuse_copy(1);
+                    const llama_persona_move refused = (llama_persona_move) llama_persona_share(sib, donor, 1, &high);
+                    llama_kv_cache::persona_share_refuse_copy(0);
+                    const bool refused_clean = refused == llama_persona_move::copy_refused && attn->persona_borrowed_pages(1) == 0
+                        && llama_memory_seq_pos_max(mem, 1) < 0 && seq_state(sib, donor) == before_parent && seq_state(sib, 0) == before_shorter;
                     GGML_ASSERT((llama_persona_move) llama_persona_share(sib, donor, 1, &high) == llama_persona_move::done);
                     const uint32_t rows = attn->persona_page_rows();
                     const uint32_t short_pages = attn->persona_borrowed_pages(0), long_pages = attn->persona_borrowed_pages(1);
-                    bool ok = short_pages == (uint32_t) early_end / rows && long_pages == (uint32_t) head_end / rows && short_pages > 0 && long_pages > short_pages;
+                    bool ok = refused_clean && short_pages == (uint32_t) early_end / rows && long_pages == (uint32_t) head_end / rows && short_pages > 0 && long_pages > short_pages;
                     const std::vector<uint8_t> parent = seq_state(sib, donor), shorter = seq_state(sib, 0), longer = seq_state(sib, 1);
                     // a borrower's own cut inside its borrow, and the lender's letting go, are refused; nothing moved
                     ok = ok && !llama_memory_seq_rm(mem, 1, early_end, -1) && !llama_memory_seq_rm(mem, donor, -1, -1);
                     ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
                     ok = ok && seq_state(sib, donor) == parent && seq_state(sib, 0) == shorter && seq_state(sib, 1) == longer;
+                    if (order == 2) {
+                        // the longer sibling parks: it still guards the donor's rows, and bound again it is byte for byte
+                        // (the shorter one, decoded into a stream no mind is bound to, cannot be saved out: its rows would be copied from a storage that holds only some of them)
+                        llama_persona * unbound = llama_persona_init(sib, 0x51C, 1);
+                        ok = ok && unbound != nullptr && (llama_persona_move) llama_persona_save(sib, 0, unbound) == llama_persona_move::lent && seq_state(sib, 0) == shorter;
+                        llama_persona_free(unbound);
+                        ok = ok && llama_persona_save(sib, 1, away) == 0;
+                        ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
+                        ok = ok && llama_persona_bind(sib, 1, away) == 0 && seq_state(sib, 1) == longer && attn->persona_borrowed_pages(1) == long_pages;
+                        ok = ok && llama_persona_save(sib, 1, away) == 0;
+                        llama_memory_clear(mem, true);
+                        ok = ok && attn->persona_borrowed_pages(0) == 0;
+                        // the streams are used again from cell 0: the donor's rows, then others into the stream that borrowed
+                        decode_span(sib, donor, tokens.data(), 0, head_end);
+                        const std::vector<uint8_t> again = seq_state(sib, donor);
+                        decode_span(sib, 0, tokens.data() + 100, 0, 100);
+                        ok = ok && seq_state(sib, donor) == again;
+                        // the parked one's rows are gone: bound again it is refused by name
+                        const llama_persona_move back = (llama_persona_move) llama_persona_bind(sib, 1, away);
+                        ok = ok && back == llama_persona_move::lent;
+                        llama_persona_free(away);
+                        munmap(away_memory, away_bytes);
+                        printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n", said, short_pages, long_pages, rows,
+                                ok ? "the cleared borrower writes its own pages, the parked one is refused by name" : "FAILED");
+                        if (!ok) {
+                            fprintf(stderr, "FAILED: a clear under borrowed pages (bound again: %s)\n", llama_persona_move_name(back));
+                            ++failures;
+                        }
+                        llama_free(sib);
+                        continue;
+                    }
                     if (shorter_first) {
                         // the shorter sibling is cancelled: the donor's cut inside the longer borrow is still refused
                         ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
@@ -2663,10 +2717,10 @@ int main(int argc, char ** argv) {
                     // every borrower gone: she is whole, lets go, and the streams are taken again
                     ok = ok && attn->persona_borrowed_pages(0) == 0 && attn->persona_borrowed_pages(1) == 0;
                     ok = ok && llama_memory_seq_rm(mem, donor, -1, -1);
-                    printf("  shared head, siblings (%s cancelled first): %u and %u pages of %u rows read in place; %s\n",
-                            shorter_first ? "the shorter" : "the longer", short_pages, long_pages, rows, ok ? "every refusal by name, nobody changed" : "FAILED");
+                    printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n",
+                            said, short_pages, long_pages, rows, ok ? "every refusal by name, nobody changed" : "FAILED");
                     if (!ok) {
-                        fprintf(stderr, "FAILED: siblings reading one donor's pages (%s cancelled first)\n", shorter_first ? "the shorter" : "the longer");
+                        fprintf(stderr, "FAILED: siblings reading one donor's pages (%s)\n", said);
                         ++failures;
                     }
                     llama_free(sib);

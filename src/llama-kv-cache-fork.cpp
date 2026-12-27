@@ -21,6 +21,8 @@
 #include "llama-io.h"
 
 #include <algorithm>
+#include <new>
+#include <tuple>
 
 uint32_t llama_kv_storage::lent_end() const {
     uint32_t end = 0;
@@ -35,8 +37,15 @@ void llama_kv_storage::release_borrow() {
         return;
     }
     auto & theirs = borrow.from->borrowers;
-    theirs.erase(std::find(theirs.begin(), theirs.end(), this));
+    if (const auto at = std::find(theirs.begin(), theirs.end(), this); at != theirs.end()) {
+        theirs.erase(at);
+    }
     borrow = {};
+}
+
+void llama_kv_storage::revoke_borrow() {
+    release_borrow();
+    borrow.revoked = true;
 }
 
 // How many whole pages of the donor's rows below a head stream `to` may read in place: the leading pages every row of
@@ -69,36 +78,49 @@ uint32_t llama_kv_cache::persona_borrowable(uint32_t from, uint32_t to, const st
     return pages;
 }
 
-// Her wrappers over the donor's pages, all of them or none; nothing of her storage or her table changes here.
+// Her wrappers over the donor's pages, all of them or none; nothing of her storage or her table changes here. All
+// that can fail is done here, where the share is still refusable: every allocation (the wrappers, their list, the
+// donor's place for one more borrower) and the proof that her table addresses each wrapped page. The publish then
+// only moves, appends within reserved capacity and writes entries from a scratch the cache already holds.
 bool llama_kv_cache::persona_wrap_borrow(uint32_t from, uint32_t to, llama_kv_share_rows & rows) {
     llama_kv_storage & theirs = *persona_viewed[from];
     const llama_kv_storage & hers = *persona_viewed[to];
-    rows.lent.from  = &theirs;
-    rows.lent.pages = rows.borrow;
-    for (size_t i = 0; i < layers.size(); ++i) {
-        for (auto [root, lender] : { std::pair { layers[i].k, theirs.k[i] }, std::pair { layers[i].v, theirs.v[i] } }) {
-            rows.lent.base.push_back(root == nullptr ? nullptr : static_cast<const char *>(lender->data));
-            const size_t bytes = root == nullptr ? 0 : size_t(persona_pages.rows) * lender->nb[1];
-            for (uint32_t p = 0; p < rows.borrow; ++p) {
-                if (root == nullptr) {
-                    rows.lent.wraps.emplace_back(nullptr);
-                    continue;
-                }
-                char * memory = static_cast<char *>(lender->data) + size_t(p) * bytes;
-                rows.lent.wraps.emplace_back(ggml_backend_dev_buffer_from_host_ptr(hers.dev, memory, bytes, bytes));
-                if (rows.lent.wraps.back() == nullptr) {
-                    return false;
+    try {
+        theirs.borrowers.reserve(theirs.borrowers.size() + 1);
+        rows.lent.wraps.reserve(size_t(rows.borrow) * 2 * layers.size());
+        rows.lent.base.reserve(2 * layers.size());
+        rows.lent.from  = &theirs;
+        rows.lent.pages = rows.borrow;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            for (auto [root, lender, table] : { std::tuple { layers[i].k, theirs.k[i], persona_pages.k[i] }, std::tuple { layers[i].v, theirs.v[i], persona_pages.v[i] } }) {
+                rows.lent.base.push_back(root == nullptr ? nullptr : static_cast<const char *>(lender->data));
+                const size_t bytes = root == nullptr ? 0 : size_t(persona_pages.rows) * lender->nb[1];
+                for (uint32_t p = 0; p < rows.borrow; ++p) {
+                    if (root == nullptr) {
+                        rows.lent.wraps.emplace_back(nullptr);
+                        continue;
+                    }
+                    char * memory = static_cast<char *>(lender->data) + size_t(p) * bytes;
+                    rows.lent.wraps.emplace_back(ggml_backend_dev_buffer_from_host_ptr(hers.dev, memory, bytes, bytes));
+                    ggml_backend_buffer_t wrap = rows.lent.wraps.back().get();
+                    if (wrap == nullptr || !persona_page_addressable(table, wrap, memory)) {
+                        return false;
+                    }
                 }
             }
         }
+    } catch (const std::bad_alloc &) {
+        return false;
     }
     return true;
 }
 
 // Her borrow, once every copy of the share was accepted: her entries for those pages are placed at the donor's memory.
+// Nothing here allocates or can refuse (persona_wrap_borrow did all of that).
 void llama_kv_cache::persona_publish_borrow(uint32_t to, llama_kv_share_rows & rows) {
     llama_kv_storage & hers = *persona_viewed[to];
     hers.borrow = std::move(rows.lent);
+    GGML_ASSERT(hers.borrow.from->borrowers.size() < hers.borrow.from->borrowers.capacity() && "the donor's place for a borrower was reserved with its wrappers");
     hers.borrow.from->borrowers.push_back(&hers);
     persona_point_pages(to, hers);
 }
@@ -133,8 +155,8 @@ bool llama_kv_cache::persona_cut_reaches_lent(llama_seq_id seq_id, llama_pos p0)
 }
 
 bool llama_kv_cache::persona_cut_refused(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    if (!persona_paged()) {
-        return false;
+    if (!persona_paged() || (seq_id >= 0 && (size_t) seq_id >= seq_to_stream.size())) {
+        return false; // (a sequence this cache does not have is the cut's own to refuse)
     }
     const bool whole = p0 <= 0 && p1 < 0;
     // decided for every stream before any borrow is let go: a refused cut changes nothing
@@ -188,4 +210,78 @@ void llama_kv_cache::persona_write_rows(llama_io_write_i & io, ggml_tensor * own
 uint32_t llama_kv_cache::persona_borrowed_pages(llama_seq_id seq_id) const {
     const llama_kv_storage * storage = persona_paged() ? persona_viewed[seq_to_stream[seq_id]] : nullptr;
     return storage == nullptr ? 0 : storage->borrow.pages;
+}
+
+bool llama_kv_cache::persona_in_borrow(uint32_t stream) const {
+    const llama_kv_storage * storage = persona_paged() ? persona_viewed[stream] : nullptr;
+    return storage != nullptr && (storage->borrow.pages != 0 || !storage->borrowers.empty());
+}
+
+bool llama_kv_cache::persona_any_borrow() const {
+    for (uint32_t s = 0; persona_paged() && s < n_stream; ++s) {
+        if (persona_in_borrow(s)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Every stream's cells are about to be reset (clear), which no one can refuse. A viewed borrower lets go and its
+// entries read its own storage again, so the rows decoded into it next land in pages of its own, never the lender's.
+// What is left reading a viewed lender is parked (its cells are in its own blocks, out of reach here): it is
+// revoked, and refused by name when it is next bound (persona_check_load).
+void llama_kv_cache::persona_borrows_emptied() {
+    if (!persona_paged()) {
+        return;
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        llama_kv_storage * storage = persona_viewed[s];
+        if (storage != nullptr && storage->borrow.from != nullptr) {
+            storage->release_borrow();
+            persona_point_pages(s, *storage);
+        }
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        llama_kv_storage * storage = persona_viewed[s];
+        while (storage != nullptr && !storage->borrowers.empty()) {
+            storage->borrowers.back()->revoke_borrow();
+        }
+    }
+}
+
+void llama_kv_cache::persona_borrow_overwritten(uint32_t src, uint32_t dst) {
+    if (!persona_paged()) {
+        return;
+    }
+    GGML_ASSERT((persona_viewed[src] == nullptr || persona_viewed[src]->borrow.pages == 0) && "a stream that reads another's pages holds no whole copy of its rows to copy from");
+    llama_kv_storage * storage = persona_viewed[dst];
+    if (storage == nullptr) {
+        return;
+    }
+    if (storage->borrow.from != nullptr) {
+        storage->release_borrow();
+        persona_point_pages(dst, *storage);
+    }
+    while (!storage->borrowers.empty()) {
+        llama_kv_storage * borrower = storage->borrowers.back();
+        // a viewed borrower holds cells for rows that are about to be another sequence's: it is emptied with them
+        const auto viewing = std::find(persona_viewed.begin(), persona_viewed.begin() + n_stream, borrower);
+        if (viewing != persona_viewed.begin() + n_stream) {
+            const uint32_t s = uint32_t(viewing - persona_viewed.begin());
+            borrower->release_borrow();
+            v_cells[s].reset();
+            v_heads[s] = 0;
+            persona_point_pages(s, *borrower);
+        } else {
+            borrower->revoke_borrow();
+        }
+    }
+}
+
+// A storage in a borrow leaves a stream only whole, by the pointer move (her own storage, viewed here): the borrow
+// then travels with it, a parked borrower still guarding the lender's rows and a parked lender's memory still read.
+// Saved any other way her rows would be copied out of a storage that stays behind: a borrower's are not all there,
+// and a lender's would be overwritten under her borrowers by the stream's next occupant.
+bool llama_kv_cache::persona_save_leaves_borrow(uint32_t stream, const llama_kv_storage & hers) const {
+    return persona_in_borrow(stream) && persona_viewed[stream] != &hers;
 }

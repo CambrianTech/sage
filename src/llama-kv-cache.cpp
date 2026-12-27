@@ -445,6 +445,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 
 void llama_kv_cache::clear(bool data) {
     persona_rewritten(n_stream); // Continuum
+    persona_borrows_emptied(); // Continuum (llama-kv-cache-fork.cpp): no stream reads another's pages past this
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -466,12 +467,12 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (other) {
         return true;
     }
-    if (persona_cut_refused(seq_id, p0, p1)) { // Continuum (llama-kv-cache-fork.cpp): rows in pages lent or borrowed stay
-        return false;
-    }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (persona_cut_refused(seq_id, p0, p1)) { // Continuum (llama-kv-cache-fork.cpp): rows in pages lent or borrowed stay
+        return false;
+    }
 
     if (p0 < 0) {
         p0 = 0;
@@ -581,6 +582,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
 
+    persona_borrow_overwritten(s0, s1); // Continuum (llama-kv-cache-fork.cpp): the destination's pages are its own and no one's to read
+
     // enqueue the copy operation - the buffer copy will be performed during the next update
     sc_info.ssrc.push_back(s0);
     sc_info.sdst.push_back(s1);
@@ -653,6 +656,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
+    GGML_ASSERT(!persona_in_borrow(seq_to_stream[seq_id]) && "a shift rewrites keys in place: not on pages lent or borrowed (get_can_shift says so)"); // Continuum
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -705,6 +709,7 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
+    GGML_ASSERT(!persona_in_borrow(seq_to_stream[seq_id]) && "a shift rewrites keys in place: not on pages lent or borrowed (get_can_shift says so)"); // Continuum
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
 
@@ -1298,7 +1303,7 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
-    return true;
+    return !persona_any_borrow(); // Continuum (llama-kv-cache-fork.cpp): a shift rewrites keys in place
 }
 
 uint32_t llama_kv_cache::get_size() const {

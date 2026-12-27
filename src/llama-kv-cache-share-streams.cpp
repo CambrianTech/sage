@@ -46,8 +46,6 @@ llama_persona_move llama_kv_cache::persona_check_share_streams(llama_seq_id dono
         std::iota(rows.dst.begin(), rows.dst.end(), 0u);
         // whole pages the donor holds in the cells they land in are read where they lie; the rest is copied
         rows.borrow = by_reference ? persona_borrowable(from, to, rows.src) : 0;
-        rows.lent.wraps.reserve(size_t(rows.borrow) * 2 * layers.size());
-        rows.lent.base.reserve(2 * layers.size());
         for (uint32_t first = rows.borrow * persona_page_rows(), n = (uint32_t) rows.src.size(); first < n;) {
             uint32_t count = 1;
             while (first + count < n && rows.src[first + count] == rows.src[first] + count) {

@@ -101,6 +101,11 @@ uint32_t page_rows_of(uint32_t kv_size) {
 }
 } // namespace
 
+bool llama_kv_cache::persona_page_addressable(const ggml_tensor * table, ggml_backend_buffer_t buf, const void * at) const {
+    int64_t entry = 0;
+    return ggml_backend_page_offset(table, buf, offset_in(buf, at), &entry);
+}
+
 void llama_kv_cache::persona_page_rows_at_most(uint32_t rows) {
     page_rows_cap = rows == 0 ? 65536u : rows;
 }
@@ -171,6 +176,7 @@ void llama_kv_cache::persona_pages_init() {
     const uint32_t rows = page_rows_of(get_size());
     persona_pages.rows     = rows;
     persona_pages.n_stream = get_size() / rows;
+    persona_pages.placing.assign(persona_pages.n_stream, 0);
     const uint32_t n_pages = (n_stream + persona_step_view_slots()) * persona_pages.n_stream; // the streams, then the step view's slots
     // the tables live on each layer's own backend buffer type, one context per type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_of;
@@ -331,7 +337,7 @@ void llama_kv_cache::persona_point_pages(uint32_t s, llama_kv_storage & storage)
         ++persona_pages.entries[s]; // a step view slot reading this stream is behind it now
     }
     const uint32_t n = persona_pages.n_stream;
-    std::vector<int64_t> entries(n);
+    std::vector<int64_t> & entries = persona_pages.placing; // sized with the tables (persona_pages_init)
     for (size_t i = 0; i < layers.size(); ++i) {
         for (auto [root, table, hers, at] : {
                  std::tuple { layers[i].k, persona_pages.k[i], storage.k[i], size_t(2 * i) },

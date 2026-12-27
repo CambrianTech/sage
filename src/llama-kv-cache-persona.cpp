@@ -138,6 +138,9 @@ llama_persona_move llama_kv_cache::persona_check_save(llama_seq_id seq_id, llama
         return llama_persona_move::cells_not_prepared;
     }
     const uint32_t n_rows = v_cells[seq_to_stream[seq_id]].used_max_p1();
+    if (persona_save_leaves_borrow(seq_to_stream[seq_id], kv.storage)) {
+        return llama_persona_move::lent; // llama-kv-cache-fork.cpp: pages lent or borrowed go out only with the storage in the borrow
+    }
     if (kv.storage.held()) {
         // she holds her own storage, stream-sized, so nothing is reserved: viewed, her rows are already there and the
         // commit points the stream away (or, decoded before she was attached, carries them in on the device once);
@@ -315,6 +318,9 @@ llama_persona_move llama_kv_cache::persona_check_load(llama_seq_id seq_id, uint3
     }
     if (stream >= n_stream) {
         return llama_persona_move::no_such_stream;
+    }
+    if (in.kv.storage.borrow.revoked) {
+        return llama_persona_move::lent; // llama-kv-cache-fork.cpp: the rows she read of another's were cleared while she was parked
     }
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
         return llama_persona_move::invalid_seq;
