@@ -1039,29 +1039,16 @@ void server_trainer::run(json req, examples_data ex) {
     lr.epochs = epochs;
     lr.init();
 
-    llama_opt_params lopt{
-        /*n_ctx_train     =*/ 0,
-        /*param_filter    =*/ llama_opt_param_filter_all,
-        /*param_filter_ud =*/ nullptr,
-        /*get_opt_pars    =*/ common_opt_lr_pars,
-        /*get_opt_pars_ud =*/ &lr,
-        /*optimizer_type  =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
-        /*adapter         =*/ adapter,
-        // per-layer recompute (OFF unless the request says "recompute": true, until the per-chunk p95
-        // with it on is measured beside #39's receipt; Cormac): one layer's
-        // attention scores alive in the backward pass instead of every layer's
-        /*recompute       =*/ req.value("recompute", false),
-        // the exact walk (OFF unless the request says "exact": true, until it is measured against
-        // the single-context gradient): one step per window on the window's whole loss
-        /*walk_exact      =*/ req.value("exact", false),
-        /*walk_horizon    =*/ (uint32_t) req.value("walk_horizon", (int64_t) 0),
-        /*static_admission =*/ nullptr,
-        /*static_admission_data =*/ nullptr,
-        /*workspace_admission =*/ nullptr,
-        /*workspace_admission_data =*/ nullptr,
-        /*static_storage =*/ nullptr,
-        /*static_storage_data =*/ nullptr,
-    };
+    llama_opt_params lopt{};
+    lopt.param_filter = llama_opt_param_filter_all;
+    lopt.get_opt_pars = common_opt_lr_pars;
+    lopt.get_opt_pars_ud = &lr;
+    lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+    // This standalone walk has no served gene to replace.
+    lopt.adapter = adapter;
+    lopt.recompute = req.value("recompute", false);
+    lopt.walk_exact = req.value("exact", false);
+    lopt.walk_horizon = (uint32_t) req.value("walk_horizon", (int64_t) 0);
     // THE BUDGET COVERS THE WHOLE RUN (continuum, the 5090, 2026-10-11): the training context's own
     // memory (its Q8_0 K/V for the whole window, and any recurrent state) is allocated when it is
     // created, before the graph's budget applies, so it was outside the caller's
