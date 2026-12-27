@@ -2604,7 +2604,11 @@ int main(int argc, char ** argv) {
         // in production) and none in the checkpoint: taken by take_into, shared by share_from, rewound by rewind_from.
         const bool head_kept = getenv("WALK_LIVE_SHARED_FROM") != nullptr;
         const size_t head_rows_len = head_kept ? llama_persona_checkpoint_rows_bytes(ctx) : 0;
-        uint8_t * const head_rows = head_rows_len > 0 ? (uint8_t *) aligned_alloc(64, (head_rows_len + 63) / 64 * 64) : nullptr;
+        std::vector<uint8_t> head_rows_held(head_rows_len > 0 ? head_rows_len + 63 : 0); // 64-byte aligned inside it, on every compiler
+        void * head_rows_at = head_rows_held.data();
+        size_t head_rows_room = head_rows_held.size();
+        uint8_t * const head_rows = head_rows_len > 0 ? (uint8_t *) std::align(64, head_rows_len, head_rows_at, head_rows_room) : nullptr;
+        GGML_ASSERT(head_rows_len == 0 || head_rows != nullptr);
         size_t head_rows_written = 0;
         const auto share_head = [&](llama_seq_id her) {
             return head_kept ? llama_persona_share_from(ctx, donor, her, &head, head_rows, head_rows_written) : llama_persona_share(ctx, donor, her, &head);
