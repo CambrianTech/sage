@@ -58,20 +58,36 @@ static bool exercise(ggml_backend_dev_t device) {
     return true;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    const bool require_gpu = argc == 2 && std::strcmp(argv[1], "--require-gpu") == 0;
+    if (argc != 1 && !require_gpu) {
+        std::fprintf(stderr, "usage: test-persona-runs [--require-gpu]\n");
+        return 1;
+    }
     ggml_backend_load_all();
-    bool ran = false;
+    size_t cpus = 0, gpus = 0;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         auto * dev = ggml_backend_dev_get(i);
-        const char * backend = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
-        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
-            std::strcmp(backend, "CUDA") && std::strcmp(backend, "Metal")) {
+        // The Metal registry is MTL. Select by device type so integrated GPUs
+        // run the same proof as discrete GPUs, regardless of backend name.
+        const auto type = ggml_backend_dev_type(dev);
+        const bool gpu = type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        if (!gpu && type != GGML_BACKEND_DEVICE_TYPE_CPU) {
             continue;
         }
         if (!exercise(dev)) {
             return 1;
         }
-        ran = true;
+        if (gpu) {
+            ++gpus;
+        } else {
+            ++cpus;
+        }
     }
-    return ran ? 0 : 1;
+    std::printf("devices exercised: %zu CPU, %zu GPU\n", cpus, gpus);
+    if (require_gpu && !gpus) {
+        std::fprintf(stderr, "GPU proof requested but no GPU ran\n");
+        return 1;
+    }
+    return cpus || gpus ? 0 : 1;
 }
