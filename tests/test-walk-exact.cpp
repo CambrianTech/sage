@@ -88,6 +88,9 @@ static int32_t walk_decode(llama_context * ctx, const llama_batch & batch) {
 }
 
 static const float    LR     = 1e-3f; // an SGD step is linear in the gradient at any lr
+// what a step is read off as is the weights' own difference: weights that are not zero to start with round a small step
+// away, and with it every error in it (2026-12-27: 1e-3 read a walk as 0 apart), so those take a step of their own size
+static float          g_lr   = LR;
 static const uint32_t WINDOW = 512;
 // the window a step trains: WINDOW for every case but the device refusal (6), whose horizon must
 // change the chunk graph's size, which a window this short does not
@@ -96,7 +99,7 @@ static uint32_t g_window = WINDOW;
 
 static ggml_opt_optimizer_params sgd_pars(void *) {
     ggml_opt_optimizer_params p = ggml_opt_get_default_optimizer_params(nullptr);
-    p.sgd.alpha = LR;
+    p.sgd.alpha = g_lr;
     p.sgd.wd    = 0.0f;
     return p;
 }
@@ -591,6 +594,44 @@ static void adapter_switch_bench(const common_params & params, llama_model * mod
     llama_adapter_lora_free(b);
 }
 // one SGD step from the fresh adapter: the step itself, -lr * the gradient it took
+// WALK_LIVE_FROZEN=<its scale>,<the shadow's scale>: she wears another gene through the whole lesson, as a mind who has
+// learned before does. It is read by her context, her reply and the restore, and only the shadow is trained.
+// WALK_LIVE_FROZEN_ON_SEQ: her own sequence names it, as serving names a mind's genes; else the context's set holds it.
+static llama_adapter_lora * g_frozen       = nullptr;
+static float                g_frozen_scale = 0.0f;
+static float                g_shadow_scale = 1.0f;
+
+// what she wears in a lesson: the shadow, and the frozen gene beside it. No shadow: her stable set.
+static bool wears(llama_context * ctx, llama_adapter_lora * shadow) {
+    std::vector<llama_adapter_lora *> set;
+    std::vector<float> scales;
+    if (shadow) { set.push_back(shadow); scales.push_back(g_shadow_scale); }
+    if (getenv("WALK_LIVE_FROZEN_ON_SEQ")) {
+        if (llama_set_seq_adapters_lora(ctx, 0, &g_frozen, g_frozen ? 1 : 0, &g_frozen_scale) != 0) { return false; }
+    } else if (g_frozen) { set.push_back(g_frozen); scales.push_back(g_frozen_scale); }
+    return llama_set_adapters_lora(ctx, set.data(), set.size(), scales.data()) == 0;
+}
+
+// a gene that says something: a fresh one's B is zero, so its scale and its loss would show in nothing
+static void write_spoken(llama_model * model, const std::string & path, const std::vector<std::string> & targets, uint32_t seed) {
+    GGML_ASSERT(common_lora_write_fresh(model, path, 8, 16, targets, seed));
+    llama_adapter_lora * adapter = llama_adapter_lora_init(model, path.c_str());
+    GGML_ASSERT(adapter != nullptr);
+    std::map<std::string, ggml_tensor *> sorted;
+    for (const auto & [name, w] : adapter->ab_map) { sorted[name] = w.b; }
+    uint32_t lcg = seed;
+    for (const auto & [name, b] : sorted) {
+        std::vector<float> values(ggml_nelements(b));
+        for (float & v : values) {
+            lcg = lcg * 1664525u + 1013904223u;
+            v = ((float) (lcg >> 16) / 65536.0f - 0.5f) * 0.5f;
+        }
+        ggml_backend_tensor_set(b, values.data(), 0, ggml_nbytes(b));
+    }
+    GGML_ASSERT(llama_adapter_lora_save(adapter, path.c_str()) == 0);
+    llama_adapter_lora_free(adapter);
+}
+
 static std::vector<float> step_delta(const common_params & params, llama_model * model, const std::string & init,
                                      const std::vector<llama_token> & tokens, const std::vector<uint8_t> & labelled,
                                      uint32_t chunk, bool exact, size_t host_budget = 0, size_t * host_bytes = nullptr,
@@ -604,8 +645,7 @@ static std::vector<float> step_delta(const common_params & params, llama_model *
     if (g_pinned) { // the lesson's routing as it was lived, replayed by every graph that trains its rows
         GGML_ASSERT(llama_set_pinned_experts(ctx, 0, g_pinned->n_layer, g_pinned->n_used, 0, g_pinned->n_pos, g_pinned->ids.data()));
     }
-    float scale = 1.0f;
-    GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+    GGML_ASSERT(wears(ctx, adapter));
     llama_opt_params lopt{};
     lopt.n_ctx_train     = 0;
     lopt.param_filter    = llama_opt_param_filter_all;
@@ -1920,6 +1960,16 @@ int main(int argc, char ** argv) {
     std::vector<std::string> targets = { "attn_q", "attn_v" };
     if (getenv("WALK_LIVE_ADAPTS_STATE")) { targets.push_back("attn_qkv"); }
     GGML_ASSERT(common_lora_write_fresh(model, init, 8, 16, targets, 42));
+    if (const char * env = getenv("WALK_LIVE_FROZEN")) {
+        GGML_ASSERT(sscanf(env, "%f,%f", &g_frozen_scale, &g_shadow_scale) == 2 && g_frozen_scale != 0.0f && g_shadow_scale != 0.0f);
+        write_spoken(model, init, targets, 42);
+        g_lr = 1e4f;
+        const std::string frozen = init + ".frozen";
+        write_spoken(model, frozen, targets, 43);
+        g_frozen = llama_adapter_lora_init(model, frozen.c_str());
+        GGML_ASSERT(g_frozen != nullptr);
+        std::remove(frozen.c_str());
+    }
 
     // Fixture provisioning for the real server protocol tests, using the same adapter owner.
     if (const char * shadow = getenv("WALK_WRITE_SHADOW")) {
@@ -2228,6 +2278,22 @@ int main(int argc, char ** argv) {
         g_cache_type = live_kv;
         const auto want_f16 = step_delta(params, model, init, tokens, reply, WINDOW, true);
         g_cache_type = GGML_TYPE_F32;
+        const std::vector<float> frozen_before = g_frozen ? adapter_params(g_frozen) : std::vector<float>();
+        if (g_frozen) {
+            // What this catches: a lesson trained without a gene her context was read with. The same window's step with
+            // that gene lost must be far from the one she is held to, or nothing below could tell.
+            llama_adapter_lora * kept = g_frozen;
+            g_frozen = nullptr;
+            const auto lost = step_delta(params, model, init, tokens, reply, WINDOW, true);
+            g_frozen = kept;
+            double off = 0.0, all = 0.0;
+            for (size_t i = 0; i < lost.size(); ++i) { off += std::pow((double) lost[i] - want_f32[i], 2); all += std::pow((double) want_f32[i], 2); }
+            printf("  a frozen gene at %.2f, the shadow at %.2f: her step without the gene is %.3e of the step apart\n", g_frozen_scale, g_shadow_scale, std::sqrt(off/all));
+            if (std::sqrt(off/all) < 1e-2) { // the walk is held to WALK_LIVE_CLOSE, a hundredth of it or less
+                fprintf(stderr, "FAILED: the frozen gene changes too little of the step to show its loss\n");
+                ++failures;
+            }
+        }
 
       // layout 2 (sage 84822e51): a POOL, one unified cache the minds share with flash attention through per-mind row
       // lists. Her cells lie among the neighbour's, and everything asserted of a stream per mind holds of it: tiles are
@@ -2331,6 +2397,7 @@ int main(int argc, char ** argv) {
 
         // the control: her context, then her reply, decoded plainly beside the same neighbour
         llama_context * ctl = two_seq_ctx();
+        GGML_ASSERT(wears(ctl, nullptr));
         decode_span(ctl, 1, neighbour, 0, 200);
         decode_span(ctl, 0, tokens.data(), 0, r0);
         if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS")) { decode_span(ctl, 2, neighbour, 0, 200); }
@@ -2380,9 +2447,9 @@ int main(int argc, char ** argv) {
         const std::vector<float> before = adapter_params(adapter);
         llama_context * ctx = two_seq_ctx();
         float scale = 1.0f;
-        GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+        GGML_ASSERT(wears(ctx, nullptr));
         decode_span(ctx, 1, neighbour, 0, 200);
-        decode_span(ctx, 0, tokens.data(), 0, r0); // her context, as served
+        decode_span(ctx, 0, tokens.data(), 0, r0); // her context, as served: the shadow goes on when the lesson begins
         if (getenv("WALK_LIVE_PINNED")) {
             // her reply was served in the control: carry its routing here, as a sequence paged in carries
             // it, then lift the pin so only her lesson replays it (the table keeps it)
@@ -2420,6 +2487,7 @@ int main(int argc, char ** argv) {
             const auto limit = admission.limits.find(ggml_backend_buft_name(buft));
             return limit != admission.limits.end() && required <= limit->second;
         };
+        GGML_ASSERT(wears(ctx, adapter));
         lopt.static_admission_data = lopt.workspace_admission_data = &stale_admission;
         llama_opt_init(ctx, model, lopt);
         // What this catches: renewing authority for the already selected mind must replace
@@ -3011,7 +3079,7 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(seq_state(ctx, 1) == want_neighbour_turn);
             GGML_ASSERT(ctx->opt_release(adapter));
             auto * replacement = llama_adapter_lora_init(model, init.c_str());
-            GGML_ASSERT(replacement && llama_set_adapters_lora(ctx, &replacement, 1, &scale) == 0);
+            GGML_ASSERT(replacement && wears(ctx, replacement));
             lopt.adapter = replacement;
             llama_opt_init(ctx, model, lopt);
             GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
@@ -3094,14 +3162,14 @@ int main(int argc, char ** argv) {
                 FILE * weights = fopen(kept.c_str(), "rb");
                 FILE * optimizer = tmpfile();
                 GGML_ASSERT(weights && optimizer && llama_opt_state_write(ctx, optimizer, "after-revoke"));
-                GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+                GGML_ASSERT(wears(ctx, adapter));
                 GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
                 GGML_ASSERT(tiled_reply(ctx));
                 const std::vector<float> control_next = adapter_params(adapter);
                 GGML_ASSERT(control_next != weights_learned);
 
                 llama_context * fresh = two_seq_ctx();
-                GGML_ASSERT(llama_set_adapters_lora(fresh, &adapter, 1, &scale) == 0);
+                GGML_ASSERT(wears(fresh, adapter));
                 llama_opt_init(fresh, model, lopt);
                 llama_batch retained = llama_opt_batch_init(WINDOW - r0);
                 walk_batch_clear(retained);
@@ -3115,7 +3183,7 @@ int main(int argc, char ** argv) {
                 rewind(weights); rewind(optimizer);
                 GGML_ASSERT(llama_opt_state_restore(fresh, adapter, weights, optimizer, "after-revoke"));
                 GGML_ASSERT(adapter_params(adapter) == weights_learned);
-                GGML_ASSERT(llama_set_adapters_lora(fresh, &adapter, 1, &scale) == 0);
+                GGML_ASSERT(wears(fresh, adapter));
                 decode_span(fresh, 0, tokens.data(), 0, r0);
                 GGML_ASSERT(tiled_reply(fresh));
                 const std::vector<float> fresh_next = adapter_params(adapter);
@@ -3135,7 +3203,7 @@ int main(int argc, char ** argv) {
                 rewind(weights); rewind(optimizer);
                 GGML_ASSERT(llama_opt_state_restore(ctx, adapter, weights, optimizer, "after-revoke"));
                 GGML_ASSERT(adapter_params(adapter) == weights_learned);
-                GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+                GGML_ASSERT(wears(ctx, adapter));
                 fclose(weights); fclose(optimizer);
                 std::remove(kept.c_str());
             }
@@ -3166,7 +3234,7 @@ int main(int argc, char ** argv) {
             FILE * optimizer = tmpfile();
             GGML_ASSERT(weights && optimizer && llama_opt_state_write(ctx, optimizer, "fixture-generation"));
             adapter->alora_invocation_tokens.clear();
-            GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+            GGML_ASSERT(wears(ctx, adapter));
             GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
             GGML_ASSERT(llama_opt_learn(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, nullptr));
             const auto uninterrupted_next = adapter_params(adapter);
@@ -3213,7 +3281,7 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(!adapter->restore_quarantined && adapter_params(adapter) == saved);
             GGML_ASSERT(adapter->ab_map.begin()->second.a == old_a);
             adapter->alora_invocation_tokens.clear();
-            GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+            GGML_ASSERT(wears(ctx, adapter));
             GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
             llama_batch retained = llama_opt_batch_init(WINDOW - r0);
             walk_batch_clear(retained);
@@ -3247,7 +3315,7 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(adapter_params(adapter) == saved && !adapter->restore_quarantined);
             // A genuinely fresh context must restore without a warmup update or cache insertion.
             llama_context * fresh = two_seq_ctx();
-            GGML_ASSERT(llama_set_adapters_lora(fresh, &adapter, 1, &scale) == 0);
+            GGML_ASSERT(wears(fresh, adapter));
             llama_opt_init(fresh, model, lopt);
             const auto fresh_seq = seq_state(fresh, 0);
             const auto fresh_neighbour = seq_state(fresh, 1);
@@ -3263,7 +3331,7 @@ int main(int argc, char ** argv) {
             rewind(weights); rewind(optimizer);
             GGML_ASSERT(llama_opt_state_restore(fresh, adapter, weights, optimizer, "fixture-generation"));
             adapter->alora_invocation_tokens.clear();
-            GGML_ASSERT(llama_set_adapters_lora(fresh, &adapter, 1, &scale) == 0);
+            GGML_ASSERT(wears(fresh, adapter));
             decode_span(fresh, 0, tokens.data(), 0, r0);
             GGML_ASSERT(llama_opt_learn(fresh, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, nullptr));
             const auto cold_next = adapter_params(adapter);
@@ -3287,6 +3355,10 @@ int main(int argc, char ** argv) {
         std::vector<float> got(before.size());
         for (size_t i = 0; i < got.size(); ++i) {
             got[i] = after[i] - before[i];
+        }
+        if (g_frozen && adapter_params(g_frozen) != frozen_before) {
+            fprintf(stderr, "FAILED: the lesson changed a gene it only read with\n");
+            ++failures;
         }
         printf("  live sequence: learned=%d \"%s\"\n", (int) learned, learned ? "" : "see the log");
         const auto & want_live = getenv("WALK_LIVE_PINNED") ? want_pinned : (streams ? want_f16 : want_f32);
