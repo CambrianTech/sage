@@ -82,6 +82,8 @@ public:
     void begin(uint64_t move, bool out);
     // A copy of hers is about to be queued on `backend` (`timing`: its timed events, or nullptr).
     void before_copy(ggml_backend_t backend, const struct ggml_backend_timed_events_i * timing);
+    // Count only accepted submissions, including a partial move whose next run was refused.
+    void submitted() { ++n_copies; }
     // The move's copies are all queued: one event after them on each backend they went to.
     void seal();
     // The CPU is about to read, grow or free her rows: waits for every move of hers still in flight, and for nothing
@@ -124,6 +126,10 @@ public:
     // From the context's backends: each one whose device offers pinned host memory copies on its own queue.
     void build(const std::vector<ggml_backend_ptr> & backends);
     bool built() const { return ready; }
+
+    // One physical run. Caller fences mapped memory first, and owns both
+    // streams through pending.seal() and completion, including after refusal.
+    bool copy_run(const ggml_tensor * src, ggml_tensor * dst, size_t src_first, size_t dst_first, size_t count, llama_persona_pending & pending) const;
 
     // The memory her rows are held in: the device's pinned host memory, or nullptr (plain host memory, synchronous copies).
     ggml_backend_buffer_type_t rows_type() const { return pinned; }
