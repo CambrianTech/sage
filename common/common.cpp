@@ -2620,6 +2620,14 @@ bool common_lora_write_fresh(const llama_model * model, const std::string & path
     gguf_set_val_str(out, "general.architecture", arch);
     gguf_set_val_str(out, "adapter.type", "lora");
     gguf_set_val_f32(out, "adapter.lora.alpha", alpha);
+    {
+        // Continuum: this is where a lineage begins. From the system's own randomness, never `seed`: one seed written twice
+        // is two adapters
+        std::random_device random;
+        char lineage[33];
+        snprintf(lineage, sizeof(lineage), "%08x%08x%08x%08x", (unsigned) random(), (unsigned) random(), (unsigned) random(), (unsigned) random());
+        gguf_set_val_str(out, LLAMA_ADAPTER_LINEAGE, lineage);
+    }
 
     std::mt19937 rng(seed);
     for (const auto & s : shapes) {

@@ -661,7 +661,10 @@ int32_t llama_adapter_lora_save(const struct llama_adapter_lora * adapter, const
         gguf_set_arr_data(out.get(), llm_kv(LLM_KV_ADAPTER_ALORA_INVOCATION_TOKENS).c_str(),
             GGUF_TYPE_UINT32, adapter->alora_invocation_tokens.data(), adapter->alora_invocation_tokens.size());
     }
-
+    // Continuum: a version of the adapter it was loaded as (LLAMA_ADAPTER_LINEAGE)
+    if (const auto lineage = adapter->gguf_kv.find(LLAMA_ADAPTER_LINEAGE); lineage != adapter->gguf_kv.end()) {
+        gguf_set_val_str(out.get(), LLAMA_ADAPTER_LINEAGE, lineage->second.c_str());
+    }
 
     for (const auto & [name, ab] : adapter->ab_map) {
         for (const ggml_tensor * src : { ab.a, ab.b }) {
