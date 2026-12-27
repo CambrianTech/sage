@@ -37,7 +37,9 @@ struct llama_adapter_set_entry {
         return adapter == other.adapter && serial == other.serial && scale == other.scale;
     }
     bool operator<(const llama_adapter_set_entry & other) const {
-        return std::tie(adapter, serial, scale) < std::tie(other.adapter, other.serial, other.scale);
+        // by load, never by address: a set's deltas are added in this order, and an address differs from run to run, so
+        // the same lesson took one of two steps a rounding apart (2026-12-27)
+        return std::tie(serial, adapter, scale) < std::tie(other.serial, other.adapter, other.scale);
     }
 };
 
