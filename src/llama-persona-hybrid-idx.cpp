@@ -98,7 +98,10 @@ void llama_memory_hybrid_idx::persona_commit_rewind(llama_seq_id seq_id, const l
 // Her storage: the hybrid's run (attention, then recurrent), then her indexer keys at a page boundary. The indexer
 // caches one cell a position as the attention does, so a mind's rows are the same number in both. On a stream of her
 // own the indexer cache pages as the attention does (llama-kv-cache-pages.cpp), so her keys are viewed in place too.
-size_t llama_memory_hybrid_idx::persona_storage_bytes() const {
+size_t llama_memory_hybrid_idx::persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch) const {
+    if (pitch) {
+        return 0; // pooled index keys have an independent layout
+    }
     const size_t both = llama_memory_hybrid::persona_storage_bytes();
     const size_t idx  = mem_idx == nullptr ? 0 : mem_idx->persona_storage_bytes();
     return both == 0 || idx == 0 ? both : llama_persona_view::after(both) + idx;

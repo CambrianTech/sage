@@ -140,7 +140,10 @@ llama_memory_recurrent::persona_slot llama_memory_recurrent::persona_slot_tensor
     return slot;
 }
 
-size_t llama_memory_recurrent::persona_storage_bytes() const {
+size_t llama_memory_recurrent::persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch) const {
+    if (pitch) {
+        return 0;
+    }
     return llama_persona_view::bytes(persona_slot_tensors().t);
 }
 
@@ -185,8 +188,8 @@ uint32_t llama_memory_hybrid::persona_page_rows() const {
 
 // The hybrid: her attention storage first, her recurrent storage after it at a page boundary, in one run of memory.
 // A memory whose recurrent half has no storage (not the Core's one cell) moves her recurrent rows by copy.
-size_t llama_memory_hybrid::persona_storage_bytes() const {
-    const size_t attn = mem_attn->persona_storage_bytes();
+size_t llama_memory_hybrid::persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch) const {
+    const size_t attn = mem_attn->persona_storage_bytes(pitch);
     const size_t recr = mem_recr->persona_storage_bytes();
     if (attn == 0) {
         return 0;
@@ -202,7 +205,7 @@ bool llama_memory_hybrid::persona_storage_viewable() const {
 }
 
 llama_persona_move llama_memory_hybrid::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
-    const size_t attn_bytes = mem_attn->persona_storage_bytes();
+    const size_t attn_bytes = mem_attn->persona_storage_bytes(blocks.kv.storage.pitch);
     const size_t recr_bytes = mem_recr->persona_storage_bytes();
     if (recr_bytes == 0) {
         return mem_attn->persona_attach_storage(blocks, base, bytes);
