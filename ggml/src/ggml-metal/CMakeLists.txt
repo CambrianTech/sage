@@ -17,6 +17,7 @@ ggml_add_backend_library(ggml-metal
                          ggml-metal-timing-ops.m
                          ggml-metal-replay.m
                          ggml-metal-residency.m
+                         ggml-metal-frame.m
                          ggml-metal-residency-counts.cpp
                         )
 
