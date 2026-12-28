@@ -244,3 +244,7 @@ add_executable(test-moe-residency test-moe-residency.cpp)
 target_compile_features(test-moe-residency PRIVATE cxx_std_17)
 target_include_directories(test-moe-residency PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-moe-residency COMMAND test-moe-residency)
+
+# Needs a model that streams audio input, so it is built and not registered: a listener's S16 sound, taken part by part,
+# gives the rows of the whole clip.
+llama_build(test-audio-stream-rows.cpp LINK mtmd)
