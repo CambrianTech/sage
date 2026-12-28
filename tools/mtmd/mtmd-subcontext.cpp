@@ -2674,9 +2674,8 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
     auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
-    submission.joined(status == GGML_STATUS_SUCCESS);
-    if (status != GGML_STATUS_SUCCESS) {
-        LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
+    if (!submission.joined(status == GGML_STATUS_SUCCESS)) {
+        LOG_ERR("%s: projector execution failed (graph status %d)\n", __func__, status);
         return false;
     }
 

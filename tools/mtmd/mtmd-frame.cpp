@@ -56,10 +56,13 @@ void frame_submission::retire(bool success) noexcept {
     }
 }
 
-void frame_submission::joined(bool success) noexcept {
-    // ggml_backend_sched_graph_compute joins even a failed graph.
+bool frame_submission::joined(bool success) noexcept {
+    // The scheduler already joined the graph. An asynchronous device may
+    // have accepted the enqueue but failed while executing it.
+    const bool landed = success && (!pending || !ggml_backend_failed(pending));
     pending = nullptr;
-    retire(success);
+    retire(landed);
+    return landed;
 }
 
 frame_submission::~frame_submission() {

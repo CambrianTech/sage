@@ -14,7 +14,7 @@ public:
     frame_submission(const frame_submission &) = delete;
     frame_submission & operator=(const frame_submission &) = delete;
     bool begin(const mtmd_frame & source, const mtmd_frame_target & target);
-    void joined(bool success) noexcept;
+    bool joined(bool success) noexcept;
     ~frame_submission();
 };
 }
