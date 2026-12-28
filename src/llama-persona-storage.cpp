@@ -168,8 +168,11 @@ bool llama_kv_cache::persona_clear_view() {
 }
 
 // The bytes one mind's storage takes: one stream slot (0: KV on more than one device).
-size_t llama_kv_cache::persona_storage_bytes() const {
-    return llama_persona_view::bytes(storage_shape(persona_slot_tensors(), persona_pool(), persona_rows).t);
+size_t llama_kv_cache::persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch) const {
+    if (pitch && (persona_pool() || v_trans)) {
+        return 0;
+    }
+    return llama_persona_view::bytes(storage_shape(persona_slot_tensors(), persona_pool(), persona_rows).t, pitch);
 }
 
 // Whether her storage can be memory the caller owns (a mapped file): the KV device wraps host memory. Where it cannot
@@ -189,10 +192,12 @@ llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks &
     const storage_shape shape(persona_slot_tensors(), persona_pool(), persona_rows);
     using llama_persona_view::viewing;
     const viewing how = persona_paged() ? viewing::by_page : persona_by_pointer() ? viewing::whole : viewing::copied;
-    const llama_persona_move attached = llama_persona_view::attach(shape.t, base, bytes, how, built);
+    const auto pitch = part.storage.pitch;
+    const llama_persona_move attached = llama_persona_view::attach(shape.t, base, bytes, how, built, pitch);
     if (attached == llama_persona_move::done) {
         part.storage = split(std::move(built));
-        part.storage.attached_bytes = llama_persona_view::bytes(shape.t);
+        part.storage.pitch = pitch;
+        part.storage.attached_bytes = llama_persona_view::bytes(shape.t, pitch);
     }
     return attached;
 }
@@ -214,7 +219,7 @@ llama_kv_storage llama_kv_cache::persona_scratch_storage(void * base, size_t byt
 // while no stream views it (her blocks are built once, before any bind).
 llama_kv_storage::llama_kv_storage(llama_kv_storage && other) noexcept
     : ctxs(std::move(other.ctxs)), bufs(std::move(other.bufs)), k(std::move(other.k)), v(std::move(other.v)),
-      pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), device_views(other.device_views), by_page(other.by_page),
+      pages(std::move(other.pages)), dev(other.dev), attached_bytes(other.attached_bytes), pitch(other.pitch), device_views(other.device_views), by_page(other.by_page),
       n_pages(other.n_pages), let_go(std::move(other.let_go)) {
     GGML_ASSERT(other.viewer == nullptr && "a viewed storage never moves");
     GGML_ASSERT(other.never_lent() && "a storage in a borrow, or revoked from one, never moves");
@@ -230,6 +235,7 @@ llama_kv_storage & llama_kv_storage::operator=(llama_kv_storage && other) noexce
     pages = std::move(other.pages);
     dev   = other.dev;
     attached_bytes = other.attached_bytes;
+    pitch = other.pitch;
     device_views   = other.device_views;
     by_page        = other.by_page;
     n_pages        = other.n_pages;

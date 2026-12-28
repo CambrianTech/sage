@@ -152,7 +152,7 @@ public:
     void persona_fence_range() const;
     bool persona_copies_queued() const; // every state tensor's copy runs on its device's queue
     bool persona_clear_view(); // zero what the memory reads now, never a parked mind's storage
-    size_t persona_storage_bytes() const override;
+    size_t persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) const override;
     bool persona_storage_viewable() const override;
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
 

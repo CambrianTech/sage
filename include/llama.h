@@ -460,6 +460,10 @@ extern "C" {
         // Continuum fork (llama-context-persona.cpp): the minds one step of a persona pool carries, known before the
         // first reserve; 0 = every sequence (n_seq_max)
         uint32_t n_seq_step;
+
+        // Each pooled batch is an independent sequence. Allows a decoder to
+        // omit persistent KV when it can process the entire sequence at once.
+        bool independent_embeddings;
     };
 
     struct llama_model_tensor_override {
@@ -1175,6 +1179,9 @@ extern "C" {
     // generation) is read as one holding her rows: the migration of minds a format-1 stop preserved. file_mismatch and
     // io_error leave her as she was. Bind her afterwards as after a save.
     LLAMA_API int32_t llama_persona_write_file(const struct llama_persona * persona, const char * path, uint64_t generation);
+    // Check the record before opening its mapped storage. On success the fresh blocks retain
+    // its physical plane pitch for attach. read_file still checks the record before commit.
+    LLAMA_API int32_t llama_persona_file_storage(const struct llama_context * ctx, struct llama_persona * persona, const char * path, uint64_t generation, size_t * bytes);
     LLAMA_API int32_t llama_persona_read_file(struct llama_persona * persona, const char * path, uint64_t generation);
 
     LLAMA_API const char * llama_persona_status_name(int32_t status);
