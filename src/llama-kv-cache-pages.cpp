@@ -21,6 +21,7 @@
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
+#include "llama-persona-view.h"
 
 #include <algorithm>
 #include <map>
@@ -124,6 +125,10 @@ bool llama_kv_cache::persona_pages_plan(const std::vector<ggml_backend_buffer_ty
     for (ggml_backend_buffer_type_t buft : bufts) {
         if (!ggml_backend_buft_reserves(buft)) {
             LLAMA_LOG_INFO("%s: %s reads no page tables: streams move by copy\n", __func__, ggml_backend_buft_name(buft));
+            return false;
+        }
+        if (!llama_persona_view::wraps_host_memory(buft)) { // her pages are host memory, which this device cannot read in place
+            LLAMA_LOG_INFO("%s: %s has its own memory: streams move by copy\n", __func__, ggml_backend_buft_name(buft));
             return false;
         }
     }
