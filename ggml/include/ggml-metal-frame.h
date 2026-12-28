@@ -24,8 +24,10 @@ struct ggml_metal_frame_target {
 // orders its next work behind it, so the graph that reads the input never runs
 // ahead of the write, and ggml_backend_synchronize waits for it. Return NULL to
 // refuse: a refusal leaves nothing committed. One buffer, so there is no
-// partly queued frame. Never retain the target or its fields. Keep the source
-// and scratch memory alive until the graph that reads the input has completed.
+// partly queued frame. Never retain the target or its fields. Keep the returned
+// buffer alive until this call returns: the backend takes its reference before
+// then. Keep the source and scratch memory alive until the graph that reads the
+// input has completed.
 //
 // What a failure costs, so the caller can settle it:
 //  - a returned buffer that is not committed, or is on another queue, is
