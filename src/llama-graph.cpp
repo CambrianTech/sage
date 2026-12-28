@@ -691,6 +691,19 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 
     const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type, bool causal, const int32_t * scope) {
         using T = std::remove_reference_t<decltype(*data)>;
+        bool triangle = causal && !scope && !hparams.use_alibi && swa_type == LLAMA_SWA_TYPE_NONE && ubatch->n_seqs_unq == 1;
+        for (int i = 1; triangle && i < n_tokens; ++i) {
+            triangle = ubatch->pos[i-1] < ubatch->pos[i];
+        }
+        if (triangle) {
+            const T zero = llama_cast<T>(0.0f), masked = llama_cast<T>(-INFINITY);
+            for (int i = 0; i < n_tokens; ++i) {
+                auto * row = data + i*n_kv;
+                std::fill(row, row + i + 1, zero);
+                std::fill(row + i + 1, row + n_kv, masked);
+            }
+            return;
+        }
         std::fill(data, data + ne, llama_cast<T>(-INFINITY));
 
         for (int i1 = 0; i1 < n_tokens; ++i1) {
@@ -3530,8 +3543,10 @@ ggml_tensor * llm_graph_context::build_attn(
     // the KV values and the KQ bias are padded with zeros up to the KV dimension of the mask
     const int64_t n_kv_pad = kq_mask->ne[0] - k->ne[2];
 
-    k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
-    v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
+    if (n_kv_pad) {
+        k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
+        v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
+    }
 
     if (kq_b) {
         kq_b = ggml_pad(ctx0, kq_b, n_kv_pad, 0, 0, 0);

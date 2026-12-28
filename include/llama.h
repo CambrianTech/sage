@@ -460,6 +460,10 @@ extern "C" {
         // Continuum fork (llama-context-persona.cpp): the minds one step of a persona pool carries, known before the
         // first reserve; 0 = every sequence (n_seq_max)
         uint32_t n_seq_step;
+
+        // Each pooled batch is an independent sequence. Allows a decoder to
+        // omit persistent KV when it can process the entire sequence at once.
+        bool independent_embeddings;
     };
 
     struct llama_model_tensor_override {
