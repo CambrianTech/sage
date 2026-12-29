@@ -4784,6 +4784,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
+        // Continuum fork (ggml-metal-timing.h): what this kernel reads, for a graph run per op
+        ggml_metal_timing_note_read(ne11_attn, nb11_attn, n_kv_max_padded,
+                (use_sparse ? 1 : 0) | (has_rows ? 2 : 0) | (paged_k ? 4 : 0) | (has_kvpad ? 8 : 0) | 16 |
+                ((long long) kv_type << 8) | ((long long) nsg << 16) | ((long long) nwg << 20) | ((long long) nqptg << 28));
+
         if (nwg == 1) {
             // using 1 workgroup -> write the result directly into dst
             ggml_metal_encoder_set_buffer(enc, bid_pad, 6);

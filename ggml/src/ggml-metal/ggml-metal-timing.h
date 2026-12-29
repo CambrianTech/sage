@@ -34,7 +34,12 @@ bool ggml_metal_timing_per_op(void);
 // ops that ran, their ggml_op, GPU seconds and kernels; returns how many.
 void ggml_metal_timing_profile_next(void);
 // `again`: seconds of the same kernels run once more straight after, for the ops that can (an attention); 0 otherwise.
-int  ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long long * groups, long long * threads, double * again, int cap);
+int  ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long long * groups, long long * threads, double * again, long long * read, int cap);
+// What a kernel reads, said by the op that encodes it (an attention): the K/V rows it attends over, the bytes of one,
+// the cells each query row lists (0 when it attends them all) and its variant, a bit set: 1 sparse, 2 row lists,
+// 4 paged K/V, 8 padded tail, 16 the vec kernel; bits 8-15 the K/V type it reads, 16-19 simdgroups, 20-27 workgroups,
+// 28-31 queries per threadgroup. `read` of ggml_metal_timing_last_ops is four of these per op, its last kernel's.
+void ggml_metal_timing_note_read(long long rows, long long row_bytes, long long listed, long long variant);
 // The work a kernel hands the device: its threadgroups and the threads in each. Kept by leading op for a graph run per
 // op (two computes of one shape that differ in time and not in work differ in what they read, not in what they run).
 void ggml_metal_timing_note_dispatch(long long groups, long long threads_per_group);
