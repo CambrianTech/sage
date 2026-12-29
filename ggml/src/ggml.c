@@ -5592,7 +5592,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
+        GGML_ASSERT(mask && (mask->type == GGML_TYPE_I32 || mask->ne[0] == kv_rows->ne[0]));
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
@@ -5603,7 +5603,8 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        // an I32 mask is the selection itself: per query row, the list of key positions it attends, ascending, -1 padded
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 

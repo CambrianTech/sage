@@ -14,6 +14,8 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+// the lists are the selection itself (an I32 mask): a listed key is attended with no bias, no mask is read
+constant bool    FC_flash_attn_ext_vec_has_list   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -274,7 +276,7 @@ kernel void kernel_flash_attn_ext_vec(
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         const int i11 = spidx[tiisg];
                         if ((iq1*Q + qq) < args.ne01 && i11 >= 0) {
-                            sm[qq*C + tiisg] = pm[qq][i11];
+                            sm[qq*C + tiisg] = FC_flash_attn_ext_vec_has_list ? (half) 0.0h : pm[qq][i11];
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
                         }
