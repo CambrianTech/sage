@@ -9,6 +9,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-tuning.h"
+#include "../ggml-attn-select.h" // Continuum fork: a sparse attention's selection, one owner for every backend
 
 #include <cassert>
 #include <algorithm>
@@ -3598,9 +3599,9 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
     int32_t n_kv_max = 0;
     memcpy(&n_kv_max, ((const int32_t *) op->op_params) + 4, sizeof(n_kv_max));
 
-    // selection lists (an I32 mask): the lists are the source, their length is the bound
-    if (op->src[3] && op->src[3]->type == GGML_TYPE_I32) {
-        n_kv_max = (int32_t) op->src[3]->ne[0];
+    // the lists arrive made (ggml-attn-select.h): their length is the bound
+    if (ggml_attn_select_listed(op)) {
+        n_kv_max = (int32_t) ggml_attn_select_len(op);
     }
 
     if (n_kv_max <= 0) {
@@ -3913,7 +3914,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
     const int n_kv_max = ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op);
 
     // selection lists arrive made: nothing is gathered
-    if (n_kv_max <= 0 || op->src[3]->type == GGML_TYPE_I32) {
+    if (n_kv_max <= 0 || ggml_attn_select_listed(op)) {
         return 0;
     }
 
@@ -4053,7 +4054,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const bool use_sparse = n_kv_max_sparse > 0;
     const int n_kv_max_padded = use_sparse ? GGML_PAD(n_kv_max_sparse, OP_FLASH_ATTN_EXT_VEC_NCPSG) : 0;
     // selection lists (an I32 mask): the vec kernel reads them where they are
-    const bool has_list = use_sparse && op->src[3]->type == GGML_TYPE_I32;
+    const bool has_list = use_sparse && ggml_attn_select_listed(op);
     GGML_ASSERT(!has_list || n_kv_max_padded == n_kv_max_sparse);
 
     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous buffer of the
