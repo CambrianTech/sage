@@ -30,6 +30,10 @@ static inline device const char * paged_at(device const char * view, uint64_t vi
         return view + o;
     }
     const uint64_t r = view_offs + o;
+    // a page of a power-of-two size is found by a shift: a 64-bit divide per row and thread is most of a listed read
+    if ((page_bytes & (page_bytes - 1)) == 0) {
+        return (device const char *) pages + pages[r >> ctz(page_bytes)] + (r & (page_bytes - 1));
+    }
     return (device const char *) pages + pages[r / page_bytes] + r % page_bytes;
 }
 
@@ -39,6 +43,10 @@ static inline device char * paged_at(device char * view, uint64_t view_offs, uin
         return view + o;
     }
     const uint64_t r = view_offs + o;
+    // a page of a power-of-two size is found by a shift: a 64-bit divide per row and thread is most of a listed read
+    if ((page_bytes & (page_bytes - 1)) == 0) {
+        return (device char *) pages + pages[r >> ctz(page_bytes)] + (r & (page_bytes - 1));
+    }
     return (device char *) pages + pages[r / page_bytes] + r % page_bytes;
 }
 
