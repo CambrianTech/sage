@@ -173,6 +173,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
     )
     set_tests_properties(test-persona-blocks-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # independent embedding windows without persistent KV give the cached path's vectors (by hand on a node's own model
+    # and device: -m a Qwen3 embedding model, -ngl 99)
+    llama_build(test-embed-independent.cpp)
+    llama_test(
+        test-embed-independent
+        NAME test-embed-independent-qwen3
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen3-dense.gguf"
+    )
+    set_tests_properties(test-embed-independent-qwen3 PROPERTIES FIXTURES_REQUIRED generate-models)
     # a mind saved in a wide window, restored into a narrow one over the same storage, and back: her planes stay where the
     # wide window put them, so her next tokens equal a control's (llama_persona_file_storage)
     llama_build(test-persona-pitch.cpp)
