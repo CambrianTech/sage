@@ -2808,6 +2808,18 @@ ggml_backend_t mtmd_frame_backend(const mtmd_context * ctx) {
     return ctx && ctx->ctx_v ? ctx->ctx_v->backends.backend : nullptr;
 }
 
+size_t mtmd_image_compute_bytes(mtmd_context * ctx) {
+    if (!ctx || !ctx->ctx_v) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    size_t bytes = 0;
+    for (const auto & [device, taken] : ctx->ctx_v->backends.get_mem_compute()) {
+        bytes += taken;
+    }
+    return bytes;
+}
+
 bool mtmd_describe_frame(const mtmd_context * ctx, const mtmd_input_chunk * chunk,
                          mtmd_frame_profile * profile) {
     if (!profile || !ctx || !ctx->ctx_v || !chunk || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE ||
@@ -2841,9 +2853,6 @@ enum mtmd_rows_status mtmd_encode_rows(mtmd_context * ctx, const mtmd_input_chun
     const ggml_tensor * out = llama_device_rows_tensor(rows);
     if (out->ne[0] != ctx->n_embd_out() || at < 0 || (int64_t) image.n_tokens() > out->ne[1] - at) {
         return MTMD_ROWS_NO_ROOM;
-    }
-    if (!ggml_backend_supports_buft(ctx->ctx_v->backends.backend, ggml_backend_buffer_get_type(out->buffer))) {
-        return MTMD_ROWS_NO_DEVICE;
     }
 
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);

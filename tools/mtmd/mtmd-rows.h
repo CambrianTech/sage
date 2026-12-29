@@ -13,14 +13,20 @@ struct mtmd_rows_sink {
     int64_t             n    = 0;
 };
 
-// The two nodes that write a built graph's output into its sink. They live here, not in the graph's own metadata, so
-// this must outlive the graph's compute.
+// What takes a built graph's output into its sink, wherever the sink's memory is. The nodes live here, not in the
+// graph's own metadata, so this must outlive the graph's compute.
 class mtmd_rows_tail {
 public:
-    // Append them to `gf`, whose last node is its output [n_embd, tokens, ...]. False, appending nothing: that is not the
-    // sink's `n` rows of its width, or they do not fit it.
-    bool append(ggml_cgraph * gf, const mtmd_rows_sink & sink);
+    // `gf`'s last node is its output [n_embd, tokens, ...], computed on `backend`. Where that backend writes the sink's
+    // memory the graph itself writes it; otherwise the output is kept for `deliver`. False, changing nothing: that is
+    // not the sink's `n` rows of its width, or they do not fit it.
+    bool append(ggml_cgraph * gf, const mtmd_rows_sink & sink, ggml_backend_t backend);
+
+    // After the graph's compute: a sink on another device is written now, device to device or through host memory.
+    void deliver();
 
 private:
     ggml_context_ptr ctx;
+    ggml_tensor * from = nullptr; // kept only for a sink the graph's backend does not write
+    ggml_tensor * into = nullptr;
 };
