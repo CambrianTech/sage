@@ -98,13 +98,37 @@ void llama_memory_hybrid_idx::persona_commit_rewind(llama_seq_id seq_id, const l
 // Her storage: the hybrid's run (attention, then recurrent), then her indexer keys at a page boundary. The indexer
 // caches one cell a position as the attention does, so a mind's rows are the same number in both. On a stream of her
 // own the indexer cache pages as the attention does (llama-kv-cache-pages.cpp), so her keys are viewed in place too.
-size_t llama_memory_hybrid_idx::persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch) const {
-    if (pitch) {
-        return 0; // pooled index keys have an independent layout
+namespace {
+// The indexer pools keys within rows, but its cache has the same cell capacity
+// as attention. Each cache computes its own byte strides from that row count.
+struct indexed_storage {
+    size_t offset = 0;
+    size_t total  = 0;
+
+    indexed_storage(size_t hybrid, const llama_kv_cache * keys, std::optional<llama_persona_view::plane_pitch> pitch) {
+        // No single-device mapping (for example, keys split across devices):
+        // move the index rows inline, as persona_check_save and read_record do.
+        // A refused *pitch* on otherwise mappable keys must still refuse the quote.
+        const size_t bytes = keys ? keys->persona_storage_bytes(pitch) : 0;
+        if (!keys || (!bytes && (!pitch || !keys->persona_storage_bytes()))) {
+            total = hybrid;
+            return;
+        }
+        offset = llama_persona_view::after(hybrid);
+        if (hybrid && bytes && offset >= hybrid && bytes <= SIZE_MAX - offset) {
+            total = offset + bytes;
+        }
     }
-    const size_t both = llama_memory_hybrid::persona_storage_bytes();
-    const size_t idx  = mem_idx == nullptr ? 0 : mem_idx->persona_storage_bytes();
-    return both == 0 || idx == 0 ? both : llama_persona_view::after(both) + idx;
+};
+} // namespace
+
+size_t llama_memory_hybrid_idx::persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch) const {
+    return persona_extents(pitch).mapped;
+}
+
+llama_memory_i::storage_extents llama_memory_hybrid_idx::persona_extents(std::optional<llama_persona_view::plane_pitch> pitch) const {
+    const size_t hybrid = llama_memory_hybrid::persona_storage_bytes(pitch);
+    return {hybrid, indexed_storage(hybrid, mem_idx.get(), pitch).total};
 }
 
 // Viewed where both of her K/V caches are: her attention (the hybrid's answer) and her indexer keys.
@@ -134,23 +158,26 @@ bool llama_memory_hybrid_idx::persona_pool_set_rows(uint32_t rows) {
 }
 
 llama_persona_move llama_memory_hybrid_idx::persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
-    const size_t both = llama_memory_hybrid::persona_storage_bytes();
-    const size_t idx  = mem_idx == nullptr ? 0 : mem_idx->persona_storage_bytes();
-    if (idx == 0) {
-        return llama_memory_hybrid::persona_attach_storage(blocks, base, bytes);
-    }
-    const size_t at = llama_persona_view::after(both);
-    if (base == nullptr || bytes < at + idx) {
+    const auto pitch = blocks.kv.storage.pitch;
+    const indexed_storage layout(llama_memory_hybrid::persona_storage_bytes(pitch), mem_idx.get(), pitch);
+    const size_t at = layout.offset;
+    if (base == nullptr || !layout.total || bytes < layout.total) {
         return base == nullptr ? llama_persona_move::unsupported : llama_persona_move::layout_mismatch;
+    }
+    if (!at) {
+        return llama_memory_hybrid::persona_attach_storage(blocks, base, bytes);
     }
     blocks.idx_layout.drop(); // new storage under her: whatever layout she kept named the old rows
     const llama_persona_move attached = llama_memory_hybrid::persona_attach_storage(blocks, base, at);
     if (attached != llama_persona_move::done) {
         return attached;
     }
-    const llama_persona_move keys = mem_idx->persona_attach_storage(blocks, static_cast<char *>(base) + at, bytes - at);
+    blocks.idx.storage.pitch = pitch;
+    const llama_persona_move keys = mem_idx->persona_attach_storage(blocks, static_cast<char *>(base) + at, layout.total - at);
     if (keys != llama_persona_move::done) {
-        blocks.kv.storage = llama_kv_storage {}; // none of it or all of it
+        blocks.kv.storage = llama_kv_storage {};
+        blocks.rs.storage = {};
+        blocks.idx.storage.pitch.reset();
     }
     return keys;
 }

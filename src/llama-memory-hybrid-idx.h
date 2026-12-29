@@ -98,6 +98,7 @@ public:
     // her indexer keys follow her attention and recurrent storage in her one run of memory, in a pool or on a stream
     // of her own (where both caches page): llama-persona-hybrid-idx.cpp
     size_t persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) const override;
+    storage_extents persona_extents(std::optional<llama_persona_view::plane_pitch> pitch) const override;
     bool persona_pool_set_rows(uint32_t rows) override;
     bool persona_reserve_outgrown() override;
     llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) override;

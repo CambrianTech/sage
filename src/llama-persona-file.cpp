@@ -453,7 +453,7 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
         w.rows(b.idx.k);
         w.rows(b.idx.v);
     }
-    write_cells(w, b.idx.cells, b.seq);
+    write_cells(w, b.idx.cells, b.seq, b.idx.storage.pitch);
     // her lived routing: its flags (positions x layers), then ids per flag, each one transfer
     const auto & routing = persona->routing;
     const uint32_t n_used = routing.lived.empty() ? 0 : (uint32_t) (routing.ids.size() / routing.lived.size());
@@ -532,19 +532,19 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
                 return refuse("expected fresh blocks and rows fitting the live stream");
             }
             std::optional<llama_persona_view::plane_pitch> pitch;
-            size_t expected = memory->persona_storage_bytes();
-            if (expected != storage_bytes) {
+            auto expected = memory->persona_extents(pitch);
+            if (expected.recorded != storage_bytes) {
                 if (b.kv.pool_most || capacity <= limit || used > capacity) {
                     return refuse("the saved backing cannot cover the live stream");
                 }
                 pitch.emplace(capacity);
-                expected = memory->persona_storage_bytes(pitch);
+                expected = memory->persona_extents(pitch);
             }
-            if (!expected || expected != storage_bytes) {
+            if (!expected.mapped || expected.recorded != storage_bytes) {
                 return refuse("the physical plane layout disagrees with the saved extent");
             }
             b.kv.storage.pitch = pitch;
-            *mapping = expected;
+            *mapping = expected.mapped;
             return (int32_t) llama_persona_move::done;
         }
         if (rows_in == ROWS_IN_STORAGE && (storage_bytes == 0 || storage_bytes != b.kv.storage.attached_bytes)) {
@@ -620,7 +620,7 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
                 || (!rows_here && !b.idx.storage.held() && (!r.rows(idx_k, idx_k_bytes) || !r.rows(idx_v, idx_v_bytes)))) {
             return r.ok ? refuse("the record's indexer rows are not the lengths this memory's have") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
-        if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored); got != cells_read::done) {
+        if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored, b.idx.storage.pitch); got != cells_read::done) {
             return got == cells_read::mismatch ? refuse("an indexer cell in the record lies outside this stream") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
     } else if (b.idx.rows_layout != 0) {

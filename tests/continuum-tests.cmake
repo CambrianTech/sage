@@ -179,6 +179,36 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
     )
     set_tests_properties(test-persona-blocks-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # independent embedding windows without persistent KV give the cached path's vectors (by hand on a node's own model
+    # and device: -m a Qwen3 embedding model, -ngl 99)
+    llama_build(test-embed-independent.cpp)
+    llama_test(
+        test-embed-independent
+        NAME test-embed-independent-qwen3
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen3-dense.gguf"
+    )
+    set_tests_properties(test-embed-independent-qwen3 PROPERTIES FIXTURES_REQUIRED generate-models)
+    # a mind saved in a wide window, restored into a narrow one over the same storage, and back: her planes stay where the
+    # wide window put them, so her next tokens equal a control's (llama_persona_file_storage)
+    llama_build(test-persona-pitch.cpp)
+    llama_test(
+        test-persona-pitch
+        NAME test-persona-pitch-hybrid
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
+    )
+    set_tests_properties(test-persona-pitch-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    llama_test(
+        test-persona-pitch
+        NAME test-persona-pitch-indexer
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf"
+    )
+    set_tests_properties(test-persona-pitch-indexer PROPERTIES FIXTURES_REQUIRED generate-models)
+    # Two indexed layers exercise the physical stride between their planes.
+    llama_test(test-persona-pitch NAME test-persona-pitch-indexer-deep LABEL main ARGS -m "${DEEP_MODEL_DIR}/qwen4exp-moe.gguf")
+    set_tests_properties(test-persona-pitch-indexer-deep PROPERTIES FIXTURES_REQUIRED generate-deep-model)
     # the Core's one stream over a window of three pages (page rows are gcd(window, 65536), so 256): a 300-token mind
     # reaches two of them and never the third, so residency is proven a page at a time
     llama_test(
