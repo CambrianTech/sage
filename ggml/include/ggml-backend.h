@@ -260,7 +260,7 @@ extern "C" {
     // measuring step: serialized, so slower than production; ask it only for a step to be explained). Then up to `cap`
     // ops that ran, read once it landed; 0 where the backend does not profile. `groups` and `threads`: the work those
     // kernels handed the device (threadgroups, and threads over all of them).
-    struct ggml_backend_op_time { enum ggml_op op; int64_t gpu_us; int32_t kernels; int64_t groups; int64_t threads; };
+    struct ggml_backend_op_time { enum ggml_op op; int64_t gpu_us; int32_t kernels; int64_t groups; int64_t threads; int64_t again_us; };
     GGML_API void ggml_backend_profile_next_graph(ggml_backend_t backend);
     GGML_API int  ggml_backend_last_graph_ops(ggml_backend_t backend, struct ggml_backend_op_time * out, int cap);
     GGML_API bool ggml_backend_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);

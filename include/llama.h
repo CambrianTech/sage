@@ -1139,7 +1139,7 @@ extern "C" {
     // once it landed, up to `cap` ops that ran: the op's name (static), its device time and kernels; returns how many,
     // 0 where no backend profiles (CPU; CUDA until it does). A profiled step has no llama_last_graph_gpu.
     // `groups` and `threads`: the work its kernels handed the device (threadgroups, and threads over all of them).
-    struct llama_op_time { const char * op; int64_t gpu_us; int32_t kernels; int64_t groups; int64_t threads; };
+    struct llama_op_time { const char * op; int64_t gpu_us; int32_t kernels; int64_t groups; int64_t threads; int64_t again_us; };
     LLAMA_API void    llama_profile_next_graph(struct llama_context * ctx);
     LLAMA_API int32_t llama_last_graph_ops(const struct llama_context * ctx, struct llama_op_time * out, int32_t cap);
     LLAMA_API bool    llama_last_graph_gpu(const struct llama_context * ctx, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);

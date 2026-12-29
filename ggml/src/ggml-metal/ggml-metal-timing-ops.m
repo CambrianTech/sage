@@ -40,6 +40,7 @@ static double last_op_seconds[GGML_OP_COUNT];
 static int    last_op_kernels[GGML_OP_COUNT];
 static long long last_op_groups[GGML_OP_COUNT];
 static long long last_op_threads[GGML_OP_COUNT];
+static double    last_op_again[GGML_OP_COUNT]; // the same kernels run once more straight after (ggml-metal-timing.h)
 static bool      noting = false; // a graph is running per op: its dispatches are counted
 static long long noted_groups = 0;
 static long long noted_threads = 0;
@@ -51,7 +52,7 @@ void ggml_metal_timing_note_dispatch(long long groups, long long threads_per_gro
     }
 }
 
-int ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long long * groups, long long * threads, int cap) {
+int ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long long * groups, long long * threads, double * again, int cap) {
     int n = 0;
     for (int o = 0; o < GGML_OP_COUNT && n < cap; ++o) {
         if (last_op_kernels[o] == 0) {
@@ -62,6 +63,7 @@ int ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long 
         kernels[n] = last_op_kernels[o];
         groups[n]  = last_op_groups[o];
         threads[n] = last_op_threads[o];
+        again[n]   = last_op_again[o];
         ++n;
     }
     return n;
@@ -115,6 +117,7 @@ int ggml_metal_timing_run_per_op(struct ggml_metal_device * dev, struct ggml_cgr
         last_op_kernels[o] = 0;
         last_op_groups[o]  = 0;
         last_op_threads[o] = 0;
+        last_op_again[o]   = 0.0;
     }
 
     // the nodes the encoder keeps (it drops views and empty tensors, and counts a fused group in kept nodes)
@@ -156,6 +159,22 @@ int ggml_metal_timing_run_per_op(struct ggml_metal_device * dev, struct ggml_cgr
                 op_seconds[lead] += cmd_buf.GPUEndTime - cmd_buf.GPUStartTime;
                 op_kernels[lead] += 1;
                 op_nodes[lead]   += covered;
+                // An attention reads K/V it does not write, so it can run again unchanged: the second run's time is the
+                // kernel's with everything it reads just read. First and second alike: the cost is the kernel's own;
+                // second much faster: the first paid to reach its memory.
+                if (lead == GGML_OP_FLASH_ATTN_EXT) {
+                    id<MTLCommandBuffer> again = [queue commandBuffer];
+                    ggml_metal_op_t op_again = ggml_metal_op_init(dev, again, gf, finfo, kept[k], n_nodes, false, false, 0);
+                    const int covered_again = ggml_metal_op_encode(op_again, 0);
+                    ggml_metal_op_free(op_again);
+                    [again commit];
+                    [again waitUntilCompleted];
+                    if (covered_again != covered || again.status != MTLCommandBufferStatusCompleted) {
+                        status = GGML_STATUS_FAILED;
+                    } else {
+                        last_op_again[lead] += again.GPUEndTime - again.GPUStartTime;
+                    }
+                }
                 k += covered;
             }
         }
