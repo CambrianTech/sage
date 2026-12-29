@@ -69,6 +69,11 @@ void         fa_vec_set_override(fa_vec_cfg_t cfg);
 void         fa_vec_clear_override();
 fa_vec_cfg_t fa_vec_baseline_cfg(int dk, int dv);
 
+// Sparse attention: the most query heads of one row a threadgroup serves (they share a K/V head and the row's lists).
+// The set is test/tune-only, as fa_vec_set_override is: 1 runs one head per threadgroup.
+int  fa_vec_heads_max();
+void fa_vec_set_heads_max(int heads);
+
 // Keyed by Apple GPU family; an untuned family matches no row and gets the baseline.
 fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01);
 
