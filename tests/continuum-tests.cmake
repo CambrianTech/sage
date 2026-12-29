@@ -173,6 +173,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
     )
     set_tests_properties(test-persona-blocks-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # a mind saved in a wide window, restored into a narrow one over the same storage, and back: her planes stay where the
+    # wide window put them, so her next tokens equal a control's (llama_persona_file_storage)
+    llama_build(test-persona-pitch.cpp)
+    llama_test(
+        test-persona-pitch
+        NAME test-persona-pitch-hybrid
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
+    )
+    set_tests_properties(test-persona-pitch-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
     # the Core's one stream over a window of three pages (page rows are gcd(window, 65536), so 256): a 300-token mind
     # reaches two of them and never the third, so residency is proven a page at a time
     llama_test(
