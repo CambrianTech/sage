@@ -11,6 +11,7 @@
 
 #include "llama.h"
 #include "llama-persona.h"
+#include "llama-memory.h"
 #include "llama-memory-recurrent.h"
 #include "ggml-backend.h"
 
@@ -254,9 +255,10 @@ constexpr size_t PARTS = llama_memory_recurrent::persona_parts;
 
 // her cells of one stream: the count, how many she occupies, then one packed table (index, position, 2D extension,
 // whether her sequence holds it), written in one transfer: at 30k cells a write per field cost milliseconds of a stop
-void write_cells(writer & w, const llama_kv_cells & cells, llama_seq_id seq) {
+void write_cells(writer & w, const llama_kv_cells & cells, llama_seq_id seq, std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) {
     const uint32_t n_cells = cells.size();
-    w.put<uint32_t>(n_cells);
+    // Republish the physical capacity even after restoring into a smaller stream.
+    w.put<uint32_t>(pitch ? pitch->rows : n_cells);
     uint32_t occupied = 0;
     for (uint32_t i = 0; i < n_cells; ++i) {
         occupied += cells.is_empty(i) ? 0 : 1;
@@ -286,14 +288,14 @@ enum class cells_read { done, mismatch, io };
 
 // her cells of one stream into `out`, a fresh stream-sized object, only once every index fits this stream; the table is
 // sized from `occupied` only once it is known to fit
-cells_read read_cells(reader & r, uint32_t format, uint32_t stream_cells, llama_seq_id seq, llama_kv_cells & out) {
+cells_read read_cells(reader & r, uint32_t format, uint32_t stream_cells, llama_seq_id seq, llama_kv_cells & out, std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) {
     const size_t row = cell_bytes(format);
     const uint32_t n_cells = r.get<uint32_t>();
     const uint32_t occupied = r.get<uint32_t>();
     if (!r.ok) {
         return cells_read::io;
     }
-    if (occupied > n_cells || occupied > stream_cells) {
+    if ((pitch && n_cells != pitch->rows) || occupied > n_cells || occupied > stream_cells) {
         return cells_read::mismatch;
     }
     std::vector<uint8_t> table;
@@ -422,7 +424,7 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
         w.rows(b.kv.k);
         w.rows(b.kv.v);
     }
-    write_cells(w, b.kv.cells, b.seq);
+    write_cells(w, b.kv.cells, b.seq, b.kv.storage.pitch);
     // recurrent: her cell's record, then her rows in every snapshot group unless they are in her attached storage
     w.put<uint8_t>(b.rs.has_state ? 1 : 0);
     w.put<llama_pos>(b.rs.pos);
@@ -451,7 +453,7 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
         w.rows(b.idx.k);
         w.rows(b.idx.v);
     }
-    write_cells(w, b.idx.cells, b.seq);
+    write_cells(w, b.idx.cells, b.seq, b.idx.storage.pitch);
     // her lived routing: its flags (positions x layers), then ids per flag, each one transfer
     const auto & routing = persona->routing;
     const uint32_t n_used = routing.lived.empty() ? 0 : (uint32_t) (routing.ids.size() / routing.lived.size());
@@ -462,7 +464,8 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     return finish_write(b, w, tmp, path);
 }
 
-int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint64_t generation) {
+static int32_t read_record(llama_persona * persona, const char * path, uint64_t generation,
+                           llama_memory_t memory, size_t * mapping) {
     auto & b = persona->blocks;
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
     if (!b.kv.storage.never_lent()) {
@@ -517,9 +520,39 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
         if (written_in != generation || rows_in > ROWS_IN_STORAGE) {
             return refuse("the record is another stop's (generation), or says its rows are somewhere unknown");
         }
+        if (mapping && rows_in == ROWS_IN_STORAGE) {
+            // Attached rows have no inline payload between the row count and cell table.
+            const uint32_t used = r.get<uint32_t>();
+            const uint32_t capacity = r.get<uint32_t>();
+            if (!r.ok) {
+                return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+            }
+            const uint32_t limit = b.kv.pool_most ? b.kv.pool_most : b.kv.cells.size();
+            if (used > limit || !storage_bytes || b.kv.storage.held()) {
+                return refuse("expected fresh blocks and rows fitting the live stream");
+            }
+            std::optional<llama_persona_view::plane_pitch> pitch;
+            auto expected = memory->persona_extents(pitch);
+            if (expected.recorded != storage_bytes) {
+                if (b.kv.pool_most || capacity <= limit || used > capacity) {
+                    return refuse("the saved backing cannot cover the live stream");
+                }
+                pitch.emplace(capacity);
+                expected = memory->persona_extents(pitch);
+            }
+            if (!expected.mapped || expected.recorded != storage_bytes) {
+                return refuse("the physical plane layout disagrees with the saved extent");
+            }
+            b.kv.storage.pitch = pitch;
+            *mapping = expected.mapped;
+            return (int32_t) llama_persona_move::done;
+        }
         if (rows_in == ROWS_IN_STORAGE && (storage_bytes == 0 || storage_bytes != b.kv.storage.attached_bytes)) {
             return refuse("the record's rows are in storage of other bytes than the storage attached (none attached, or built for other rows)");
         }
+    }
+    if (mapping) {
+        return refuse("the record does not name attached storage");
     }
     const uint32_t n_rows = r.get<uint32_t>();
     if (r.ok && n_rows > (b.kv.pool_most ? b.kv.pool_most : b.kv.cells.size())) {
@@ -541,7 +574,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     }
     // her cells, a fresh stream-sized object committed below only when every check passed
     llama_kv_cells restored;
-    if (const cells_read got = read_cells(r, version, stream_cells, seq, restored); got != cells_read::done) {
+    if (const cells_read got = read_cells(r, version, stream_cells, seq, restored, b.kv.storage.pitch); got != cells_read::done) {
         return got == cells_read::mismatch ? refuse("a cell in the record lies outside this stream, or it names more cells than fit") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     const bool has_state = r.get<uint8_t>() != 0;
@@ -587,7 +620,7 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
                 || (!rows_here && !b.idx.storage.held() && (!r.rows(idx_k, idx_k_bytes) || !r.rows(idx_v, idx_v_bytes)))) {
             return r.ok ? refuse("the record's indexer rows are not the lengths this memory's have") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
-        if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored); got != cells_read::done) {
+        if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored, b.idx.storage.pitch); got != cells_read::done) {
             return got == cells_read::mismatch ? refuse("an indexer cell in the record lies outside this stream") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
     } else if (b.idx.rows_layout != 0) {
@@ -668,6 +701,19 @@ int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint
     b.owner = owner;
     b.owner_epoch = epoch;
     return (int32_t) llama_persona_move::done;
+}
+
+int32_t llama_persona_file_storage(const llama_context * ctx, llama_persona * persona, const char * path, uint64_t generation, size_t * bytes) {
+    const llama_memory_t memory = llama_get_memory(ctx);
+    if (!memory || !bytes) {
+        return (int32_t) llama_persona_move::unsupported;
+    }
+    *bytes = 0;
+    return read_record(persona, path, generation, memory, bytes);
+}
+
+int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint64_t generation) {
+    return read_record(persona, path, generation, nullptr, nullptr);
 }
 
 // Her checkpoint across a restart (CONTINUUM-ENGINE 4.15 and 4.16): the recurrent rows a checkpoint holds and where she

@@ -342,6 +342,13 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    // Independent embedding windows have no prefix to retain or read. A
+    // stateful pooled session still needs every cache write, even at width 1.
+    cparams.direct_pool = params.independent_embeddings && cparams.embeddings_only &&
+        model.arch == LLM_ARCH_QWEN3 && cparams.causal_attn && params.n_seq_max == 1 &&
+        !params.kv_unified && !params.ctx_other && cparams.n_ubatch == cparams.n_batch &&
+        params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16;
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -529,7 +536,10 @@ llama_context::llama_context(
 
         // graph outputs buffer
         {
-            if (output_reserve(params.n_seq_max) < params.n_seq_max) {
+            // Quote the same output space the first full pooled batch requests.
+            const uint32_t rows = params.independent_embeddings && cparams.embeddings_only
+                ? cparams.n_outputs_max : params.n_seq_max;
+            if (output_reserve(rows) < rows) {
                 throw std::runtime_error("failed to reserve initial output buffer");
             }
 
@@ -550,7 +560,9 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        if (!cparams.direct_pool) {
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
         if (memory) {
             memory->persona_fences_with(&fences); // Continuum: the step view and a step's moved cells wait through the one owner
         }
@@ -2056,7 +2068,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     // always use non-causal attention for encoder graphs
     // TODO: this is a tmp solution until we have a proper way to support enc-dec models
     //       ref: https://github.com/ggml-org/llama.cpp/pull/12181#issuecomment-2730451223
-    cparams.causal_attn = false;
+    // decode() also uses this single-batch path for a cacheless decoder.
+    cparams.causal_attn = cparams.direct_pool && causal_attn_org;
 
     ggml_status status;
     const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_ENCODER, nullptr, status);
@@ -4355,6 +4368,7 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.n_seq_step                  =*/ 0,
+        /*.independent_embeddings      =*/ false,
     };
 
     return result;

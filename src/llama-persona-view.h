@@ -22,7 +22,7 @@ using tensors = llama_persona_tensors;
 
 // The bytes a storage of `own` takes, laid out in order at each buffer type's alignment (0: no tensor, or tensors on
 // more than one device).
-size_t bytes(const std::vector<ggml_tensor *> & own);
+size_t bytes(const std::vector<ggml_tensor *> & own, std::optional<plane_pitch> pitch = std::nullopt);
 
 // Whether `buft`'s device wraps host memory where it lies: a GPU with its own memory does not. The one place the
 // question is asked: a cache is paged, and her storage viewed, only where it says yes.
@@ -41,7 +41,7 @@ enum class viewing { copied, whole, by_page };
 // views it (`out.device_views`): one device buffer over it (`whole`), or a host buffer whose pages the cache wraps as
 // they are reached (`by_page`, `out.dev`). Where it cannot (a discrete GPU) it is a host buffer, her rows' home, and
 // moves copy rows between it and the stream. Nothing is cleared: the bytes are hers.
-llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, viewing how, tensors & out);
+llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, size_t n, viewing how, tensors & out, std::optional<plane_pitch> pitch = std::nullopt);
 
 // Point each of `own` at the matching tensor of `to` (`nullptr`: back at its own memory). `saved` records the own
 // memory on first use. A built graph holds the old addresses: the context drops its graphs after every move.

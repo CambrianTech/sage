@@ -78,7 +78,8 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
 
-    auto * inp_attn = build_attn_inp_kv();
+    auto * inp_attn = cparams.direct_pool ? nullptr : build_attn_inp_kv();
+    auto * direct = cparams.direct_pool ? build_attn_inp_no_cache() : nullptr;
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
@@ -113,9 +114,12 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
             cb(Kcur, "Kcur", il);
             cb(Vcur, "Vcur", il);
 
-            cur = build_attn(inp_attn,
+            auto attend = [&](auto * input) {
+                return build_attn(input,
                     model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
+            };
+            cur = direct ? attend(direct) : attend(inp_attn);
         }
         if (il == n_layer - 1 && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
