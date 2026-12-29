@@ -1,4 +1,5 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-timing.h"
 #import "ggml-metal-residency.h" // Continuum fork
 #include "ggml-metal-ops.h"
 #import "ggml-metal-fusion.h"
@@ -912,6 +913,7 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int 
     // the virtual-simdgroup scratch: on a pipeline narrower than 32 lanes, one float per thread through
     // which the lanes of a 32-lane virtual simdgroup exchange values (kernels/common.h, ggml_vsimd)
     const size_t n_threads = (size_t) tptg0*tptg1*tptg2;
+    ggml_metal_timing_note_dispatch((long long) tg0*tg1*tg2, (long long) n_threads); // Continuum fork
     const size_t vsimd_bytes = encoder->simd_width < 32 ? GGML_PAD(n_threads*sizeof(float), 16) : 16;
     [encoder->obj setThreadgroupMemoryLength:vsimd_bytes atIndex:GGML_METAL_VSIMD_TG];
 

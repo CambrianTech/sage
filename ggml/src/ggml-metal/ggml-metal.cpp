@@ -1032,9 +1032,11 @@ static int ggml_backend_metal_last_graph_ops(ggml_backend_t backend, struct ggml
     std::vector<int> ops(GGML_OP_COUNT);
     std::vector<double> seconds(GGML_OP_COUNT);
     std::vector<int> kernels(GGML_OP_COUNT);
-    const int n = ggml_metal_timing_last_ops(ops.data(), seconds.data(), kernels.data(), std::min(cap, (int) GGML_OP_COUNT));
+    std::vector<long long> groups(GGML_OP_COUNT);
+    std::vector<long long> threads(GGML_OP_COUNT);
+    const int n = ggml_metal_timing_last_ops(ops.data(), seconds.data(), kernels.data(), groups.data(), threads.data(), std::min(cap, (int) GGML_OP_COUNT));
     for (int i = 0; i < n; ++i) {
-        out[i] = { (enum ggml_op) ops[i], (int64_t) (seconds[i] * 1e6), kernels[i] };
+        out[i] = { (enum ggml_op) ops[i], (int64_t) (seconds[i] * 1e6), kernels[i], (int64_t) groups[i], (int64_t) threads[i] };
     }
     return n;
 }

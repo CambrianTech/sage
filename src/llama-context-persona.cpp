@@ -525,7 +525,7 @@ int32_t llama_context::last_graph_ops(llama_op_time * out, int32_t cap) const {
         const int n = ggml_backend_last_graph_ops(backend.get(), got.data(), cap);
         if (n > 0) {
             for (int i = 0; i < n; ++i) {
-                out[i] = { ggml_op_name(got[i].op), got[i].gpu_us, got[i].kernels };
+                out[i] = { ggml_op_name(got[i].op), got[i].gpu_us, got[i].kernels, got[i].groups, got[i].threads };
             }
             return n;
         }

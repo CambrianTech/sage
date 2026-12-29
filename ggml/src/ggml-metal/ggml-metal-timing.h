@@ -33,7 +33,10 @@ bool ggml_metal_timing_per_op(void);
 // The next graph alone runs per op (ggml_backend_profile_next_graph), and its times by leading op are kept: up to `cap`
 // ops that ran, their ggml_op, GPU seconds and kernels; returns how many.
 void ggml_metal_timing_profile_next(void);
-int  ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, int cap);
+int  ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long long * groups, long long * threads, int cap);
+// The work a kernel hands the device: its threadgroups and the threads in each. Kept by leading op for a graph run per
+// op (two computes of one shape that differ in time and not in work differ in what they read, not in what they run).
+void ggml_metal_timing_note_dispatch(long long groups, long long threads_per_group);
 // ggml_status as int: this header stays free of ggml.h.
 int  ggml_metal_timing_run_per_op(struct ggml_metal_device * dev, struct ggml_cgraph * gf, struct ggml_metal_fusion_info * finfo);
 
