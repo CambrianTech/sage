@@ -399,7 +399,8 @@ void   ggml_metal_buffer_set_resident(ggml_metal_buffer_t buf, bool resident); /
 void   ggml_metal_buffer_addressed(ggml_metal_buffer_t buf); // Continuum fork: read by address through a table (ggml-metal-residency.h)
 bool   ggml_metal_timing_last(double * busy_s, double * span_s, double * gap_s); // Continuum fork: the last graph's GPU times (ggml-metal-timing.h)
 void   ggml_metal_timing_profile_next(void); // Continuum fork: the next graph per op (ggml-metal-timing.h)
-int    ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long long * groups, long long * threads, double * again, int cap); // Continuum fork (ggml-metal-timing.h)
+int    ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long long * groups, long long * threads, double * again, long long * read, int cap); // Continuum fork (ggml-metal-timing.h)
+void   ggml_metal_timing_note_read(long long rows, long long row_bytes, long long listed, long long variant); // Continuum fork (ggml-metal-timing.h)
 void * ggml_metal_buffer_get_base (ggml_metal_buffer_t buf);
 bool   ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf);
 
