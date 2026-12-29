@@ -354,19 +354,46 @@ MTMD_API int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
 DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens),
            "use mtmd_encode_chunk() instead");
 
-// Continuum: pixels that are already on the device. `write` fills the projector's own input there and is called once,
-// inside the encode. The caller owns the frame's lease; the target is borrowed for the call: never keep it, never call
-// back into the projector, and finish the write (or order it on `backend`) before returning true.
+// A write owns one permit. Its target is accessible only inside submit,
+// once on the encoding thread. Release the permit even on refusal. The
+// target pointers are never kept by a device adapter. Enqueue on the
+// encoder stream or order the encoder after the write before returning.
+// Keep source, scratch and completion alive until landed (exactly once
+// for each write entered, after the graph joins or failure drains).
 struct ggml_tensor;
 struct ggml_backend;
+// Separable, antialiased Pillow sampling with 22-bit fixed point coefficients.
+// Zero is unspecified and must not select a kernel.
+enum mtmd_frame_filter {
+    MTMD_FRAME_PILLOW_BILINEAR = 1,
+    MTMD_FRAME_PILLOW_BICUBIC = 2,
+};
+// Exact shape after projector preprocessing. No graph, source bytes or
+// backend pointers are borrowed by a preparation worker.
+struct mtmd_frame_profile {
+    int32_t width, height;
+    float mean[3], stddev[3];
+    enum mtmd_frame_filter filter;
+};
+// Read only while installing the projector. Borrowed until mtmd_free.
+MTMD_API struct ggml_backend * mtmd_frame_backend(const mtmd_context * ctx);
+MTMD_API bool mtmd_describe_frame(const mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                  struct mtmd_frame_profile * profile);
 struct mtmd_frame_target {
     struct ggml_backend * backend;
-    struct ggml_tensor *  input;  // normalized F32 [width, height, 3, frames]
-    const float *         mean;   // [3], and
-    const float *         stddev; // [3]: the normalization the projector was trained with
+    struct ggml_tensor *  input;
+    const float *         mean;
+    const float *         stddev;
+    enum mtmd_frame_filter filter;
 };
+struct mtmd_frame_permit;
+typedef bool (*mtmd_frame_enqueue)(void * user, const struct mtmd_frame_target * target);
+MTMD_API bool mtmd_frame_submit(struct mtmd_frame_permit * permit, mtmd_frame_enqueue enqueue, void * user);
+MTMD_API void mtmd_frame_release(struct mtmd_frame_permit * permit);
+
 struct mtmd_frame {
-    bool (*write)(void * user, const struct mtmd_frame_target * target);
+    bool (*write)(void * user, struct mtmd_frame_permit * permit);
+    void (*landed)(void * user, bool success);
     void * user;
 };
 

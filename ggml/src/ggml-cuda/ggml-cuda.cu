@@ -3904,23 +3904,42 @@ static ggml_guid_t ggml_backend_cuda_guid() {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "frame-fit.cuh"
 
-bool ggml_backend_cuda_resample_frame(ggml_backend_t backend, ggml_tensor * target,
-        const ggml_cuda_frame_view * view, const ggml_cuda_frame_fit * fit,
-        const float mean[3], const float stddev[3]) {
-    if (!ggml_backend_is_cuda(backend) || !target || !view || !fit || !target->buffer ||
-        !target->data || target->type != GGML_TYPE_F32 || !ggml_is_contiguous(target) ||
-        target->ne[0] <= 0 || target->ne[0] > INT_MAX || target->ne[1] <= 0 || target->ne[1] > INT_MAX ||
-        target->ne[2] != 3 || target->ne[3] != 1) {
+#include "ggml-cuda-frame.h"
+
+bool ggml_backend_cuda_write_frame(ggml_backend_t backend, ggml_tensor * input,
+        ggml_cuda_frame_writer writer, void * user) {
+    if (!writer || !ggml_backend_is_cuda(backend) || !input || !input->buffer || !input->data ||
+        !(input->flags & GGML_TENSOR_FLAG_INPUT) || input->type != GGML_TYPE_F32 ||
+        input->ne[0] <= 0 || input->ne[0] > INT_MAX || input->ne[1] <= 0 || input->ne[1] > INT_MAX ||
+        input->ne[2] != 3 || input->ne[3] != 1 ||
+        size_t(input->ne[0]) > SIZE_MAX / (3 * sizeof(float)) / size_t(input->ne[1]) ||
+        !ggml_is_contiguous(input)) {
         return false;
     }
     auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
-    if (view->device != ctx->device ||
-        ggml_backend_buffer_get_type(target->buffer) != ggml_backend_cuda_buffer_type(ctx->device)) {
+    if (ggml_backend_buffer_get_type(input->buffer) != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(input->buffer));
+    const uintptr_t data = reinterpret_cast<uintptr_t>(input->data);
+    const size_t size = ggml_backend_buffer_get_size(input->buffer);
+    if (!base || data < base || data % alignof(float) != 0 || data - base > size ||
+            ggml_nbytes(input) > size - (data - base)) {
         return false;
     }
     ggml_cuda_set_device(ctx->device);
-    return frame_fit::launch(ctx->stream(), ctx->device, *view, *fit, static_cast<float *>(target->data),
-                             target->ne[0], target->ne[1], mean, stddev);
+    const ggml_cuda_frame_target target = {
+        static_cast<float *>(input->data), ctx->stream(), uint32_t(input->ne[0]), uint32_t(input->ne[1]),
+        ggml_cuda_get_physical_device(ctx->device),
+    };
+    return writer(&target, user);
+}
+
+bool ggml_backend_cuda_fit_frame(ggml_backend_t backend, ggml_tensor * input,
+        const ggml_cuda_frame_job * job) {
+    sage_fit::Submission work{};
+    return sage_fit::prepare(job, work) &&
+           ggml_backend_cuda_write_frame(backend, input, sage_fit::queue, &work);
 }
 #endif
 

@@ -1010,3 +1010,26 @@ bool ggml_metal_supports_family(ggml_metal_t ctx, int family) {
 void ggml_metal_capture_next_compute(ggml_metal_t ctx) {
     ctx->capture_compute = 1;
 }
+
+// Continuum fork: see ggml-metal-context.h. Kept in the shape of ggml_metal_set_tensor_async above.
+bool ggml_metal_ordered(ggml_metal_t ctx, void * (*work)(void * queue, void * user), void * user) {
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) work((void *) queue, user);
+        if (cmd_buf == nil) {
+            return false;
+        }
+        if ([cmd_buf status] == MTLCommandBufferStatusNotEnqueued) {
+            return false; // never committed: nothing is outstanding and nothing would ever complete
+        }
+        if ([cmd_buf commandQueue] != queue) {
+            [cmd_buf waitUntilCompleted]; // committed where this context orders nothing: wait it out, then refuse
+            return false;
+        }
+        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ctx->cmd_buf_last = cmd_buf;
+
+        [cmd_buf retain];
+        return true;
+    }
+}
