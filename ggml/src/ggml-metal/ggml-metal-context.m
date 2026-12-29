@@ -508,6 +508,11 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
             return false;
         }
 
+        // Continuum: one device's queue does not write another device's buffer (ggml_metal_buffer_cpy_tensor)
+        if (ctx_src->dev != ctx_dst->dev) {
+            return false;
+        }
+
         id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
         id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
 

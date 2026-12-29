@@ -2842,9 +2842,6 @@ enum mtmd_rows_status mtmd_encode_rows(mtmd_context * ctx, const mtmd_input_chun
     if (out->ne[0] != ctx->n_embd_out() || at < 0 || (int64_t) image.n_tokens() > out->ne[1] - at) {
         return MTMD_ROWS_NO_ROOM;
     }
-    if (!ggml_backend_supports_buft(ctx->ctx_v->backends.backend, ggml_backend_buffer_get_type(out->buffer))) {
-        return MTMD_ROWS_NO_DEVICE;
-    }
 
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {

@@ -390,6 +390,12 @@ struct mtmd_frame_permit;
 typedef bool (*mtmd_frame_enqueue)(void * user, const struct mtmd_frame_target * target);
 MTMD_API bool mtmd_frame_submit(struct mtmd_frame_permit * permit, mtmd_frame_enqueue enqueue, void * user);
 MTMD_API void mtmd_frame_release(struct mtmd_frame_permit * permit);
+// Inside submit, on ANY backend: `fitted` is the whole input, planar [3][height][width] normalized floats in host
+// memory, moved by the backend's own ordered upload ahead of the graph. This is how a frame reaches a device whose
+// kernels cannot read the camera's memory (a card with memory of its own, the CPU, any backend without a frame
+// writer). `bytes` must be exactly the input's. Keep `fitted` unchanged until landed. False only for a target or a
+// size that is not this input: a caller's mistake, never a device that cannot.
+MTMD_API bool mtmd_frame_upload(const struct mtmd_frame_target * target, const void * fitted, size_t bytes);
 
 struct mtmd_frame {
     bool (*write)(void * user, struct mtmd_frame_permit * permit);
@@ -402,7 +408,6 @@ enum mtmd_rows_status {
     MTMD_ROWS_NO_IMAGE  = 1, // not an image chunk, or a chunk without pixels and no frame given for it
     MTMD_ROWS_NO_FRAME  = 2, // this projector takes no frame of this shape
     MTMD_ROWS_NO_ROOM   = 3, // the rows are another width, or [at, at + tokens) is not inside them
-    MTMD_ROWS_NO_DEVICE = 4, // the projector's device cannot write the rows' memory
     MTMD_ROWS_FAILED    = 5, // the encode failed or `write` refused; the rows it was given hold nothing
 };
 

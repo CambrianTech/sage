@@ -25,6 +25,7 @@ set(MTMD_CORE_SOURCES
     mtmd-model.cpp
     mtmd-subcontext.cpp
     mtmd-frame.cpp
+    mtmd-frame-upload.cpp
     mtmd-frame.h
     mtmd-rows.cpp
     mtmd-rows.h

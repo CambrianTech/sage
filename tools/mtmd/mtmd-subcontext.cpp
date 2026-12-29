@@ -671,18 +671,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
     ggml_tensor * embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
     mtmd_rows_tail tail; // Continuum: the output written to device rows by the graph itself
-    if (params->sink.rows && !tail.append(gf, params->sink)) {
+    if (params->sink.rows && !tail.append(gf, params->sink, backends.backend)) {
         return false;
     }
 
     if (params->frame) {
         auto * input = ggml_graph_get_tensor(gf, "inp_raw");
-        const auto device = ggml_backend_get_device(backends.backend);
-        if (!input || !device || !(input->flags & GGML_TENSOR_FLAG_INPUT)) {
-            return false;
-        }
-        const auto kind = ggml_backend_dev_type(device);
-        if (kind != GGML_BACKEND_DEVICE_TYPE_GPU && kind != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        if (!input || !(input->flags & GGML_TENSOR_FLAG_INPUT)) {
             return false;
         }
         ggml_backend_sched_set_tensor_backend(backends.sched.get(), input, backends.backend);
@@ -842,8 +837,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (params->frame) {
         auto * dst = ggml_graph_get_tensor(gf, "inp_raw");
         if (!dst || !(dst->flags & GGML_TENSOR_FLAG_INPUT) || !dst->buffer ||
-            ggml_backend_buft_get_device(ggml_backend_buffer_get_type(dst->buffer)) !=
-                ggml_backend_get_device(backends.backend) ||
+            !ggml_backend_supports_buft(backends.backend, ggml_backend_buffer_get_type(dst->buffer)) ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
             dst->ne[0] != image_size_width || dst->ne[1] != image_size_height ||
             dst->ne[2] != 3 || dst->ne[3] != n_batch_cur) {
@@ -2678,6 +2672,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         LOG_ERR("%s: projector execution failed (graph status %d)\n", __func__, status);
         return false;
     }
+    tail.deliver();
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
         const auto * io = params->kokoro;
