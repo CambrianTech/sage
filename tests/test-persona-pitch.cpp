@@ -130,9 +130,18 @@ int main(int argc, char ** argv) {
 
         // quoted before her storage is opened, then read into the narrow window
         size_t quoted = 0;
+        her = llama_persona_init(wide.ctx, HER, EPOCH);
+        done(llama_persona_file_storage(wide.ctx, her, from_wide.c_str(), 1, &quoted), "same window storage quote");
+        require(quoted == wide_bytes, "the quote covers every part of her original mapping");
+        refused(llama_persona_storage_attach(wide.ctx, her, hers.at(), quoted - 1), "a truncated mapping is refused");
+        done(llama_persona_storage_attach(wide.ctx, her, hers.at(), quoted), "the complete mapping attaches after refusal");
+        done(llama_persona_read_file(her, from_wide.c_str(), 1), "same window record");
+        llama_persona_free(her);
         her = llama_persona_init(narrow.ctx, HER, EPOCH);
         refused(llama_persona_file_storage(narrow.ctx, her, from_wide.c_str(), 2, &quoted), "another stop's generation is not quoted");
-        done(llama_persona_file_storage(narrow.ctx, her, from_wide.c_str(), 1, &quoted), "her storage is quoted");
+        const auto status = llama_persona_file_storage(narrow.ctx, her, from_wide.c_str(), 1, &quoted);
+        if (status != 0) { fprintf(stderr, "reason: %s\n", llama_persona_last_file_refusal(her)); }
+        done(status, "her storage is quoted");
         require(quoted == wide_bytes, "the quote is the storage she was saved over");
         done(llama_persona_storage_attach(narrow.ctx, her, hers.at(), quoted), "her wide storage under a narrow stream");
         done(llama_persona_read_file(her, from_wide.c_str(), 1), "her record into the narrow window");

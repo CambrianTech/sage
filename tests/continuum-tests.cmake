@@ -193,6 +193,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
     )
     set_tests_properties(test-persona-pitch-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    llama_test(
+        test-persona-pitch
+        NAME test-persona-pitch-indexer
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf"
+    )
+    set_tests_properties(test-persona-pitch-indexer PROPERTIES FIXTURES_REQUIRED generate-models)
+    # Two indexed layers exercise the physical stride between their planes.
+    llama_test(test-persona-pitch NAME test-persona-pitch-indexer-deep LABEL main ARGS -m "${DEEP_MODEL_DIR}/qwen4exp-moe.gguf")
+    set_tests_properties(test-persona-pitch-indexer-deep PROPERTIES FIXTURES_REQUIRED generate-deep-model)
     # the Core's one stream over a window of three pages (page rows are gcd(window, 65536), so 256): a 300-token mind
     # reaches two of them and never the third, so residency is proven a page at a time
     llama_test(
