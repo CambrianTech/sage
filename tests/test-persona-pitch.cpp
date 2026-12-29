@@ -87,7 +87,15 @@ int main(int argc, char ** argv) {
     require(argc == 3 && std::strcmp(argv[1], "-m") == 0, "usage: test-persona-pitch -m model.gguf");
     ggml_backend_load_all();
     llama_backend_init();
-    llama_model * model = llama_model_load_from_file(argv[2], llama_model_default_params());
+    // The generated Qwen4 selects 131072 tokens, which is all of them: her index keys could be zeros and no logit would
+    // change. At 64 of 300 they decide what she reads. A model without an indexer has no such key and ignores this.
+    llama_model_kv_override few[2] = {};
+    std::snprintf(few[0].key, sizeof(few[0].key), "qwen4exp.attention.indexer.top_k");
+    few[0].tag     = LLAMA_KV_OVERRIDE_TYPE_INT;
+    few[0].val_i64 = 64;
+    auto load         = llama_model_default_params();
+    load.kv_overrides = few;
+    llama_model * model = llama_model_load_from_file(argv[2], load);
     require(model != nullptr, "the model");
 
     const auto dir = std::filesystem::temp_directory_path() / ("test-persona-pitch-" + std::to_string(std::random_device{}()));
