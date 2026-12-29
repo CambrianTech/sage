@@ -377,6 +377,10 @@ struct mtmd_frame_profile {
 };
 // Read only while installing the projector. Borrowed until mtmd_free.
 MTMD_API struct ggml_backend * mtmd_frame_backend(const mtmd_context * ctx);
+// What the image encoder's compute memory takes now, on every device it uses. It is made for the largest input encoded
+// so far (mtmd_context_params.warmup: for the largest the projector could take), so ask again after an encode.
+// Waits for an encode that is running.
+MTMD_API size_t mtmd_image_compute_bytes(mtmd_context * ctx);
 MTMD_API bool mtmd_describe_frame(const mtmd_context * ctx, const mtmd_input_chunk * chunk,
                                   struct mtmd_frame_profile * profile);
 struct mtmd_frame_target {

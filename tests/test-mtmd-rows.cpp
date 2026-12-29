@@ -151,6 +151,17 @@ int main(int argc, char ** argv) {
     params.use_gpu = argc <= 5 || std::strcmp(argv[5], "cpu") != 0;
     mtmd_context * ctx = mtmd_init_from_file(argv[2], model, params);
     CHECK(ctx != nullptr);
+    // Without the warmup the encoder takes what its pictures need, and grows for a larger one; the bits are the same.
+    params.warmup = false;
+    mtmd_context * lean = mtmd_init_from_file(argv[2], model, params);
+    CHECK(lean != nullptr);
+    CHECK(mtmd_image_compute_bytes(lean) == 0);
+    a_frame_is_the_same_picture_on_every_device(lean, llama_model_n_embd_inp(model));
+    const size_t small = mtmd_image_compute_bytes(lean);
+    CHECK(small > 0 && small < mtmd_image_compute_bytes(ctx));
+    printf("the encoder's compute memory: %.1f MiB warmed up for its largest input, %.1f MiB for a 320 x 240 picture\n",
+            mtmd_image_compute_bytes(ctx) / 1048576.0, small / 1048576.0);
+    mtmd_free(lean);
     a_frame_is_the_same_picture_on_every_device(ctx, llama_model_n_embd_inp(model));
 
     mtmd_bitmap * image = mtmd_helper_bitmap_init_from_file(ctx, argv[3], false, mtmd_helper_init_opt_default()).bitmap;

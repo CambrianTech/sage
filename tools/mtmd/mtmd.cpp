@@ -2808,6 +2808,18 @@ ggml_backend_t mtmd_frame_backend(const mtmd_context * ctx) {
     return ctx && ctx->ctx_v ? ctx->ctx_v->backends.backend : nullptr;
 }
 
+size_t mtmd_image_compute_bytes(mtmd_context * ctx) {
+    if (!ctx || !ctx->ctx_v) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    size_t bytes = 0;
+    for (const auto & [device, taken] : ctx->ctx_v->backends.get_mem_compute()) {
+        bytes += taken;
+    }
+    return bytes;
+}
+
 bool mtmd_describe_frame(const mtmd_context * ctx, const mtmd_input_chunk * chunk,
                          mtmd_frame_profile * profile) {
     if (!profile || !ctx || !ctx->ctx_v || !chunk || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE ||
