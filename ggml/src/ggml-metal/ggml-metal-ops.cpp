@@ -9,6 +9,7 @@
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-tuning.h"
+#include "../ggml-attn-select.h" // Continuum fork: a sparse attention's selection, one owner for every backend
 
 #include <cassert>
 #include <algorithm>
@@ -4584,7 +4585,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         int nqptg = cfg.Q; // queries per threadgroup
 
         const int ncpsg = OP_FLASH_ATTN_EXT_VEC_NCPSG; // cache values per simdgroup !! sync with kernel template arguments !!
-        const int nhptg = 1;                           // heads per threadgroup
+        int nhptg = 1;                                 // heads per threadgroup
 
         GGML_ASSERT(nqptg <= 32);
         GGML_ASSERT(nqptg == 1 || nqptg == 2 || nqptg == 4);  // only instantiated Q values
@@ -4725,6 +4726,21 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             nqptg = cfg.Q;  // = 1
         }
 
+        // sparse: the query heads of one row that share a K/V head are the slots of one threadgroup (ggml-attn-select.h)
+        // Only over a quantized K/V: there a listed row is unpacked once for the group's heads (the M5, 512 rows x 16
+        // heads over 2 K/V heads, 2,080 listed, paged: Q4_0 62.6 -> 43.5 ms, Q8_0 62.7 -> 44.8); F16 has nothing to
+        // unpack and the wider group costs it (29.9 -> 34.5 ms). Eight heads a group gained nothing over four (44.5).
+        if (use_sparse && ggml_is_quantized(kv_type)) {
+            for (int widest = ggml_metal_tuning::fa_vec_heads_max(); widest > 1 && nhptg == 1; widest /= 2) {
+                const int heads = ggml_attn_select_heads(ne02, ne12, has_bias, widest);
+                if (heads > 1 && fa_vec_smem(nsg, heads) <= props_dev->max_theadgroup_memory_size) {
+                    nhptg = heads;
+                }
+            }
+        }
+        const bool has_heads = nhptg > 1;
+        const int  nslots    = has_heads ? nhptg : nqptg; // the kernel's Q
+
         const int32_t ns10 = nb11_attn/nb10_attn;
         const int32_t ns20 = nb21_attn/nb20_attn;
 
@@ -4765,7 +4781,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.ne_rows       =*/ has_rows ? (int32_t) kv_rows->ne[0] : 0,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, has_heads, nslots, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4780,7 +4796,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 9);
         bind_pages(10);
 
-        const size_t smem = fa_vec_smem(nsg, nqptg);
+        const size_t smem = fa_vec_smem(nsg, nslots);
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
