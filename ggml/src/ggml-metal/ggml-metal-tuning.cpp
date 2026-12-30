@@ -1124,6 +1124,16 @@ void fa_vec_set_override(fa_vec_cfg_t cfg) {
     g_override_set = true;
 }
 
+static int g_heads_max = 4; // the widest instantiated Q
+
+int fa_vec_heads_max() {
+    return g_heads_max;
+}
+
+void fa_vec_set_heads_max(int heads) {
+    g_heads_max = heads;
+}
+
 void fa_vec_clear_override() {
     g_override_set = false;
 }
