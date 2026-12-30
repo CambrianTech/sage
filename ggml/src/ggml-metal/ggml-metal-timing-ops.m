@@ -42,10 +42,13 @@ static long long last_op_groups[GGML_OP_COUNT];
 static long long last_op_threads[GGML_OP_COUNT];
 static double    last_op_again[GGML_OP_COUNT]; // the same kernels run once more straight after (ggml-metal-timing.h)
 static long long last_op_read[GGML_OP_COUNT][4]; // what its last kernel read (ggml_metal_timing_note_read)
-static long long noted_read[4];
-static bool      noting = false; // a graph is running per op: its dispatches are counted
-static long long noted_groups = 0;
-static long long noted_threads = 0;
+// The node being run per op is encoded on the thread that runs its graph, between `noting` going up and down, so what
+// its encode notes is that thread's alone: another context's dispatch on another thread (an image encoder beside a
+// decode) neither counts here nor is counted.
+static _Thread_local long long noted_read[4];
+static _Thread_local bool      noting = false; // a graph is running per op on this thread: its dispatches are counted
+static _Thread_local long long noted_groups = 0;
+static _Thread_local long long noted_threads = 0;
 
 void ggml_metal_timing_note_dispatch(long long groups, long long threads_per_group) {
     if (noting) {

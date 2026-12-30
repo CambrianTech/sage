@@ -4732,7 +4732,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // unpack and the wider group costs it (29.9 -> 34.5 ms). Eight heads a group gained nothing over four (44.5).
         if (use_sparse && ggml_is_quantized(kv_type)) {
             for (int widest = ggml_metal_tuning::fa_vec_heads_max(); widest > 1 && nhptg == 1; widest /= 2) {
-                const int heads = ggml_attn_select_heads(ne02, ne12, has_bias, widest);
+                // a mask of its own per head is a per-head term too: the group reads one mask and one list for its row
+                const bool per_head = has_bias || (op->src[3] && op->src[3]->ne[2] > 1);
+                const int heads = ggml_attn_select_heads(ne02, ne12, per_head, widest);
                 if (heads > 1 && fa_vec_smem(nsg, heads) <= props_dev->max_theadgroup_memory_size) {
                     nhptg = heads;
                 }
@@ -4803,7 +4805,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // Continuum fork (ggml-metal-timing.h): what this kernel reads, for a graph run per op
         ggml_metal_timing_note_read(ne11_attn, nb11_attn, n_kv_max_padded,
                 (use_sparse ? 1 : 0) | (has_rows ? 2 : 0) | (paged_k ? 4 : 0) | (has_kvpad ? 8 : 0) | 16 |
-                ((long long) kv_type << 8) | ((long long) nsg << 16) | ((long long) nwg << 20) | ((long long) nqptg << 28));
+                ((long long) kv_type << 8) | ((long long) nsg << 16) | ((long long) nwg << 20) | ((long long) nqptg << 28) |
+                ((long long) nhptg << 32));
 
         if (nwg == 1) {
             // using 1 workgroup -> write the result directly into dst

@@ -17,7 +17,8 @@ extern "C" {
 
 // How many query heads of one row a unit of work serves: the largest power of two up to `widest` (what the backend's
 // kernel can hold) that divides the query heads per K/V head, or 1. `per_head_terms`: the kernel adds a term that
-// differs by head inside its loop (a bias slope), so heads cannot share it.
+// differs by head inside its loop (a bias slope) or the heads have a mask each (its third dimension above 1), so
+// they do not share one selection.
 static inline int ggml_attn_select_heads(int64_t n_q_heads, int64_t n_kv_heads, bool per_head_terms, int widest) {
     if (per_head_terms || n_kv_heads <= 0 || n_q_heads % n_kv_heads != 0) {
         return 1;
