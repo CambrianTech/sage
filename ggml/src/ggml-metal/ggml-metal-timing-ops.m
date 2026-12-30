@@ -16,16 +16,19 @@
 #include <stdlib.h>
 
 static bool every_graph(void) {
-    static int on = -1;
-    if (on < 0) {
+    static dispatch_once_t once;
+    static bool on;
+    dispatch_once(&once, ^{
         const char * v = getenv("GGML_METAL_TIMING");
-        on = (v && atoi(v) == 2) ? 1 : 0;
-    }
-    return on == 1;
+        on = v && atoi(v) == 2;
+    });
+    return on;
 }
 
-// The next graph alone runs per op (ggml_backend_profile_next_graph): set and read on the thread that computes it.
-static bool profile_next;
+// The next graph alone runs per op (ggml_backend_profile_next_graph). The request, the graph's compute and the readout
+// (ggml_metal_timing_last_ops) are one caller's on one thread, so each is that thread's: two contexts profiling at once
+// neither take each other's request nor mix their results.
+static _Thread_local bool profile_next;
 
 bool ggml_metal_timing_per_op(void) {
     return every_graph() || profile_next;
@@ -36,12 +39,12 @@ void ggml_metal_timing_profile_next(void) {
 }
 
 // The last graph run per op, by leading op (ggml_metal_timing_last_ops).
-static double last_op_seconds[GGML_OP_COUNT];
-static int    last_op_kernels[GGML_OP_COUNT];
-static long long last_op_groups[GGML_OP_COUNT];
-static long long last_op_threads[GGML_OP_COUNT];
-static double    last_op_again[GGML_OP_COUNT]; // the same kernels run once more straight after (ggml-metal-timing.h)
-static long long last_op_read[GGML_OP_COUNT][4]; // what its last kernel read (ggml_metal_timing_note_read)
+static _Thread_local double last_op_seconds[GGML_OP_COUNT];
+static _Thread_local int    last_op_kernels[GGML_OP_COUNT];
+static _Thread_local long long last_op_groups[GGML_OP_COUNT];
+static _Thread_local long long last_op_threads[GGML_OP_COUNT];
+static _Thread_local double    last_op_again[GGML_OP_COUNT]; // the same kernels run once more straight after (ggml-metal-timing.h)
+static _Thread_local long long last_op_read[GGML_OP_COUNT][4]; // what its last kernel read (ggml_metal_timing_note_read)
 // The node being run per op is encoded on the thread that runs its graph, between `noting` going up and down, so what
 // its encode notes is that thread's alone: another context's dispatch on another thread (an image encoder beside a
 // decode) neither counts here nor is counted.
