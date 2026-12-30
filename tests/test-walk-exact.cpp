@@ -2101,7 +2101,6 @@ int main(int argc, char ** argv) {
     if (const char * env = getenv("WALK_LIVE_FROZEN")) {
         GGML_ASSERT(sscanf(env, "%f,%f", &g_frozen_scale, &g_shadow_scale) == 2 && g_frozen_scale != 0.0f && g_shadow_scale != 0.0f);
         write_spoken(model, init, targets, 42);
-        g_lr = 1e4f;
         const std::string frozen = init + ".frozen";
         write_spoken(model, frozen, targets, 43);
         g_frozen = llama_adapter_lora_init(model, frozen.c_str());
@@ -2413,6 +2412,23 @@ int main(int argc, char ** argv) {
             reply[i] = 1;
         }
         const llama_pos r0 = WINDOW / 2 + 36; // the first labelled position
+        if (g_frozen) {
+            // Read a resolvable weight difference without making the next step overflow. A fixed
+            // 1e4 amplified a 27B step to weights above 9000 on both streams and a pool. Calibrate
+            // once from the independent F32 reference, before either layout or the no-gene control.
+            g_lr = 1.0f;
+            const auto unit = step_delta(params, model, init, tokens, reply, WINDOW, true);
+            float peak = 0.0f;
+            for (const float value : unit) {
+                GGML_ASSERT(std::isfinite(value));
+                peak = std::max(peak, std::abs(value));
+            }
+            GGML_ASSERT(peak > 0.0f);
+            // Keep the largest update within 1/16 of the seeded B scale. Never amplify
+            // further than the original small-fixture probe.
+            g_lr = std::min(1e4f, (0.25f / 16.0f) / peak);
+            printf("  frozen step calibration: unit peak %.9g, SGD rate %.9g\n", peak, g_lr);
+        }
         const auto want_f32 = step_delta(params, model, init, tokens, reply, WINDOW, true);
         // WALK_LIVE_KV_TYPE=q4_0|q8_0: the flash layouts keep a quantized cache, as serving does (the M5: Q4_0); the
         // exact step they are held to is the walk's on the same cache type
