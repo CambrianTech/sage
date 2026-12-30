@@ -29,6 +29,7 @@
 #    endif
 #    include <windows.h>
 #endif
+#include "llama-persona-publication.h"
 #include <string>
 #include <vector>
 
@@ -210,17 +211,6 @@ struct reader {
     }
 };
 
-// Replace `path` with the finished `tmp` in one step. POSIX rename replaces an existing destination; the Windows CRT's
-// refuses one (Codex on #155, UCRT on BigMama: -1 with the old body intact), so a second save to her fixed path failed.
-// Returns the OS's error, 0 on success.
-int32_t replace_file(const std::string & tmp, const char * path) {
-#ifdef _WIN32
-    return MoveFileExA(tmp.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0 ? 0 : (int32_t) GetLastError();
-#else
-    return std::rename(tmp.c_str(), path) == 0 ? 0 : errno;
-#endif
-}
-
 // Her file call failed at `step` with the OS's `os_error`: kept for llama_persona_last_io_failure, returned as io_error.
 int32_t io_failed(const llama_persona_blocks & b, llama_persona_io_step step, int32_t os_error) {
     b.io_failed = { step, os_error };
@@ -228,7 +218,7 @@ int32_t io_failed(const llama_persona_blocks & b, llama_persona_io_step step, in
 }
 
 // A finished write: flushed, closed and moved over `path`, or the step that failed (its tmp removed).
-int32_t finish_write(const llama_persona_blocks & b, writer & w, const std::string & tmp, const char * path) {
+int32_t finish_write(const llama_persona_blocks & b, writer & w, const llama_persona_publication & publication, const std::string & tmp, const char * path) {
     llama_persona_io_receipt failed { LLAMA_PERSONA_IO_NONE, 0 };
     if (!w.ok) {
         failed = { LLAMA_PERSONA_IO_WRITE, w.os_error };
@@ -240,7 +230,7 @@ int32_t finish_write(const llama_persona_blocks & b, writer & w, const std::stri
         failed = { LLAMA_PERSONA_IO_CLOSE, errno };
     }
     if (failed.step == LLAMA_PERSONA_IO_NONE) {
-        if (const int32_t os = replace_file(tmp, path); os != 0) {
+        if (const int32_t os = publication.replace(tmp.c_str(), path); os != 0) {
             failed = { LLAMA_PERSONA_IO_REPLACE, os };
         }
     }
@@ -396,9 +386,11 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     }
     const std::string tmp = std::string(path) + ".tmp";
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
-    std::FILE * f = std::fopen(tmp.c_str(), "wb");
+    llama_persona_publication publication;
+    int32_t open_error = 0;
+    std::FILE * f = publication.open(tmp.c_str(), open_error);
     if (f == nullptr) {
-        return io_failed(b, LLAMA_PERSONA_IO_OPEN, errno);
+        return io_failed(b, LLAMA_PERSONA_IO_OPEN, open_error);
     }
     writer w { f };
     w.put(MAGIC);
@@ -461,7 +453,7 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     w.put<uint64_t>(routing.lived.size());
     w.raw(routing.lived);
     w.raw(routing.ids);
-    return finish_write(b, w, tmp, path);
+    return finish_write(b, w, publication, tmp, path);
 }
 
 static int32_t read_record(llama_persona * persona, const char * path, uint64_t generation,
@@ -770,9 +762,11 @@ static int32_t checkpoint_write_file(const llama_persona * persona, const llama_
     }
     const std::string tmp = std::string(path) + ".tmp";
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
-    std::FILE * f = std::fopen(tmp.c_str(), "wb");
+    llama_persona_publication publication;
+    int32_t open_error = 0;
+    std::FILE * f = publication.open(tmp.c_str(), open_error);
     if (f == nullptr) {
-        return io_failed(b, LLAMA_PERSONA_IO_OPEN, errno);
+        return io_failed(b, LLAMA_PERSONA_IO_OPEN, open_error);
     }
     writer w { f };
     w.put(CHECKPOINT_MAGIC);
@@ -792,7 +786,7 @@ static int32_t checkpoint_write_file(const llama_persona * persona, const llama_
     if (!elsewhere) {
         w.rows(c.rs.rows);
     }
-    return finish_write(b, w, tmp, path);
+    return finish_write(b, w, publication, tmp, path);
 }
 
 static int32_t checkpoint_read_file(llama_persona * persona, const char * path, uint64_t generation, llama_persona_checkpoint * out) {
