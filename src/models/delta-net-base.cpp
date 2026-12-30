@@ -314,7 +314,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     if (inp->s_write_main) {
         // Continuum: rows written by index keep the graph reusable across head moves (llama-graph-train.cpp)
-        auto rows = ggml_reshape_2d(ctx0, ggml_cont(ctx0, new_state), hparams.n_embd_s(), n_seqs);
+        // new_state is one block at the end of the op's result (build_delta_net), so its rows are read where they lie: a
+        // copy first was one more kernel a layer, every token
+        auto rows = ggml_reshape_2d(ctx0, new_state, hparams.n_embd_s(), n_seqs);
         ggml_build_forward_expand(gf, ggml_set_rows(ctx0, ssm_states_all, rows, inp->s_write_main));
     } else {
         ggml_build_forward_expand(gf,
