@@ -114,6 +114,15 @@ struct writer {
 };
 
 struct reader {
+    // A child launched during a restore must not extend the read lease
+    // beyond fclose and prevent a later checkpoint from replacing the file.
+    static std::FILE * open(const char * path) {
+#ifdef _WIN32
+        return std::fopen(path, "rbN");
+#else
+        return std::fopen(path, "rb");
+#endif
+    }
     std::FILE * f;
     bool ok = true;
     // the OS's error behind a short read; 0 when the file simply ended (a truncated file)
@@ -540,7 +549,7 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
         // it reads of another's, and a revoked one is only freed
         return (int32_t) llama_persona_move::lent;
     }
-    std::FILE * f = std::fopen(path, "rb");
+    std::FILE * f = reader::open(path);
     if (f == nullptr) {
         return io_failed(b, LLAMA_PERSONA_IO_OPEN, errno);
     }
@@ -970,7 +979,7 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
         return (int32_t) llama_persona_move::file_mismatch; // her record was not read back: nothing to bind it to
     }
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
-    std::FILE * f = std::fopen(path, "rb");
+    std::FILE * f = reader::open(path);
     if (f == nullptr) {
         return io_failed(b, LLAMA_PERSONA_IO_OPEN, errno);
     }
