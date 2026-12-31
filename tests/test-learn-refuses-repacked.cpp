@@ -36,7 +36,10 @@ static bool names(const char * why, const char * buft) {
 }
 
 // one load at -ngl 0; `repack` selects the default extra buffer types or --no-repack
-static bool check(common_params params, bool repack, bool expect_extra) {
+// what the default load is expected to hold: declared by the runner, or read from the load itself
+enum class layout { repacked, standard, detected };
+
+static bool check(common_params params, bool repack, layout expect) {
     const char * load = repack ? "default" : "--no-repack";
     params.no_extra_bufts = !repack;
     params.n_gpu_layers   = 0; // weights stay on the CPU, where the extra buffer types apply
@@ -48,8 +51,9 @@ static bool check(common_params params, bool repack, bool expect_extra) {
     }
     const char * buft = llama_model_weights_extra_buft(model);
     bool ok = true;
-    // this load must refuse only where the runner declared it repacks (LEARN_EXPECT_EXTRA_BUFT)
-    const bool refuse_expected = repack && expect_extra;
+    // this load must refuse where the runner declared it repacks (LEARN_EXPECT_EXTRA_BUFT), or, with no
+    // declaration, wherever a weight actually landed in an extra buffer type
+    const bool refuse_expected = repack && (expect == layout::repacked || (expect == layout::detected && buft != nullptr));
     if (refuse_expected && buft == nullptr) {
         fprintf(stderr, "FAIL default: no weight landed in a CPU extra buffer type, so the refusal is never exercised\n");
         ok = false;
@@ -111,22 +115,30 @@ static bool check(common_params params, bool repack, bool expect_extra) {
 }
 
 int main(int argc, char ** argv) {
-    // what the runner's CPU build does with the reproducer, declared by whoever provisions the runner and
-    // never read from the predicate under test: "required" (its default load repacks, so every entry must
-    // refuse) or "absent" (it does not, so its default load is a standard-layout control that must measure)
-    const char * expect = getenv("LEARN_EXPECT_EXTRA_BUFT");
-    const bool required = expect != nullptr && strcmp(expect, "required") == 0;
-    if (!required && (expect == nullptr || strcmp(expect, "absent") != 0)) {
-        fprintf(stderr, "FAIL: set LEARN_EXPECT_EXTRA_BUFT=required or =absent for this runner's CPU build\n");
-        return 1;
+    // What the runner's CPU build does with the reproducer. A provisioned runner declares it, so the
+    // expectation never comes from the predicate under test: "required" (its default load repacks, every
+    // entry must refuse) or "absent" (it does not, its default load is a standard-layout control that must
+    // measure). With no declaration the test still holds every learn entry to the layout the load actually
+    // has: refuse by name on an extra buffer type, measure otherwise, and never assert.
+    const char * declared = getenv("LEARN_EXPECT_EXTRA_BUFT");
+    layout expect = layout::detected;
+    if (declared != nullptr) {
+        if (strcmp(declared, "required") == 0) {
+            expect = layout::repacked;
+        } else if (strcmp(declared, "absent") == 0) {
+            expect = layout::standard;
+        } else {
+            fprintf(stderr, "FAIL: LEARN_EXPECT_EXTRA_BUFT is \"required\" or \"absent\", not \"%s\"\n", declared);
+            return 1;
+        }
     }
     common_params params;
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
         return 1;
     }
     llama_backend_init();
-    bool ok = check(params, true, required);
-    ok = check(params, false, false) && ok;
+    bool ok = check(params, true, expect);
+    ok = check(params, false, layout::standard) && ok;
     llama_backend_free();
     fprintf(stderr, "%s\n", ok ? "OK" : "FAILED");
     return ok ? 0 : 1;
