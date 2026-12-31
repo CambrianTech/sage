@@ -285,11 +285,19 @@ llama_kv_cache::llama_kv_cache(
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+    {
+        std::vector<ggml_backend_buffer_type_t> bufts;
+        for (const auto & [buft, _] : ctx_map) {
+            bufts.push_back(buft);
+        }
+        persona_pages.planned = persona_pages_plan(bufts); // Continuum (llama-kv-cache-pages.cpp): paged roots hold no memory
+    }
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
+        ggml_backend_buffer_t buf = persona_alloc(std::move(ctx), buft); // Continuum: ctxs_bufs.emplace where not paged
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
     }
+    persona_pages_init(); // Continuum (llama-kv-cache-pages.cpp)
 
     {
         const size_t memory_size_k = size_k_bytes();
@@ -437,6 +445,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 
 void llama_kv_cache::clear(bool data) {
     persona_rewritten(n_stream); // Continuum
+    persona_borrows_emptied(); // Continuum (llama-kv-cache-fork.cpp): no stream reads another's pages past this
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -461,6 +470,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (persona_cut_refused(seq_id, p0, p1)) { // Continuum (llama-kv-cache-fork.cpp): rows in pages lent or borrowed stay
+        return false;
+    }
 
     if (p0 < 0) {
         p0 = 0;
@@ -473,7 +485,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
-        cells.note_cut(p0); // a checkpoint at or past p0 no longer holds what it counted on
+        cells.note_cut(seq_id, p0); // her checkpoints at or past p0 no longer hold what they counted on
 
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
 
@@ -488,7 +500,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             auto & head  = v_heads[s];
 
             uint32_t new_head = cells.size();
-            cells.note_cut(p0); // every sequence in this stream loses what a checkpoint past p0 counted on
+            cells.note_cut(-1, p0); // every sequence in this stream loses what a checkpoint past p0 counted on
 
             for (uint32_t i = 0; i < cells.size(); ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
@@ -570,6 +582,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     GGML_ASSERT(is_full && "seq_cp() is only supported for full KV buffers");
 
+    persona_borrow_overwritten(s0, s1); // Continuum (llama-kv-cache-fork.cpp): the destination's pages are its own and no one's to read
+
     // enqueue the copy operation - the buffer copy will be performed during the next update
     sc_info.ssrc.push_back(s0);
     sc_info.sdst.push_back(s1);
@@ -642,6 +656,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
+    GGML_ASSERT(!persona_in_borrow(seq_to_stream[seq_id]) && "a shift rewrites keys in place: not on pages lent or borrowed (get_can_shift says so)"); // Continuum
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -649,7 +664,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     if (shift == 0) {
         return;
     }
-    cells.note_cut(std::max<llama_pos>(p0, 0)); // a shift moves what a checkpoint past p0 counted on
+    cells.note_cut(seq_id, std::max<llama_pos>(p0, 0)); // a shift moves what her checkpoints past p0 counted on
 
     uint32_t new_head = cells.size();
 
@@ -694,13 +709,14 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
+    GGML_ASSERT(!persona_in_borrow(seq_to_stream[seq_id]) && "a shift rewrites keys in place: not on pages lent or borrowed (get_can_shift says so)"); // Continuum
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
 
     if (d == 1) {
         return;
     }
-    cells.note_cut(std::max<llama_pos>(p0, 0)); // a division moves what a checkpoint past p0 counted on
+    cells.note_cut(seq_id, std::max<llama_pos>(p0, 0)); // a division moves what her checkpoints past p0 counted on
 
     if (p0 < 0) {
         p0 = 0;
@@ -758,6 +774,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
     }
+    persona_pages_breakdown(ret); // Continuum (llama-kv-cache-pages.cpp): a paged cache's tables and zero page
 
     return ret;
 }
@@ -771,7 +788,7 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0, 0, persona_seq_follows()); // Continuum: the sequences this cache reads in one compute
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -910,10 +927,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 const auto & layer = layers[il];
 
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                ggml_backend_tensor_copy(persona_stream_k(il, ssrc), persona_stream_k(il, sdst)); // Continuum: what each reads now
 
                 if (layer.v_stream[ssrc]) {
-                    ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
+                    ggml_backend_tensor_copy(persona_stream_v(il, ssrc), persona_stream_v(il, sdst));
                 }
             }
         }
@@ -1074,6 +1091,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             head_cur = 0;
         }
 
+        if (lesson_on_top(ubatch, s, n_tokens, cells, res.idxs[s])) { if (res.idxs[s].size() < n_tokens) { return { }; } continue; } // Continuum: llama-kv-cache-lesson.cpp
+
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };
@@ -1172,6 +1191,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             return { };
         }
     }
+
+    persona_step_view_plan(res); // Continuum (llama-kv-cache-step-view.cpp): streams out of order are read through the view
 
     assert(res.s1 >= res.s0);
 
@@ -1282,7 +1303,7 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
-    return true;
+    return !persona_any_borrow(); // Continuum (llama-kv-cache-fork.cpp): a shift rewrites keys in place
 }
 
 uint32_t llama_kv_cache::get_size() const {
@@ -1453,6 +1474,38 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+}
+
+// Continuum fork (card 745d1ea3): built from the same lists set_input_attn_mask writes, so a row here is her row
+// there. One pass over the lists per ubatch.
+llama_kv_row_map llama_kv_cache::kv_row_map(const llama_ubatch & ubatch, uint32_t n_rows) const {
+    llama_kv_row_map map;
+    if (n_rows == 0 || n_stream != 1) {
+        return map;
+    }
+    const uint32_t n_slices = get_n_kv_slices(ubatch);
+    const auto     slices   = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
+
+    std::vector<int32_t> lists((size_t) n_rows*n_slices);
+    v_cells[0].get_seq_cells(slices, lists.data(), n_rows);
+
+    map.n_rows   = n_rows;
+    map.n_slices = n_slices;
+    map.n_cells  = get_size();
+    map.row.assign((size_t) n_slices*map.n_cells, -1);
+    map.slice_of_seq.assign(LLAMA_MAX_SEQ, -1);
+    for (uint32_t s = 0; s < n_slices; ++s) {
+        for (const llama_seq_id seq_id : slices[s].seq_ids) {
+            map.slice_of_seq[seq_id] = (int32_t) s;
+        }
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            const int32_t cell = lists[(size_t) s*n_rows + r];
+            if (cell >= 0) {
+                map.row[(size_t) s*map.n_cells + cell] = (int32_t) r;
+            }
+        }
+    }
+    return map;
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, ggml_tensor * written) const {
@@ -1972,6 +2025,12 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// Continuum: the one fill of a ubatch's kv_rows lists ([n_rows, n_slices], -1 after each slice's cells): the graph's
+// input, and what a lesson's list end is read from (llama-kv-cache-lesson.cpp)
+void llama_kv_cache::fill_kv_rows(const llama_ubatch & ubatch, int32_t * data, int64_t n_rows, int64_t n_slices) const {
+    v_cells[0].get_seq_cells(get_kv_rows_slices(ubatch, (uint32_t) n_slices, n_swa, swa_type), data, n_rows);
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -1981,10 +2040,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const int64_t n_rows   = attn_mask.rows->ne[0];
         const int64_t n_slices = attn_mask.rows->ne[1];
 
-        const auto & cells = v_cells[0];
-        int32_t * data = (int32_t *) attn_mask.rows->data;
-
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        fill_kv_rows(*ubatch, (int32_t *) attn_mask.rows->data, n_rows, n_slices);
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -2407,6 +2463,14 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
+        if (persona_paged()) { // Continuum: each stream's memory, unpaged, with its slice of the shifts
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                ggml_tensor * shift = ggml_view_1d(ctx, inp->k_shift, get_size(), s * get_size() * ggml_element_size(inp->k_shift));
+                ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, persona_stream_k(&layer - layers.data(), s), shift, layer.k_rot, il));
+            }
+            continue;
+        }
+
         ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
 
         ggml_build_forward_expand(gf, cur);
@@ -2632,7 +2696,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[cr.strm];
+        auto * k = persona_stream_k(&layer - layers.data(), cr.strm); // Continuum: the memory the stream reads now
 
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
@@ -2646,7 +2710,8 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         for (const auto & range : cr.data) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            GGML_UNUSED(buf_size);
+            persona_write_rows(io, k, &layer - layers.data(), false, cr.strm, range.first, range.second, k_size_row); // Continuum (llama-kv-cache-fork.cpp): a borrower's rows in borrowed pages are the lender's
         }
     }
 
@@ -2656,7 +2721,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[cr.strm];
+            auto * v = persona_stream_v(&layer - layers.data(), cr.strm);
             if (!v) {
                 continue;
             }
@@ -2673,7 +2738,8 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             for (const auto & range : cr.data) {
                 const size_t range_size = range.second - range.first;
                 const size_t buf_size = range_size * v_size_row;
-                io.write_tensor(v, range.first * v_size_row, buf_size);
+                GGML_UNUSED(buf_size);
+                persona_write_rows(io, v, &layer - layers.data(), true, cr.strm, range.first, range.second, v_size_row); // Continuum (llama-kv-cache-fork.cpp)
             }
         }
     } else {
@@ -2685,7 +2751,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[cr.strm];
+            auto * v = persona_stream_v(&layer - layers.data(), cr.strm);
             if (!v) {
                 continue;
             }
@@ -2956,7 +3022,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[strm];
+        auto * k = persona_stream_k(&layer - layers.data(), strm); // Continuum: the memory the stream reads now
 
         // Read type of key
         int32_t k_type_i_ref;
@@ -2987,7 +3053,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[strm];
+            auto * v = persona_stream_v(&layer - layers.data(), strm);
             if (!v) {
                 continue;
             }
@@ -3021,7 +3087,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[strm];
+            auto * v = persona_stream_v(&layer - layers.data(), strm);
             if (!v) {
                 continue;
             }
@@ -3117,7 +3183,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[strm];
+        auto * k = persona_stream_k(&layer - layers.data(), strm); // Continuum: the memory the stream reads now
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
@@ -3135,7 +3201,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-        auto * v = layer.v_stream[strm];
+        auto * v = persona_stream_v(&layer - layers.data(), strm);
         if (!v) {
             continue;
         }
@@ -3178,10 +3244,12 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv, bool single_stream, uint32_t rows) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = rows ? std::min(kv->get_size(), std::max(llama_kv_cache::n_kv_pad, GGML_PAD(rows, llama_kv_cache::n_kv_pad))) : kv->get_size(); // Continuum: a lesson reads its own rows, padded as get_n_kv pads a live step
+    n_kv = rows ? std::min(kv->get_size(), std::max(llama_kv_cache::n_kv_pad, GGML_PAD(rows, llama_kv_cache::n_kv_pad))) : kv->persona_reserve_n_kv(kv->get_size()); // Continuum (paged: the rows reached, llama-kv-cache-pages.cpp): a lesson reads its own rows, padded as get_n_kv pads a live step
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = single_stream || kv->get_n_stream() == 1 ? n_kv : 0; // Continuum: a single-stream context (one mind) reads one stream
+    reserve_rows = rows ? rows : n_kv; // Continuum: a lesson priced here ends at its own rows (get_lesson_view_end)
+    n_kv_rows = kv->persona_pool_reserve_rows(n_kv_rows); // Continuum (llama-kv-cache-pool.cpp): a mind's rows, not the pool's
 
     const uint32_t n_stream = single_stream ? 1 : kv->get_n_stream();
 
@@ -3235,8 +3303,10 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->persona_step_view_point(sinfos[i_cur]); // Continuum (llama-kv-cache-step-view.cpp): its slots at the step's minds
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    kv->persona_reserve_meets(n_kv); // Continuum (llama-kv-cache-pages.cpp)
 
     return true;
 }
@@ -3257,6 +3327,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+llama_kv_row_map llama_kv_cache_context::kv_row_map(const llama_ubatch & ubatch) const {
+    return kv->kv_row_map(ubatch, n_kv_rows);
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

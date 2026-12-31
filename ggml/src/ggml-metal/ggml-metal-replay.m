@@ -1,6 +1,7 @@
 #import "ggml-metal-replay.h"
 
 #import "ggml-impl.h"
+#import "ggml-metal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,26 @@ void ggml_metal_replay_buffers_changed(void) {
     __atomic_fetch_add(&g_ggml_metal_replay_generation, 1, __ATOMIC_ACQ_REL);
 }
 
+// what ggml_backend_metal_replay_counts reads: one counter per outcome of ggml_metal_replay_ready
+static uint64_t g_ggml_metal_replay_replayed      = 0;
+static uint64_t g_ggml_metal_replay_unrecorded    = 0;
+static uint64_t g_ggml_metal_replay_other_graph   = 0;
+static uint64_t g_ggml_metal_replay_buffers_freed = 0;
+
+static void ggml_metal_replay_count(uint64_t * counter) {
+    __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
+}
+
+struct ggml_metal_replay_counts ggml_backend_metal_replay_counts(void) {
+    struct ggml_metal_replay_counts res;
+    res.replayed      = __atomic_load_n(&g_ggml_metal_replay_replayed,      __ATOMIC_RELAXED);
+    res.unrecorded    = __atomic_load_n(&g_ggml_metal_replay_unrecorded,    __ATOMIC_RELAXED);
+    res.other_graph   = __atomic_load_n(&g_ggml_metal_replay_other_graph,   __ATOMIC_RELAXED);
+    res.buffers_freed = __atomic_load_n(&g_ggml_metal_replay_buffers_freed, __ATOMIC_RELAXED);
+    res.frees         = ggml_metal_replay_generation();
+    return res;
+}
+
 ggml_metal_replay_t ggml_metal_replay_init(void) {
     ggml_metal_replay_t res = calloc(1, sizeof(struct ggml_metal_replay));
     GGML_ASSERT(res != NULL);
@@ -72,8 +93,20 @@ void ggml_metal_replay_free(ggml_metal_replay_t replay) {
 }
 
 bool ggml_metal_replay_ready(ggml_metal_replay_t replay, uint64_t uid, int i0, int i1) {
-    return uid != 0 && replay->finished && replay->uid == uid && replay->i0 == i0 && replay->i1 == i1 &&
-           replay->generation == ggml_metal_replay_generation();
+    if (!replay->finished) {
+        ggml_metal_replay_count(&g_ggml_metal_replay_unrecorded);
+        return false;
+    }
+    if (uid == 0 || replay->uid != uid || replay->i0 != i0 || replay->i1 != i1) {
+        ggml_metal_replay_count(&g_ggml_metal_replay_other_graph);
+        return false;
+    }
+    if (replay->generation != ggml_metal_replay_generation()) {
+        ggml_metal_replay_count(&g_ggml_metal_replay_buffers_freed);
+        return false;
+    }
+    ggml_metal_replay_count(&g_ggml_metal_replay_replayed);
+    return true;
 }
 
 void ggml_metal_replay_record(ggml_metal_replay_t replay, uint64_t uid, int i0, int i1) {

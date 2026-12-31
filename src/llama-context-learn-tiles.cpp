@@ -12,7 +12,7 @@
 // last run ends the period: one optimizer update with the whole reply's denominator. Then the reply's own
 // restoration (llama-context-learn.cpp) puts her back exactly as served.
 
-#include "llama-opt-walk.h"
+#include "llama-context-learn-tiles.h"
 
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
@@ -24,46 +24,43 @@
 #include <string>
 #include <vector>
 
-struct llama_context::opt_tiles {
-    // the whole sequence by position: [0, prefix) is the served prefix, already in the cache and never read
-    std::vector<llama_token> tokens, labels;
-    llama_batch batch;
-    opt_walk walk;
-    uint32_t tile;
-    size_t run = 0;        // the run being walked
-    size_t chunk = 0;      // the next chunk of its phase
-    bool before = true;    // the context before the run is not yet decoded
-    bool reverse = false;  // the run's forward is done
-    uint32_t served = 0;   // the cache holds [0, served) as served
-    size_t stride = 1;
-    std::vector<std::vector<uint8_t>> snaps;
-    // EVERY UNIT IS ONE TILE OF WORK (Codex on c6d40d7917; Joel: "everyone comply"). A span the walk must decode
-    // (the context before a run, a reverse replay from its stride checkpoint, a run restored under her stable set)
-    // is pending here and decoded one tile per unit, so no unit holds the Core longer than the tile it was sized by.
-    uint32_t span_at = 0, span_to = 0;
-    bool span_shadow = false;
-    bool rewound = false;  // the reverse tile's checkpoint is set back; its replay (if any) is the pending span
-
-    opt_tiles(llama_context & lctx, const opt_live_reply & s, uint32_t tile)
-        : tokens(make(s, /*labels =*/ false)), labels(make(s, /*labels =*/ true)),
-          batch(llama_batch_init_impl((int32_t) tile, 0, 1)),
-          walk(lctx, /*dataset =*/ nullptr, s.result, tokens, labels, batch, /*callback =*/ nullptr, /*train =*/ true,
-               0, 0, ggml_time_us(), (uint32_t) tokens.size(), tile, s.seq),
-          tile(tile), served((uint32_t) s.prefix) {}
-
-    ~opt_tiles() { llama_batch_free_impl(batch); }
-
-    static std::vector<llama_token> make(const opt_live_reply & s, bool labels) {
-        std::vector<llama_token> by_pos((size_t) s.prefix + (size_t) s.n_train, labels ? -1 : 0);
-        const auto & from = labels ? s.labels : s.tokens;
-        std::copy(from.begin(), from.begin() + s.n_train, by_pos.begin() + s.prefix);
-        return by_pos;
-    }
-};
-
 void llama_context::opt_tiles_free::operator()(opt_tiles * tiles) const { delete tiles; }
 
 bool llama_context::opt_learn_tile(uint32_t tile) {
+    return opt_learn_tiled(tile, {});
+}
+
+// A lesson's planned windows (MIND-PARTS.md 8c: "the lesson plans its windows by logic"): `ends` are the reply rows,
+// ascending, where each window ends, the last the reply's length. The walk is the tile walk's, with each window one
+// unit's chunk: the gradient is exact whatever the windows (test-walk-exact), only their count and size change.
+bool llama_context::opt_learn_windows(const uint32_t * ends, uint32_t n_ends) {
+    if (!opt_reply || ends == nullptr || n_ends == 0) {
+        opt_fail("llama_opt_learn_windows: begin a reply first, and give at least one window");
+        return false;
+    }
+    const auto & s = *opt_reply;
+    std::vector<uint32_t> edges;
+    edges.reserve(n_ends);
+    uint32_t widest = 0, from = 0;
+    for (uint32_t i = 0; i < n_ends; ++i) {
+        if (ends[i] <= from) {
+            opt_fail("llama_opt_learn_windows: window ends must rise (window " + std::to_string(i) + " ends at "
+                + std::to_string(ends[i]) + ", after " + std::to_string(from) + ")");
+            return false;
+        }
+        widest = std::max(widest, ends[i] - from);
+        from = ends[i];
+        edges.push_back((uint32_t) s.prefix + ends[i]);
+    }
+    if ((int32_t) from != s.n_train) {
+        opt_fail("llama_opt_learn_windows: the last window ends at " + std::to_string(from) + ", the reply has "
+            + std::to_string(s.n_train) + " rows");
+        return false;
+    }
+    return opt_learn_tiled(widest, std::move(edges));
+}
+
+bool llama_context::opt_learn_tiled(uint32_t tile, std::vector<uint32_t> edges) {
     if (!opt_reply || opt_reply->restoring || opt_reply->cursor != 0 || opt_reply->graph_nodes != 0 || opt_reply->tiles) {
         opt_fail("llama_opt_learn_tile: call it once, after begin and before the first step");
         return false;
@@ -72,12 +69,10 @@ bool llama_context::opt_learn_tile(uint32_t tile) {
         opt_fail("llama_opt_learn_tile: a tile of zero rows");
         return false;
     }
-    if (cparams.kv_unified && cparams.n_seq_max > 1) {
-        // the walk's contract, stated where it starts (llama-graph-train.cpp reads her window as the cells
-        // [0, n_win) of one stream): her positions are her stream's slots. A cache shared by several sequences
-        // puts her cells after others', and the walk would read theirs. The Core keeps each mind's KV in her own
-        // stream; a context that does not is never here for tiles, said before anything runs.
-        opt_fail("llama_opt_learn_tile: tiles walk her own stream; this context shares one cache among sequences");
+    if (cparams.kv_unified && cparams.n_seq_max > 1 && !llm_graph_pool_walks(cparams)) {
+        // In a cache several minds share her cells lie among theirs: the walk attends through her row list
+        // (llm_graph_walk_listed), which needs the backward that reads one on every device here.
+        opt_fail("llama_opt_learn_tile: in a cache shared among sequences tiles walk her row list; this context has no flash attention through row lists, forward and back, on every device");
         return false;
     }
     if (!opt_walk_exact) {
@@ -92,6 +87,9 @@ bool llama_context::opt_learn_tile(uint32_t tile) {
     }
     auto tiles = std::unique_ptr<opt_tiles, opt_tiles_free>(new opt_tiles(*this, s, tile));
     opt_walk & walk = tiles->walk;
+    if (!edges.empty()) {
+        walk.plan = llama_walk_plan::of(tiles->labels, walk.n_ctx, tile, edges);
+    }
     if (walk.plan.last_label < 0) {
         opt_fail("llama_opt_learn_tile: the reply has no labelled row");
         return false;
@@ -110,7 +108,7 @@ bool llama_context::opt_learn_tile(uint32_t tile) {
     opt_walk_horizon = opt_walk_horizon_req;
     walk.plan.mark_exact(opt_walk_horizon);
     const uint32_t n_pos = walk.plan.longest_run();
-    const size_t kv_bytes = llama_walk_acc::kv_bytes(model.hparams, n_pos);
+    const size_t kv_bytes = llama_walk_acc::acc_bytes(model.hparams, walk.recr, n_pos);
     const size_t state_bytes = llama_walk_acc::state_bytes(walk.recr);
     tiles->stride = walk.plan.stride_for(opt_walk_host_budget, kv_bytes, state_bytes);
     const size_t bytes = walk.plan.host_bytes(tiles->stride, kv_bytes, state_bytes);
@@ -133,16 +131,16 @@ bool llama_context::opt_learn_tile(uint32_t tile) {
 }
 
 // At begin: a reply whose labelled rows reach past one ubatch can only learn as an exact tile walk, so the context
-// must be able to run one: the exact walk configured, and her own stream (a cache shared among sequences puts her
-// cells after others'). A context that cannot is the caller's contract broken, refused before anything moves.
+// must be able to run one: the exact walk configured, and in a cache shared among sequences a backward that reads her
+// row list (llm_graph_walk_listed). A context that cannot is the caller's contract broken, refused before anything moves.
 bool llama_context::opt_tiles_admit(const llama_token * labels, int32_t n) {
     int32_t n_train = n;
     while (n_train > 0 && labels[n_train - 1] < 0) { --n_train; }
     if (n_train <= (int32_t) n_ubatch()) {
         return true;
     }
-    if (cparams.kv_unified && cparams.n_seq_max > 1) {
-        opt_fail("llama_opt_learn: a reply past one ubatch walks in tiles over her own stream; this context shares one cache among sequences");
+    if (cparams.kv_unified && cparams.n_seq_max > 1 && !llm_graph_pool_walks(cparams)) {
+        opt_fail("llama_opt_learn: a reply past one ubatch walks in tiles; in a cache shared among sequences that needs flash attention through row lists, forward and back, on every device");
         return false;
     }
     if (!opt_walk_exact) {
@@ -198,6 +196,7 @@ llama_opt_learn_status llama_context::opt_tiles_step() {
         opt_last_unit = {0, 0};
         finished = !opt_tiles_unit(t);
     }
+    synchronize(); // completion and its duration belong to this unit, not to the turn or the bind that follows it
     if (finished) {
         s.tiles.reset();
     }
@@ -254,9 +253,12 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
         if (!walk.decode_span(c.c0, c.c0 + c.n, /*shadow =*/ true)) {
             return fail("a tile's forward under the shadow did not decode");
         }
-        if (++t.chunk == run.j1) {
+        if (++t.chunk == t.forward_end(run)) {
             t.reverse = true;
             walk.acc.start_run(r0);
+            if (!opt_tiles_adopt(t, r0)) { // a kept walk's frontier (llama-context-learn-keep.cpp)
+                return fail("the kept walk's gradient is not this run's");
+            }
         }
         return true;
     }
@@ -264,25 +266,36 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
     // train it at the full horizon
     const size_t j = t.chunk - 1;
     const llama_walk_chunk & c = plan.chunks[j];
+    const uint32_t left = c.n - t.cut; // the tile's rows not trained yet: its first ones
     if (!t.rewound) {
+        t.rows = t.widest > 0 ? std::min(left, t.widest) : left;
+        const uint32_t from = c.c0 + left - t.rows;
         const size_t cp = walk.recr != nullptr ? (j - run.j0) - (j - run.j0) % t.stride : j - run.j0;
-        const uint32_t at = plan.chunks[run.j0 + cp].c0;
+        // with no recurrent state there is nothing to rebuild: the rows before the unit are still in the cache
+        const uint32_t at = walk.recr != nullptr ? plan.chunks[run.j0 + cp].c0 : from;
         if (!walk.rewind(at, t.snaps[cp], at)) {
             return fail("a tile's rewind to its checkpoint failed");
         }
         t.rewound = true;
-        if (at < c.c0) {
-            span(at, c.c0, /*shadow =*/ true); // the replay from the stride checkpoint to the tile
+        if (at < from) {
+            span(at, from, /*shadow =*/ true); // the replay from the stride checkpoint to the unit
             return true;
         }
     }
-    t.chunk = j;
+    const bool whole = t.rows == left;  // the tile's first rows are in this unit: the tile is done with it
+    const bool later = t.cut > 0;       // later rows of this same tile were trained: their gradient is on these
     t.rewound = false;
     if (getenv("WALK_TILES_DEBUG")) { fprintf(stderr, "TILES reverse j=%zu c0=%u pos_max(seq %d)=%d pos_min=%d\n", j, c.c0, (int) s.seq, (int) memory->seq_pos_max(s.seq), (int) memory->seq_pos_min(s.seq)); }
-    const bool state_surrogate = walk.recr != nullptr && j + 1 < run.j1 && walk.acc.state_ready;
+    const bool state_surrogate = walk.recr != nullptr && (later || j + 1 < run.j1) && walk.acc.state_ready;
     llama_walk_chunk cc = c;
-    cc.grad_from = std::max(r0, llama_walk_plan::grad_from(cc.c0, opt_walk_horizon));
-    walk.set_flags(true, cc.grad_from, c.surrogate, state_surrogate);
+    cc.c0         = c.c0 + left - t.rows;
+    cc.n          = t.rows;
+    cc.n_labels   = t.rows; // a run's rows are all labelled
+    cc.loss_scale = (float) cc.n_labels / (float) plan.n_labels;
+    cc.surrogate  = c.surrogate || later;
+    cc.period_end = c.period_end && whole;
+    cc.grad_from  = std::max(r0, llama_walk_plan::grad_from(cc.c0, opt_walk_horizon));
+    walk.set_flags(true, cc.grad_from, cc.surrogate, state_surrogate);
     walk.xc = &cc;
     opt_last_unit.decoded += cc.n;
     opt_last_unit.trained += cc.n;
@@ -293,7 +306,12 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
     if (!ok) {
         return fail("a tile did not fit at its full gradient horizon: learn this reply at a smaller tile");
     }
-    if (j != run.j0) {
+    t.kept.stands = false; // a unit past the kept frontier: the walk is ahead of what was kept
+    t.cut = whole ? 0 : t.cut + t.rows;
+    if (whole) {
+        t.chunk = j;
+    }
+    if (!whole || j != run.j0) {
         return true;
     }
     walk.acc.state_ready = false;
@@ -316,5 +334,22 @@ bool llama_context::opt_tiles_unit(opt_tiles & t) {
 }
 
 bool llama_opt_learn_tile(llama_context * ctx, uint32_t tile) { return ctx && ctx->opt_learn_tile(tile); }
+bool llama_opt_learn_widest(llama_context * ctx, uint32_t rows) {
+    if (ctx == nullptr || rows == 0 || !ctx->opt_reply || !ctx->opt_reply->tiles) {
+        return false;
+    }
+    ctx->opt_reply->tiles->widest = rows;
+    return true;
+}
+bool llama_opt_learn_windows(llama_context * ctx, const uint32_t * ends, uint32_t n_ends) {
+    return ctx && ctx->opt_learn_windows(ends, n_ends);
+}
 
 llama_opt_learn_unit llama_opt_learn_last_unit(const llama_context * ctx) { return ctx ? ctx->opt_last_unit : llama_opt_learn_unit{0, 0}; }
+
+// The tiled walk's sequence follows the reply's (llama-context-learn-park.cpp).
+void llama_context::opt_reply_walk_seq(llama_seq_id seq) {
+    if (opt_reply && opt_reply->tiles) {
+        opt_reply->tiles->walk.seq = seq;
+    }
+}

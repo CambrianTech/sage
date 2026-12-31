@@ -123,6 +123,14 @@ inline void llama_memory_cells_append(std::vector<llama_memory_cells> & out, con
     }
 }
 
+// Continuum: one step of one sequence, as a plan prices it before anything is decoded: `rows` rows ending at position
+// `end`, in a cache holding `held` rows of hers. `held` 0 plans no one step: the sequence at the cache's whole capacity.
+struct llama_planned_step {
+    uint32_t held = 0;
+    uint32_t end  = 0;
+    uint32_t rows = 0;
+};
+
 struct llama_memory_i {
     // this callback is used to filter out layers that should not be included in the cache
     using layer_filter_cb = std::function<bool(int32_t il)>;
@@ -137,6 +145,10 @@ struct llama_memory_i {
 
     // Read-only admission for a validated batch; nullptr means admitted.
     virtual const char * training_error(const llama_batch & batch, bool flash_attn) const = 0;
+    // Continuum: cut a sequence's attention cells back to p0 and leave a recurrent state where it is: what a live
+    // reply does before it learns (llama-memory-train.cpp). A memory with parts cuts every part that follows the
+    // attention cells (an indexer), so no part is left describing cells the others dropped.
+    virtual bool seq_rm_attention(llama_seq_id seq_id, llama_pos p0, llama_pos p1) { return seq_rm(seq_id, p0, p1); }
 
     // split the input batch into a set of ubatches and verify that they can fit into the cache
     // return a context object containing the ubatches and memory state required to process them
@@ -152,8 +164,8 @@ struct llama_memory_i {
 
     // Full served capacity for one learning sequence, without applying/cache mutation.
     // Unsupported memory owners refuse explicitly rather than building multi-stream backward.
-    // Continuum: rows > 0 bounds attention at that many cells (padded as a live step pads), 0 the whole capacity.
-    virtual llama_memory_context_ptr init_full_single_stream(uint32_t rows) { (void) rows; return nullptr; }
+    // Continuum: a planned step's view is what that step will read (cells padded as a live step pads them).
+    virtual llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) { (void) step; return nullptr; }
 
 
     // prepare for any pending memory updates, such as shifts, copies, etc.
@@ -217,15 +229,52 @@ struct llama_memory_i {
     }
     // An empty stream for a load to place her in, chosen by the memory that owns the streams (the caller never numbers
     // them); -1 when none is empty or the memory has no streams to move into.
-    virtual int32_t persona_empty_stream() const { return -1; }
-    // Continuum fork (UNIFIED-PAGING.md, slice 2): one mind's KV storage built over memory the caller owns (a mapped
-    // file), so her KV is a block of the block layer; 0 bytes / unsupported where the memory has no attention storage
-    virtual size_t persona_storage_bytes() const { return 0; }
-    virtual bool persona_storage_viewable() const { return false; }
-    virtual llama_persona_move persona_reserve_storage(llama_persona_blocks & blocks) const {
-        (void) blocks;
+    // the empty stream to bind `in` into, in `stream`: the one leaving the fewest of her rows to copy
+    virtual llama_persona_move persona_empty_stream(const llama_persona_blocks & in, uint32_t & stream) const {
+        (void) in;
+        (void) stream;
         return llama_persona_move::unsupported;
     }
+    // Continuum fork (UNIFIED-PAGING.md, slice 2): one mind's KV storage built over memory the caller owns (a mapped
+    // file), so her KV is a block of the block layer; 0 bytes / unsupported where the memory has no attention storage
+    virtual size_t persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> = std::nullopt) const { return 0; }
+    // The record names the attention run (including recurrent state). The mapping
+    // may also contain independent planes. Never size a mapping from the record.
+    struct storage_extents { size_t recorded; size_t mapped; };
+    virtual storage_extents persona_extents(std::optional<llama_persona_view::plane_pitch> pitch) const {
+        const size_t bytes = persona_storage_bytes(pitch);
+        return {bytes, bytes};
+    }
+    // Continuum fork (llama-kv-cache-pages.cpp): the rows of one page of a mind's storage, where the device wraps it a
+    // page at a time as her rows reach each page; 0 where her storage is wrapped whole
+    virtual uint32_t persona_page_rows() const { return 0; }
+    // Continuum fork (card f3f7b030): cells of a unified pool no sequence holds; 0 for a memory that is not one
+    virtual uint32_t persona_pool_free_cells() const { return 0; }
+    // Continuum fork (card f3f7b030): the rows a mind's storage holds in a unified pool, set by the owner of the
+    // node's memory and changed whenever it decides; false for a memory that is not a pool, or rows outside it
+    virtual bool persona_pool_set_rows(uint32_t rows) { (void) rows; return false; }
+    virtual uint32_t persona_pool_rows() const { return 0; }
+    virtual bool persona_pooled() const { return false; } // every sequence a row list of one stream
+    // Continuum fork (llama-kv-cache-pages.cpp): a paged cache reserves its worst-case graph at the rows its minds have
+    // reached, whole pages; true once when a step reached past that, and the context retakes the reserve before it builds
+    virtual bool persona_reserve_outgrown() { return false; }
+    // Continuum (UNIFIED-PAGING.md, "A kept point is a block"): the bytes a checkpoint holds per recurrent tensor, in
+    // the order its rows are kept; the same for every sequence. False for a memory that keeps no recurrent rows.
+    virtual bool persona_checkpoint_spans(std::vector<size_t> & bytes) const { (void) bytes; return false; }
+    // Continuum: a lesson's backward reads her row list, so its rows go in any free cells (llama-kv-cache-lesson.cpp)
+    virtual void lesson_listed(bool listed) { (void) listed; }
+    // Continuum fork (card f3f7b030, tiles): a mind's oldest rows out of a pool and back, while her newer rows stay
+    // (llama-kv-cache-pool.cpp). `out_below`: the position below which rows of hers are out, 0 when all are in.
+    virtual llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) {
+        (void) seq_id; (void) pos; (void) out;
+        return llama_persona_move::unsupported;
+    }
+    virtual llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) {
+        (void) seq_id; (void) pos; (void) in;
+        return llama_persona_move::unsupported;
+    }
+    virtual llama_pos persona_pool_out_below(llama_seq_id seq_id) const { (void) seq_id; return 0; }
+    virtual bool persona_storage_viewable() const { return false; }
     virtual llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const {
         (void) blocks; (void) base; (void) bytes;
         return llama_persona_move::unsupported;
@@ -233,6 +282,13 @@ struct llama_memory_i {
     // Continuum: how a mind's rows move when she has no storage the memory can view (llama-persona-rows.h); the
     // context's own copier, set once before its first move
     virtual void persona_copy_with(const llama_persona_copier * copier) { (void) copier; }
+    // Continuum (llama-kv-cache-step-view.cpp): the context's owner of waiting on the device, for a memory that changes
+    // device bytes no sequence names (the step view's slots); given once, right after the memory is made
+    virtual void persona_fences_with(llama_device_fences * fences) { (void) fences; }
+    // the streams a graph of this ubatch builds its K/V views at, in its unique sequences' order: each one's physical
+    // stream, or the step view's slots where the memory reads the step through it (llama-memory.cpp)
+    virtual void graph_streams(const llama_ubatch & ubatch, std::vector<uint32_t> & out) const;
+    virtual llama_step_view_stats persona_step_view_stats() const { return {}; }
     virtual void persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) { (void) seq_id; (void) out; }
     virtual void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) {
         (void) seq_id; (void) slot; (void) in;
@@ -252,6 +308,14 @@ struct llama_memory_i {
     }
     virtual void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) {
         (void) seq_id; (void) in;
+    }
+    // Continuum fork (llama-persona-share.cpp): `her` empty sequence takes `donor`'s state at a checkpoint the donor still holds
+    virtual llama_persona_move persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const {
+        (void) donor; (void) her; (void) head; (void) slot;
+        return llama_persona_move::unsupported;
+    }
+    virtual void persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) {
+        (void) donor; (void) her; (void) head; (void) slot;
     }
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;

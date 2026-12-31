@@ -8,30 +8,51 @@
 #include <cstring>
 #include <utility>
 
-llama_persona_rows::llama_persona_rows(llama_persona_rows && other) noexcept : buf(std::move(other.buf)), n(other.n) {
+llama_persona_rows::llama_persona_rows(llama_persona_rows && other) noexcept : buf(std::move(other.buf)), lent(other.lent), n(other.n) {
+    other.lent = nullptr;
     other.n = 0;
 }
 
 llama_persona_rows & llama_persona_rows::operator=(llama_persona_rows && other) noexcept {
     buf = std::move(other.buf);
+    lent = other.lent;
     n = other.n;
+    other.lent = nullptr;
     other.n = 0;
     return *this;
 }
 
 uint8_t * llama_persona_rows::base() const {
+    if (lent != nullptr) {
+        return lent;
+    }
     return buf ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(buf.get())) : nullptr;
 }
 
+void llama_persona_rows::bind(uint8_t * at, size_t bytes) {
+    buf.reset();
+    lent = bytes > 0 ? at : nullptr;
+    n = lent != nullptr ? bytes : 0;
+}
+
+void llama_persona_rows::unbind() {
+    lent = nullptr;
+    n = 0;
+}
+
 void llama_persona_rows::resize(size_t bytes, ggml_backend_buffer_type_t type) {
+    if (lent != nullptr && bytes == n) {
+        return; // the view already holds exactly this
+    }
     const size_t capacity = buf ? ggml_backend_buffer_get_size(buf.get()) : 0;
     const bool   other_type = type != nullptr && buf && ggml_backend_buffer_get_type(buf.get()) != type;
-    if (bytes <= capacity && !other_type) {
+    if (lent == nullptr && bytes <= capacity && !other_type) {
         n = bytes;
         return;
     }
     if (bytes == 0) {
-        n = 0; // nothing to hold: the buffer stays for her next rows
+        lent = nullptr; // a view of nothing is no view
+        n = 0;          // nothing to hold: an owned buffer stays for her next rows
         return;
     }
     ggml_backend_buffer_type_t into = type ? type : (buf ? ggml_backend_buffer_get_type(buf.get()) : ggml_backend_cpu_buffer_type());
@@ -42,11 +63,13 @@ void llama_persona_rows::resize(size_t bytes, ggml_backend_buffer_type_t type) {
         std::memcpy(ggml_backend_buffer_get_base(grown.get()), base(), kept);
     }
     buf = std::move(grown);
+    lent = nullptr;
     n = bytes;
 }
 
 void llama_persona_rows::swap(llama_persona_rows & other) noexcept {
     std::swap(buf, other.buf);
+    std::swap(lent, other.lent);
     std::swap(n, other.n);
 }
 
@@ -87,7 +110,6 @@ void llama_persona_pending::begin(uint64_t id, bool out) {
 }
 
 void llama_persona_pending::before_copy(ggml_backend_t backend, const ggml_backend_timed_events_i * timing) {
-    n_copies += 1;
     if (in_flight.empty() || in_flight.back().sealed) {
         begin(0, false); // a copy outside a begun move: kept as move 0, never lost from the settle
     }
@@ -237,6 +259,51 @@ ggml_backend_t llama_persona_copier::backend_for(const ggml_tensor * t) const {
     return q ? q->backend : nullptr;
 }
 
+bool llama_persona_copier::copy_run(const ggml_tensor * src, ggml_tensor * dst, size_t src_first, size_t dst_first, size_t count, llama_persona_pending & pending) const {
+    const auto * q = device_for(src);
+    if (!src || !dst || !src->buffer || !dst->buffer || q != device_for(dst) || !src->data || !dst->data || !count ||
+        !ggml_is_matrix(src) || !ggml_is_matrix(dst) || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
+        src->type != dst->type || src->ne[0] != dst->ne[0] || src->ne[0] <= 0 || src->ne[1] <= 0 || dst->ne[1] <= 0) {
+        return false;
+    }
+    const size_t limit = (size_t) std::max(src->ne[1], dst->ne[1]);
+    if (src_first >= (size_t) src->ne[1] || count > (size_t) src->ne[1] - src_first ||
+        dst_first >= (size_t) dst->ne[1] || count > (size_t) dst->ne[1] - dst_first) {
+        return false;
+    }
+    const size_t stride = ggml_row_size(src->type, src->ne[0]);
+    if (!stride || stride > SIZE_MAX / limit || src->nb[1] != stride || dst->nb[1] != stride) {
+        return false;
+    }
+    // Reject aliased views even when the tensor descriptors differ.
+    const uintptr_t a = (uintptr_t) src->data + src_first * stride;
+    const uintptr_t b = (uintptr_t) dst->data + dst_first * stride;
+    if ((a > b ? a - b : b - a) < count * stride) {
+        return false;
+    }
+    auto run = [&](const ggml_tensor * t, size_t first) {
+        ggml_tensor r = *t;
+        r.data = (char *) t->data + first * stride;
+        r.ne[1] = (int64_t) count;
+        r.nb[2] = r.nb[3] = count * stride;
+        if (r.view_src) {
+            r.view_offs += first * stride;
+        }
+        return r;
+    };
+    auto from = run(src, src_first);
+    auto to = run(dst, dst_first);
+    if (!q) {
+        return ggml_backend_try_copy_local(nullptr, &from, &to);
+    }
+    pending.before_copy(q->backend, q->timing);
+    if (!ggml_backend_try_copy_local(q->backend, &from, &to)) {
+        return false;
+    }
+    pending.submitted();
+    return true;
+}
+
 void llama_persona_copier::get(const ggml_tensor * t, void * dst, size_t offset, size_t size, llama_persona_pending & pending) const {
     if (size == 0) {
         return;
@@ -249,6 +316,7 @@ void llama_persona_copier::get(const ggml_tensor * t, void * dst, size_t offset,
     ggml_backend_t backend = q->backend;
     pending.before_copy(backend, q->timing);
     ggml_backend_tensor_get_async(backend, t, dst, offset, size);
+    pending.submitted();
 }
 
 void llama_persona_copier::set(ggml_tensor * t, const void * src, size_t offset, size_t size, llama_persona_pending & pending) const {
@@ -263,4 +331,5 @@ void llama_persona_copier::set(ggml_tensor * t, const void * src, size_t offset,
     ggml_backend_t backend = q->backend;
     pending.before_copy(backend, q->timing);
     ggml_backend_tensor_set_async(backend, t, src, offset, size);
+    pending.submitted();
 }

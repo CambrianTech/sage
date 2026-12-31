@@ -25,8 +25,10 @@
 #include "llama.h"
 #include "gguf.h"
 #include "ggml-opt.h"
+#include "continuum-fresh-adapter.h"
 #include "../src/llama-ext.h" // llama_get_memory_breakdown: the compute buffers each arm holds
 
+#include <cstring>
 #include <algorithm>
 #include <chrono>
 #include <cfloat>
@@ -70,79 +72,6 @@ static set_t wears(uint32_t phase, uint32_t m, llama_adapter_lora * a, llama_ada
     return set;
 }
 
-static bool ends_with(const std::string & s, const std::string & tail) {
-    return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
-}
-
-static void fill(ggml_tensor * t, std::mt19937 & rng, float bound) {
-    GGML_ASSERT(t->type == GGML_TYPE_F32);
-    std::uniform_real_distribution<float> u(-bound, bound);
-    float * v = (float *) t->data;
-    for (int64_t j = 0; j < ggml_nelements(t); ++j) {
-        v[j] = u(rng);
-    }
-}
-
-// a fresh adapter with B drawn as A is, so its delta is nonzero; on a mixture of experts it also adapts every expert
-// weight ([n_in, n_out, n_expert]: A [n_in, rank, n_expert], B [rank, n_out, n_expert]), so build_lora_mm_id is tested
-static llama_adapter_lora * adapter(llama_model * model, const std::string & model_path, uint32_t seed) {
-    constexpr int64_t rank = 8;
-    const std::string path = "test-seq-adapters." + std::to_string(seed) + "." +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".gguf";
-    GGML_ASSERT(common_lora_write_fresh(model, path, (int32_t) rank, 16, { "attn_q", "attn_v", "ffn_up", "ffn_down" }, seed));
-    ggml_context * data = nullptr;
-    gguf_context * in = gguf_init_from_file(path.c_str(), { /*.no_alloc =*/ false, /*.ctx =*/ &data });
-    GGML_ASSERT(in != nullptr && data != nullptr);
-    gguf_context * out = gguf_init_empty();
-    gguf_set_kv(out, in);
-    std::mt19937 rng(seed);
-    for (int64_t i = 0; i < gguf_get_n_tensors(in); ++i) {
-        ggml_tensor * t = ggml_get_tensor(data, gguf_get_tensor_name(in, i));
-        if (ends_with(ggml_get_name(t), ".lora_b")) {
-            fill(t, rng, 0.02f);
-        }
-        gguf_add_tensor(out, t);
-    }
-
-    ggml_context * shapes = nullptr;
-    gguf_context * base = gguf_init_from_file(model_path.c_str(), { /*.no_alloc =*/ true, /*.ctx =*/ &shapes });
-    GGML_ASSERT(base != nullptr && shapes != nullptr);
-    std::vector<std::pair<const ggml_tensor *, std::string>> experts;
-    for (int64_t i = 0; i < gguf_get_n_tensors(base); ++i) {
-        const std::string name = gguf_get_tensor_name(base, i);
-        if (ends_with(name, "_exps.weight")) {
-            experts.emplace_back(ggml_get_tensor(shapes, name.c_str()), name);
-        }
-    }
-    ggml_context * extra = ggml_init({ /*.mem_size =*/ experts.size() * 2 * ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true });
-    std::vector<std::vector<float>> owned;
-    owned.reserve(experts.size() * 2);
-    for (const auto & [w, name] : experts) {
-        ggml_tensor * a = ggml_new_tensor_3d(extra, GGML_TYPE_F32, w->ne[0], rank, w->ne[2]);
-        ggml_tensor * b = ggml_new_tensor_3d(extra, GGML_TYPE_F32, rank, w->ne[1], w->ne[2]);
-        ggml_set_name(a, (name + ".lora_a").c_str());
-        ggml_set_name(b, (name + ".lora_b").c_str());
-        for (ggml_tensor * t : { a, b }) {
-            owned.emplace_back(ggml_nelements(t));
-            t->data = owned.back().data();
-            fill(t, rng, t == a ? 1.0f / std::sqrt((float) w->ne[0]) : 0.02f);
-            gguf_add_tensor(out, t);
-        }
-    }
-    GGML_ASSERT(gguf_write_to_file(out, path.c_str(), false));
-    printf("seq-adapters: adapter %u adapts %lld expert weights\n", seed, (long long) experts.size());
-    gguf_free(base);
-    ggml_free(shapes);
-    ggml_free(extra);
-    gguf_free(out);
-    gguf_free(in);
-    ggml_free(data);
-    llama_adapter_lora * loaded = llama_adapter_lora_init(model, path.c_str());
-    GGML_ASSERT(loaded != nullptr);
-    std::remove(path.c_str());
-    return loaded;
-}
-
 // reference_reversed: upstream adds a set's adapters in its map's order, so a two-adapter set's reference is taken in
 // both orders; base_batch: the batch with no adapter, the kernels' own difference
 enum class arm { reference, reference_reversed, base, batch, base_batch };
@@ -155,6 +84,16 @@ struct arm_result {
     bool others_decode  = false; // a parked sequence's freed gene refuses only her
     bool renamed_decodes = false;
     bool measures_named  = false; // learning measured while a sequence names a set: its graphs are built from reserved ubatches
+    bool measures_her_set = false;        // a lesson is measured under its own sequence's set, never sequence 0's
+    bool measure_refuses_outside = false; // a measure naming a sequence outside the context is refused
+    bool refused_twice_shadow = false;    // a labelled row whose sequence names the shadow in its own set
+    bool shadow_worn_decodes  = false;    // the same row unlabelled: the shadow worn as any gene
+    bool replaces_itself_refused = false; // llama_opt_params::replaces naming the shadow
+    bool replaced_measures_bare  = false; // labelled rows of a set that is only the replaced gene build the base's graph
+    bool replaced_unnamed_refused = false;// a labelled row whose sequence names no set
+    bool replaced_absent_refused  = false;// ... names a set without the replaced gene
+    bool replaced_scale_refused   = false;// ... wears the replaced gene at another scale than the shadow's
+    bool replaced_decodes         = false;// ... wears it at the shadow's scale
     size_t compute_bytes = 0; // the compute buffers the context holds after its steps
     int32_t reused[PHASES] = {}; // graphs reused in each phase after its first step
 };
@@ -272,7 +211,7 @@ static arm_result run_arm(const common_params & params, llama_model * model, con
             if (ph == FREES_AN_UNNAMED_ADAPTER && g == 2) {
                 // an adapter nobody wears comes and goes (genes page in and out): nothing named changes, so every later
                 // step decodes and reuses its graph as before
-                llama_adapter_lora_free(adapter(model, params.model.path, 99));
+                llama_adapter_lora_free(fresh_adapter::make(model, params.model.path, 99, "seq-adapters"));
             }
         }
         r.gathered[ph] = llama_seq_adapters_gathered(ctx) - gathered0;
@@ -285,7 +224,7 @@ static arm_result run_arm(const common_params & params, llama_model * model, con
         GGML_ASSERT(llama_batch_ext_add_seq(batch, i, 1));
         r.refused_shared = decode() != 0;
         // an adapter a sequence names is freed: her decode is refused until her set is named again
-        llama_adapter_lora * gone = adapter(model, params.model.path, 77);
+        llama_adapter_lora * gone = fresh_adapter::make(model, params.model.path, 77, "seq-adapters");
         seq_set(3, { { gone, 1.0f } });
         llama_adapter_lora_free(gone);
         // mind 3 is parked with it: mind 0 decodes alone (Codex, #172), mind 3 is refused until named again
@@ -308,16 +247,86 @@ static arm_result run_arm(const common_params & params, llama_model * model, con
         float scale = 1.0f;
         GGML_ASSERT(llama_set_adapters_lora(ctx, &a, 1, &scale) == 0);
         llama_opt_params lopt{};
-        lopt.param_filter = llama_opt_param_filter_all;
+        // every tensor of the shadow but its experts': MUL_MAT_ID has no backward to an expert's adapter, so on a MoE a
+        // shadow that trains them is refused by the measure (the tiny generated MoE, 2026-12-27: this case never measured)
+        lopt.param_filter = [](const ggml_tensor * tensor, void *) { return std::strstr(tensor->name, "_exps") == nullptr; };
         lopt.get_opt_pars = ggml_opt_get_default_optimizer_params;
         lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
         lopt.adapter = a;
         size_t rows = 0;
-        r.measures_named = llama_opt_measure_shadow_graph(ctx, lopt, 8, 8, [](const llama_adapter_lora *, const char *, const char *,
+        r.measures_named = llama_opt_measure_shadow_graph(ctx, lopt, 0, 8, 8, [](const llama_adapter_lora *, const char *, const char *,
                 const char *, size_t, bool, void * data) { ++*static_cast<size_t *>(data); }, &rows) && rows > 0;
         if (!r.measures_named) {
             printf("seq-adapters:   the measure refused: %s\n", llama_opt_failure(ctx));
         }
+        // a lesson is measured under ITS sequence's set (Codex, 2026-12-27: every measure built its graph on sequence 0,
+        // so a lesson on another sequence was priced under sequence 0's genes and never under her own frozen ones).
+        // Sequence 0 wears a frozen gene, the lesson's sequence the base: her graph is the smaller; once her sequence
+        // wears the same gene, the same graph. By the graph's nodes, never the bytes it reports: an allocator fits a
+        // gene's tensors into holes, so the bytes of the two graphs were equal on Metal and, at 8 rows, on the CPU, and
+        // at 256 rows on the CPU the base measured 2,272 bytes MORE than the gene (2026-12-27).
+        const llama_seq_id lesson = N_MINDS - 1;
+        const auto needs = [&](llama_seq_id seq) {
+            size_t rows_said = 0;
+            const bool ok = llama_opt_measure_shadow_graph(ctx, lopt, seq, 8, 8, [](const llama_adapter_lora *, const char *, const char *,
+                    const char *, size_t, bool, void * data) { ++*static_cast<size_t *>(data); }, &rows_said);
+            return ok && rows_said > 0 ? llama_opt_measured_nodes(ctx) : (size_t) 0;
+        };
+        seq_set(0, { { b, 0.75f } });
+        seq_set(lesson, {});
+        const size_t frozen = needs(0), bare = needs(lesson);
+        seq_set(lesson, { { b, 0.75f } });
+        const size_t hers = needs(lesson);
+        r.measures_her_set = bare > 0 && bare < frozen && hers == frozen;
+        r.measure_refuses_outside = needs(N_MINDS) == 0;
+        printf("seq-adapters:   a lesson's graph: %zu nodes on the base, %zu under a frozen gene on sequence 0, %zu under the same gene on her own sequence %d\n",
+               bare, frozen, hers, (int) lesson);
+        // the shadow is the context's, on labelled rows over whatever set they wear: a labelled row whose sequence names
+        // it too would carry it twice. Refused; the same row unlabelled, wearing it as any gene, decodes
+        GGML_ASSERT(llama_opt_init(ctx, model, lopt));
+        seq_set(lesson, { { a, 1.0f } });
+        llama_memory_seq_rm(llama_get_memory(ctx), lesson, -1, -1);
+        llama_batch labelled = llama_opt_batch_init(1);
+        labelled.n_tokens     = 1;
+        labelled.token[0]     = tokens[0];
+        labelled.pos[0]       = 0;
+        labelled.n_seq_id[0]  = 1;
+        labelled.seq_id[0][0] = lesson;
+        labelled.logits[0]    = true;
+        labelled.label[0]     = tokens[1];
+        r.refused_twice_shadow = llama_decode(ctx, labelled) != 0;
+        labelled.label[0]     = -1;
+        r.shadow_worn_decodes = llama_decode(ctx, labelled) == 0;
+        // THE SHADOW IN ITS PARENT'S PLACE (llama_opt_params::replaces): the lesson's sequence names the gene the
+        // shadow is a moved copy of, and on labelled rows the shadow stands in for it. What these catch: a labelled row
+        // that would carry the gene and the shadow both, or the shadow at a scale she does not serve the gene at.
+        llama_opt_params moved = lopt;
+        moved.replaces = a;
+        r.replaces_itself_refused = !llama_opt_measure_shadow_graph(ctx, moved, lesson, 8, 8, [](const llama_adapter_lora *, const char *,
+                const char *, const char *, size_t, bool, void *) {}, &rows);
+        moved.replaces = b;
+        // every row of a measured lesson graph is labelled: her set is the replaced gene alone, so they wear the base
+        seq_set(lesson, { { b, 1.0f } });
+        const bool measured = llama_opt_measure_shadow_graph(ctx, moved, lesson, 8, 8, [](const llama_adapter_lora *, const char *,
+                const char *, const char *, size_t, bool, void *) {}, &rows);
+        const size_t replaced = measured ? llama_opt_measured_nodes(ctx) : 0;
+        r.replaced_measures_bare = replaced == bare;
+        printf("seq-adapters:   a lesson's graph with the shadow in its parent's place: %zu nodes (the base's: %zu)\n", replaced, bare);
+        GGML_ASSERT(llama_opt_init(ctx, model, moved));
+        labelled.label[0] = tokens[1];
+        const auto learns = [&]() {
+            llama_memory_seq_rm(llama_get_memory(ctx), lesson, -1, -1);
+            return llama_decode(ctx, labelled) == 0;
+        };
+        llama_clear_seq_adapters_lora(ctx, lesson);
+        r.replaced_unnamed_refused = !learns();
+        seq_set(lesson, {});
+        r.replaced_absent_refused = !learns();
+        seq_set(lesson, { { b, 0.75f } });
+        r.replaced_scale_refused = !learns();
+        seq_set(lesson, { { b, 1.0f } });
+        r.replaced_decodes = learns();
+        llama_batch_free(labelled);
     }
     llama_batch_ext_free(batch);
     llama_free(ctx);
@@ -344,8 +353,8 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), common_model_params_to_llama(params));
     GGML_ASSERT(model != nullptr);
-    llama_adapter_lora * a = adapter(model, params.model.path, 42);
-    llama_adapter_lora * b = adapter(model, params.model.path, 7);
+    llama_adapter_lora * a = fresh_adapter::make(model, params.model.path, 42, "seq-adapters");
+    llama_adapter_lora * b = fresh_adapter::make(model, params.model.path, 7, "seq-adapters");
 
     std::string text;
     for (int i = 0; i < 64; ++i) {
@@ -408,6 +417,18 @@ int main(int argc, char ** argv) {
         ok = ok && batch.others_decode && batch.renamed_decodes;
         printf("seq-adapters:   learning measured while a sequence names a set: %s\n", batch.measures_named ? "measured" : "NOT MEASURED  <-- FAILED");
         ok = ok && batch.measures_named;
+        printf("seq-adapters:   a lesson measured under her own sequence's set: %s; a sequence outside the context: %s\n",
+               batch.measures_her_set ? "hers" : "NOT HERS  <-- FAILED", batch.measure_refuses_outside ? "refused" : "MEASURED  <-- FAILED");
+        ok = ok && batch.measures_her_set && batch.measure_refuses_outside;
+        printf("seq-adapters:   a labelled row whose sequence names the shadow in its own set is %s; unlabelled it %s\n",
+               batch.refused_twice_shadow ? "refused" : "DECODED  <-- FAILED", batch.shadow_worn_decodes ? "decodes" : "is REFUSED  <-- FAILED");
+        ok = ok && batch.refused_twice_shadow && batch.shadow_worn_decodes;
+        printf("seq-adapters:   the shadow in its parent's place: naming itself %s, measured as %s; a labelled row with no set %s, a set without the parent %s, the parent at another scale %s, at the shadow's %s\n",
+               batch.replaces_itself_refused ? "refused" : "ACCEPTED  <-- FAILED", batch.replaced_measures_bare ? "the base's graph" : "ANOTHER GRAPH  <-- FAILED",
+               batch.replaced_unnamed_refused ? "refused" : "DECODED  <-- FAILED", batch.replaced_absent_refused ? "refused" : "DECODED  <-- FAILED",
+               batch.replaced_scale_refused ? "refused" : "DECODED  <-- FAILED", batch.replaced_decodes ? "decodes" : "is REFUSED  <-- FAILED");
+        ok = ok && batch.replaces_itself_refused && batch.replaced_measures_bare && batch.replaced_unnamed_refused && batch.replaced_absent_refused
+            && batch.replaced_scale_refused && batch.replaced_decodes;
         printf("seq-adapters:   compute buffers: batch %.2f MiB, upstream's batch with no adapter %.2f MiB, one mind at a time under the context's set %.2f MiB\n",
                batch.compute_bytes / 1048576.0, shape.compute_bytes / 1048576.0, ref.compute_bytes / 1048576.0);
     }
@@ -418,7 +439,7 @@ int main(int argc, char ** argv) {
         const arm_result few = run_arm(params, model, tokens, a, b, arm::batch, false);
         std::vector<llama_adapter_lora *> genome;
         for (uint32_t g = 0; g < 16; ++g) {
-            genome.push_back(adapter(model, params.model.path, 1000 + g));
+            genome.push_back(fresh_adapter::make(model, params.model.path, 1000 + g, "seq-adapters"));
         }
         const arm_result many = run_arm(params, model, tokens, a, b, arm::batch, false);
         const bool same = many.compute_bytes == few.compute_bytes;

@@ -12,6 +12,8 @@ kernel void kernel_flash_attn_ext_kv_f16(
         constant ggml_metal_kargs_flash_attn_ext_kv_f16 & args,
         device const char * x,
         device       half * x_dst,
+        constant ggml_metal_kargs_kv_pages & pg,  // Continuum fork (paged tensors): x's pages in the k_ fields
+        device const int64_t * pages_x,
         uint gid [[thread_position_in_grid]]) {
     if (gid >= (uint) args.nblocks) {
         return;
@@ -27,7 +29,7 @@ kernel void kernel_flash_attn_ext_kv_f16(
 
     const uint64_t offs = i0*args.nb0 + i1*args.nb1 + i2*args.nb2 + i3*args.nb3;
 
-    device const block_t * src = (device const block_t *) (x + offs);
+    device const block_t * src = (device const block_t *) paged_at(x, pg.k_view_offs, offs, pages_x, pg.k_page_bytes);
     device half4 * dst = (device half4 *) x_dst + (QK/4)*gid;
 
     for (short i = 0; i < QK/16; ++i) {
@@ -47,6 +49,66 @@ template [[host_name("kernel_flash_attn_ext_kv_q4_1_f16")]] kernel kernel_flash_
 template [[host_name("kernel_flash_attn_ext_kv_q5_0_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q5_0, 32, dequantize_q5_0>;
 template [[host_name("kernel_flash_attn_ext_kv_q5_1_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q5_1, 32, dequantize_q5_1>;
 template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16")]] kernel kernel_flash_attn_ext_kv_f16_t kernel_flash_attn_ext_kv_f16<block_q8_0, 32, dequantize_q8_0>;
+
+// Continuum fork (card f3f7b030): dequantize only the K/V rows a row list names, to contiguous F16, in one pass
+// - a pool holds every mind's cells; a mind attends to her own through her list, so her rows alone are dequantized
+//   and written compact ([D, n_rows, n_head_kv, n_slices], the gathered layout), never the whole pool and then a copy
+// - args.ne1 is the rows of a list and args.ne3 the lists (the cache has one stream: nb3 is not read)
+// - a negative row is padding: zeros, and its mask entries are -INF
+template <
+    typename block_t,
+    short QK,
+    void (*deq_t4x4)(device const block_t *, short, thread float4x4 &)>
+kernel void kernel_flash_attn_ext_kv_f16_rows(
+        constant ggml_metal_kargs_flash_attn_ext_kv_f16 & args,
+        device const char * x,
+        device       half * x_dst,
+        device const int  * rows,
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= (uint) args.nblocks) {
+        return;
+    }
+
+    const uint nb = args.ne0/QK;
+    const uint i0 = gid%nb;
+    uint ib       = gid/nb;
+    const uint i1 = ib%args.ne1;
+    ib /= args.ne1;
+    const uint i2 = ib%args.ne2;
+    const uint i3 = ib/args.ne2;
+
+    const int row = rows[i1 + i3*args.ne1];
+
+    device half4 * dst = (device half4 *) x_dst + (QK/4)*gid;
+
+    if (row < 0) {
+        for (short i = 0; i < QK/4; ++i) {
+            dst[i] = (half4) 0.0f;
+        }
+        return;
+    }
+
+    const uint64_t offs = i0*args.nb0 + ((uint64_t) row)*args.nb1 + i2*args.nb2;
+
+    device const block_t * src = (device const block_t *) (x + offs);
+
+    for (short i = 0; i < QK/16; ++i) {
+        float4x4 reg;
+        deq_t4x4(src, i, reg);
+        dst[4*i + 0] = (half4) reg[0];
+        dst[4*i + 1] = (half4) reg[1];
+        dst[4*i + 2] = (half4) reg[2];
+        dst[4*i + 3] = (half4) reg[3];
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_kv_f16_rows<block_q8_0, 32, dequantize_q8_0>) kernel_flash_attn_ext_kv_f16_rows_t;
+
+template [[host_name("kernel_flash_attn_ext_kv_q4_0_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q4_0, 32, dequantize_q4_0>;
+template [[host_name("kernel_flash_attn_ext_kv_q4_1_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q4_1, 32, dequantize_q4_1>;
+template [[host_name("kernel_flash_attn_ext_kv_q5_0_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q5_0, 32, dequantize_q5_0>;
+template [[host_name("kernel_flash_attn_ext_kv_q5_1_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q5_1, 32, dequantize_q5_1>;
+template [[host_name("kernel_flash_attn_ext_kv_q8_0_f16_rows")]] kernel kernel_flash_attn_ext_kv_f16_rows_t kernel_flash_attn_ext_kv_f16_rows<block_q8_0, 32, dequantize_q8_0>;
 
 // gather the K/V cache rows referenced by the kv_rows lists into contiguous buffers
 // - one threadgroup per (row, stream); the attention is then run as a standard dense op over the
@@ -147,6 +209,9 @@ kernel void kernel_flash_attn_ext_pad(
         device const char * mask,
         device       char * dst,
         device const int  * rows,
+        constant ggml_metal_kargs_kv_pages & pg,  // Continuum fork (paged tensors)
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -188,10 +253,10 @@ kernel void kernel_flash_attn_ext_pad(
         } else {
             device const char * k_src = FC_flash_attn_ext_pad_has_rows
                 ? k + (int64_t) row*args.nb11 + args.nb12*i2
-                : k + args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3;
+                : paged_at(k, pg.k_view_offs, args.nb11*(ic0 + i1) + args.nb12*i2 + args.nb13*i3, pages_k, pg.k_page_bytes);
             device const char * v_src = FC_flash_attn_ext_pad_has_rows
                 ? v + (int64_t) row*args.nb21 + args.nb22*i2
-                : v + args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3;
+                : paged_at(v, pg.v_view_offs, args.nb21*(ic0 + i1) + args.nb22*i2 + args.nb23*i3, pages_v, pg.v_page_bytes);
 
             for (uint64_t i = tiitg; i < nb_k; i += ntg.x) {
                 k_dst[i] = k_src[i];
@@ -437,6 +502,8 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 }
 
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
+// Continuum fork: the keys read in place at rows of k, no gather
+constant bool  FC_lightning_indexer_rows [[function_constant(FC_LIGHTNING_INDEXER + 1)]];
 
 template<
     typename kd4x4_t,
@@ -449,6 +516,8 @@ kernel void kernel_lightning_indexer(
         device const char * w,
         device const char * m,
         device       char * dst,
+        device const char * rows,
+        device const int64_t * pages_k,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         GGML_VSIMD_ARGS_TID(ushort)) {
@@ -483,7 +552,8 @@ kernel void kernel_lightning_indexer(
         half4x4 tmp;
 
         if (i_kv_0 + ik < args.n_kv) {
-            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
+            const int i_row = FC_lightning_indexer_rows ? ((device const int32_t *) rows)[i_kv_0 + ik] : i_kv_0 + ik;
+            device const kd4x4_t * kr = (device const kd4x4_t *) paged_at(k, args.k_view_offs, (uint64_t) i_row*args.nbk2 + (uint64_t) i_stream*args.nbk3, pages_k, args.k_page_bytes);
 
             deq_k(kr + i16/nl_k, i16%nl_k, tmp);
         } else {

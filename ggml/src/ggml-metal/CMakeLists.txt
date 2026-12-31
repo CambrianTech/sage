@@ -16,6 +16,10 @@ ggml_add_backend_library(ggml-metal
                          ggml-metal-timing.m
                          ggml-metal-timing-ops.m
                          ggml-metal-replay.m
+                         ggml-metal-residency.m
+                         ggml-metal-frame.m
+                         ggml-metal-residency-counts.cpp
+                         ggml-metal-pace.m
                         )
 
 target_link_libraries(ggml-metal PRIVATE

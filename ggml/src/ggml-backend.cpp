@@ -924,6 +924,17 @@ void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct 
     }
 }
 
+bool ggml_backend_try_copy_local(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    if (!src || !dst || !src->buffer || !dst->buffer || !ggml_are_same_layout(src, dst)) {
+        return false;
+    }
+    if (backend) {
+        return backend->iface.cpy_tensor_async && backend->iface.cpy_tensor_async(backend, backend, src, dst);
+    }
+    return ggml_backend_buffer_get_type(src->buffer) == ggml_backend_buffer_get_type(dst->buffer) &&
+           ggml_backend_buffer_copy_tensor(src, dst);
+}
+
 void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
     GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
 
@@ -3566,6 +3577,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_CONV_2D:
         case GGML_OP_CROSS_ENTROPY_LOSS: // Continuum: the in-place learner's loss reduces through backend scratch
         case GGML_OP_GATED_DELTA_NET_BACK: // Continuum: a hybrid's recurrent backward keeps its chunk state in backend scratch (Metal: gated_delta_net_back_extra)
+        case GGML_OP_FLASH_ATTN_BACK: // Continuum: a split Q pass keeps each key range's partials in backend scratch (Metal: flash_attn_back_extra_part)
             return true;
         default:
             return false;
@@ -3973,4 +3985,97 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
 ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) {
     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
+}
+
+// Continuum fork: one graph profiled per op, where the backend can
+void ggml_backend_profile_next_graph(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (void (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_profile_next_graph") : nullptr;
+    if (fn != nullptr) {
+        fn(backend);
+    }
+}
+
+int ggml_backend_last_graph_ops(ggml_backend_t backend, struct ggml_backend_op_time * out, int cap) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (int (*)(ggml_backend_t, struct ggml_backend_op_time *, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_last_graph_ops") : nullptr;
+    return fn != nullptr ? fn(backend, out, cap) : 0;
+}
+
+// Continuum fork: the last graph's device times, where the backend measures them
+bool ggml_backend_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (bool (*)(ggml_backend_t, int64_t *, int64_t *, int64_t *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_last_graph_gpu") : nullptr;
+    return fn != nullptr && fn(backend, busy_us, span_us, gap_us);
+}
+
+// Continuum fork (UNIFIED-PAGING.md)
+void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (void (*)(ggml_backend_buffer_t, bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_set_resident") : nullptr;
+    if (fn != nullptr) {
+        fn(buf, resident);
+    }
+}
+
+// Continuum fork (paged tensors)
+using ggml_backend_buft_alloc_reserved_t = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t);
+
+static ggml_backend_buft_alloc_reserved_t ggml_backend_buft_reserver(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg ? (ggml_backend_buft_alloc_reserved_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_alloc_reserved") : nullptr;
+}
+
+ggml_backend_buffer_t ggml_backend_buft_alloc_reserved(ggml_backend_buffer_type_t buft, size_t size) {
+    const ggml_backend_buft_alloc_reserved_t fn = ggml_backend_buft_reserver(buft);
+    return fn != nullptr ? fn(buft, size) : nullptr;
+}
+
+bool ggml_backend_buft_reserves(ggml_backend_buffer_type_t buft) {
+    return ggml_backend_buft_reserver(buft) != nullptr;
+}
+
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up")
+bool ggml_backend_failed(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_failed") : nullptr;
+    return fn != nullptr && fn(backend);
+}
+
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up")
+bool ggml_backend_recover(ggml_backend_t backend) {
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_recover") : nullptr;
+    return fn == nullptr || fn(backend);
+}
+
+// Continuum fork (UNIFIED-PAGING.md, "The pager")
+bool ggml_backend_dev_allocated(ggml_backend_dev_t dev, size_t * allocated) {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (size_t (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_allocated") : nullptr;
+    if (fn == nullptr || allocated == nullptr) {
+        return false;
+    }
+    *allocated = fn(dev);
+    return true;
+}
+
+// Continuum fork (paged tensors)
+bool ggml_backend_page_offset(const struct ggml_tensor * table, ggml_backend_buffer_t buf, size_t off, int64_t * out) {
+    if (table == nullptr || table->buffer == nullptr || buf == nullptr || out == nullptr) {
+        return false;
+    }
+    // a backend whose ops read page tables says how it addresses a page (Metal: GPU virtual addresses, which host deltas
+    // are not, even on unified memory); any other backend pages nothing (the CPU's ops and CUDA's do not read tables yet)
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(table->buffer));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto fn = reg ? (ggml_backend_moe_gather_entry_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_page_offset") : nullptr;
+    return fn != nullptr && fn(table, buf, off, out);
 }

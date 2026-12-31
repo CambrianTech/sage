@@ -2803,6 +2803,86 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
     return 1;
 }
 
+// Continuum: whether a frame of the device can stand for this chunk's pixels
+ggml_backend_t mtmd_frame_backend(const mtmd_context * ctx) {
+    return ctx && ctx->ctx_v ? ctx->ctx_v->backends.backend : nullptr;
+}
+
+size_t mtmd_image_compute_bytes(mtmd_context * ctx) {
+    if (!ctx || !ctx->ctx_v) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    size_t bytes = 0;
+    for (const auto & [device, taken] : ctx->ctx_v->backends.get_mem_compute()) {
+        bytes += taken;
+    }
+    return bytes;
+}
+
+bool mtmd_describe_frame(const mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                         mtmd_frame_profile * profile) {
+    if (!profile || !ctx || !ctx->ctx_v || !chunk || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+        !chunk->tokens_image || ctx->ctx_v->model.proj_type != PROJECTOR_TYPE_QWEN3VL) {
+        return false;
+    }
+    const auto & batch = chunk->tokens_image->batch_f32;
+    // A frame writer supplies one planar input. A temporal batch cannot
+    // silently consume one lease and discard the others.
+    if (batch.is_audio || batch.entries.size() != 1) {
+        return false;
+    }
+    const auto & input = batch.entries.front();
+    return input.is_placeholder() && ctx->ctx_v->frame_profile(input.nx(), input.ny(), *profile);
+}
+
+enum mtmd_rows_status mtmd_encode_rows(mtmd_context * ctx, const mtmd_input_chunk * chunk, const mtmd_frame * frame,
+                                       llama_device_rows * rows, int64_t at) {
+    if (!ctx->ctx_v || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE || !chunk->tokens_image) {
+        return MTMD_ROWS_NO_IMAGE;
+    }
+    const auto & image = *chunk->tokens_image;
+    const auto & batch = image.batch_f32;
+    if (batch.is_audio || batch.entries.empty() || (!frame && image.is_placeholder())) {
+        return MTMD_ROWS_NO_IMAGE;
+    }
+    mtmd_frame_profile profile{};
+    if (frame && !mtmd_describe_frame(ctx, chunk, &profile)) {
+        return MTMD_ROWS_NO_FRAME;
+    }
+    const ggml_tensor * out = llama_device_rows_tensor(rows);
+    if (out->ne[0] != ctx->n_embd_out() || at < 0 || (int64_t) image.n_tokens() > out->ne[1] - at) {
+        return MTMD_ROWS_NO_ROOM;
+    }
+
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    try {
+        mtmd_subctx_encode_params params;
+        params.n_threads = ctx->n_threads;
+        params.frame     = frame;
+        params.sink      = { rows, at, (int64_t) image.n_tokens() };
+        if (image.pos != MTMD_POS_TYPE_CANVAS) {
+            params.imgs = &batch;
+            return ctx->ctx_v->encode(&params) ? MTMD_ROWS_WRITTEN : MTMD_ROWS_FAILED;
+        }
+        // a canvas's tiles differ in size: one graph each, their rows one after another
+        for (const auto & tile : batch.entries) {
+            mtmd_image_f32_batch one;
+            one.entries.push_back(tile);
+            params.imgs   = &one;
+            params.sink.n = ctx->ctx_v->model.n_output_tokens(&tile);
+            if (!ctx->ctx_v->encode(&params)) {
+                return MTMD_ROWS_FAILED;
+            }
+            params.sink.at += params.sink.n;
+        }
+        return MTMD_ROWS_WRITTEN;
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return MTMD_ROWS_FAILED;
+    }
+}
+
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
@@ -5434,6 +5514,11 @@ struct mtmd_audio_stream {
     bool ended = false;
     bool seq_start = false;     // the rows of the last step start a new sequence
 
+    // the audio markers of the model, as rows: around the stream, or the caller's to place (params.no_markers)
+    std::vector<float> beg_rows;
+    std::vector<float> end_rows;
+    bool beg_done = false;
+    bool end_done = false;
 
     virtual ~mtmd_audio_stream() = default;
 
@@ -5501,11 +5586,6 @@ struct mtmd_audio_stream_lfm3a : mtmd_audio_stream {
     int64_t n_seq_rows     = 0;     // audio rows since the sequence started
     std::vector<llama_token> closing; // the tokens that close the last chunk, they go in before the next one
     std::vector<float> tok_embd;
-    // the audio markers of the model (LFM3-Omni), as rows around the audio
-    std::vector<float> beg_rows;
-    std::vector<float> end_rows;
-    bool beg_done = false;
-    bool end_done = false;
 
     ~mtmd_audio_stream_lfm3a() override {
         delete enc_state;
@@ -5559,11 +5639,6 @@ struct mtmd_audio_stream_gemma4a : mtmd_audio_stream {
     int64_t seg_len;
     int64_t seg_start = 0; // first sample of the current segment, n_frames counts its frames
 
-    std::vector<float> beg_rows;
-    std::vector<float> end_rows;
-    bool beg_done = false;
-    bool end_done = false;
-
     ~mtmd_audio_stream_gemma4a() override {
         delete enc_state;
     }
@@ -5581,11 +5656,6 @@ struct mtmd_audio_stream_gemma4a : mtmd_audio_stream {
 // a flush encodes the partial chunk as a chunk of its own, the reference also cuts chunks at VAD boundaries
 struct mtmd_audio_stream_higgs_audio : mtmd_audio_stream {
     int64_t chunk_len = 0; // samples per complete chunk
-
-    std::vector<float> beg_rows;
-    std::vector<float> end_rows;
-    bool beg_done = false;
-    bool end_done = false;
 
     bool    init(const mtmd_audio_stream_params & params) override;
     int32_t flush(bool end) override;
@@ -5605,11 +5675,6 @@ struct mtmd_audio_stream_vibevoice_asr : mtmd_audio_stream {
     int64_t n_stat     = 0; // pushed samples counted in sum_sq and peak
     double  sum_sq     = 0.0;
     double  peak       = 0.0;
-
-    std::vector<float> beg_rows;
-    std::vector<float> end_rows;
-    bool beg_done = false;
-    bool end_done = false;
 
     ~mtmd_audio_stream_vibevoice_asr() override {
         delete enc_state;
@@ -5636,6 +5701,7 @@ mtmd_audio_stream_params mtmd_audio_stream_params_default(void) {
     params.step_ms  = 320;
     params.prompt   = nullptr;
     params.n_prompt = 0;
+    params.no_markers = false;
     return params;
 }
 
@@ -5668,6 +5734,8 @@ mtmd_audio_stream * mtmd_audio_stream_init(mtmd_context * ctx, mtmd_audio_stream
     if (!s->init(params)) {
         return nullptr;
     }
+    s->beg_done = params.no_markers;
+    s->end_done = params.no_markers;
     return s.release();
 }
 
@@ -5682,6 +5750,26 @@ int32_t mtmd_audio_stream_push(mtmd_audio_stream * s, const float * samples, siz
     s->buf.insert(s->buf.end(), samples, samples + n_samples);
     s->n_samples += n_samples;
     return 0;
+}
+
+int32_t mtmd_audio_stream_push_s16(mtmd_audio_stream * s, const int16_t * samples, size_t n_samples) {
+    if (s->ended) {
+        return 1;
+    }
+    const size_t at = s->buf.size();
+    s->buf.resize(at + n_samples);
+    float * dst = s->buf.data() + at;
+    for (size_t i = 0; i < n_samples; i++) {
+        dst[i] = samples[i] * (1.0f / 32768.0f);
+    }
+    s->n_samples += n_samples;
+    return 0;
+}
+
+int32_t mtmd_audio_stream_get_marker_embd(const mtmd_audio_stream * s, bool end, const float ** rows) {
+    const auto & marker = end ? s->end_rows : s->beg_rows;
+    *rows = marker.data();
+    return (int32_t) (marker.size() / s->n_embd);
 }
 
 int32_t mtmd_audio_stream_flush(mtmd_audio_stream * s, bool end) {
@@ -6415,20 +6503,19 @@ static bool mtmd_audio_stream_encode(mtmd_audio_stream & s, mtmd_image_f32 && im
 }
 
 // rows carry no text: all of them go out at once between the audio markers, last_token is not used
-static int32_t mtmd_audio_stream_emit_rows(mtmd_audio_stream & s, const std::vector<float> & beg_rows, const std::vector<float> & end_rows,
-                                           bool & beg_done, bool & end_done) {
+static int32_t mtmd_audio_stream_emit_rows(mtmd_audio_stream & s) {
     const int64_t n_avail = (int64_t) (s.embd.size() / s.n_embd);
     s.out.clear();
     if (n_avail > 0 || s.ended) {
-        if (!beg_done) {
-            beg_done = true;
-            s.out = beg_rows;
+        if (!s.beg_done) {
+            s.beg_done = true;
+            s.out = s.beg_rows;
         }
         s.out.insert(s.out.end(), s.embd.begin(), s.embd.end());
         s.embd.clear();
-        if (s.ended && !end_done) {
-            end_done = true;
-            s.out.insert(s.out.end(), end_rows.begin(), end_rows.end());
+        if (s.ended && !s.end_done) {
+            s.end_done = true;
+            s.out.insert(s.out.end(), s.end_rows.begin(), s.end_rows.end());
         }
     }
     const int64_t n_out = (int64_t) (s.out.size() / s.n_embd);
@@ -6513,7 +6600,7 @@ int32_t mtmd_audio_stream_higgs_audio::step(llama_token /* last_token */) {
             buf.clear();
         }
     }
-    return mtmd_audio_stream_emit_rows(*this, beg_rows, end_rows, beg_done, end_done);
+    return mtmd_audio_stream_emit_rows(*this);
 }
 
 //
@@ -6593,7 +6680,7 @@ int32_t mtmd_audio_stream_vibevoice_asr::step(llama_token /* last_token */) {
         }
         n -= m;
     }
-    return mtmd_audio_stream_emit_rows(*this, beg_rows, end_rows, beg_done, end_done);
+    return mtmd_audio_stream_emit_rows(*this);
 }
 
 int64_t mtmd_audio_stream_get_n_rows(const mtmd_audio_stream * s) {

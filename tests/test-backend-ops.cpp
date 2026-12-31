@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <set>
@@ -10973,7 +10974,7 @@ struct test_flash_attn_ext : public test_case {
                 // make the sink values more noticeable in order to trigger a test failure when the implementation is wrong
                 init_tensor_uniform(t, -10.0f, 10.0f);
             } else if (strcmp(t->name, "m") == 0) {
-                if (mask_heads > 1) {
+                if (mask_heads > 1 && n_kv_max == 0) {
                     std::vector<ggml_fp16_t> data(ggml_nelements(t));
                     for (int64_t b = 0; b < t->ne[3]; ++b) {
                         for (int64_t h = 0; h < t->ne[2]; ++h) {
@@ -11935,8 +11936,12 @@ struct test_lightning_indexer : public test_case {
 
     const ggml_type type_K;
 
+    // Continuum fork: > 0 scores kv rows of n_cells cells in place (ggml_lightning_indexer_rows), each cell raw | pooled
+    // like the QSA cache; what this catches: a row read at the wrong cell, or the pooled half at the raw half's bytes
+    const int64_t n_cells;
+
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR8(hsk, nh, kv, nb, ns, nm, type_K, n_cells);
     }
 
     double max_nmse_err() override {
@@ -11948,17 +11953,27 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, int64_t n_cells = 0)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), n_cells(n_cells) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
         ggml_set_param(q);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
-        ggml_set_param(k);
-        ggml_set_name(k, "k");
+        ggml_tensor * k    = nullptr;
+        ggml_tensor * rows = nullptr;
+        if (n_cells > 0) {
+            ggml_tensor * cells = ggml_new_tensor_2d(ctx, type_K, 2*hsk, n_cells);
+            ggml_set_name(cells, "cells");
+            k = ggml_view_3d(ctx, cells, hsk, 1, n_cells, cells->nb[1], cells->nb[1], ggml_row_size(type_K, hsk));
+            rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+            ggml_set_name(rows, "rows");
+        } else {
+            k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
+            ggml_set_param(k);
+            ggml_set_name(k, "k");
+        }
 
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
         ggml_set_param(w);
@@ -11968,7 +11983,7 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(m);
         ggml_set_name(m, "m");
 
-        ggml_tensor * out = ggml_lightning_indexer(ctx, q, k, w, m);
+        ggml_tensor * out = rows ? ggml_lightning_indexer_rows(ctx, q, k, rows, w, m) : ggml_lightning_indexer(ctx, q, k, w, m);
         ggml_set_name(out, "out");
 
         return out;
@@ -11976,8 +11991,16 @@ struct test_lightning_indexer : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue; // the pooled view: its cells are filled whole
+            }
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "rows") == 0) {
+                std::vector<int32_t> cell(n_cells);
+                std::iota(cell.begin(), cell.end(), 0);
+                std::shuffle(cell.begin(), cell.end(), std::default_random_engine(1234));
+                ggml_backend_tensor_set(t, cell.data(), 0, kv * sizeof(int32_t));
             } else {
                 init_tensor_uniform(t);
             }
@@ -15166,6 +15189,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // the batched, broadcast shape a delta-net backward hands OUT_PROD on the 4B (16 value heads
     // over 4 key heads, head width 256 and 128), both gradient layouts
+    // Single-row LoRA backward: transposing [1,220] leaves both strides equal.
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, 220, 1, {1, 1}, {1, 1}, true));
     for (bool trans_b : {false, true}) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, 128, 256, {4, 1}, {4, 1}, trans_b));
     }
@@ -16036,6 +16061,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n_slices : {1, 3, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, n_slices, type_KV));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
+            // the last slice has no row: its mask and list are all padding while its neighbours' are not
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4, 4, 5000, 1030, 1, n_slices, type_KV, true));
         }
     }
 
@@ -16093,6 +16120,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // sparse mask + quantized cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096,  1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
+
+    // query heads that share a K/V head and not a mask: each reads what its own mask selects
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 512, 0, 8));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, { 8, 1}, 32768, 3, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 1, 2, 3}, true, false, 2048, 0, 16));
+    }
 
     // Qwen QSA: 256/256, gqa 12, budget 2048.
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
@@ -16198,15 +16231,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_flash_attn_ext_grad(16, 4, 2, 24, 8, true));
     test_cases.emplace_back(new test_flash_attn_ext_grad(16, 4, 2, 24, 8, false));
-    for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0 }) {
+    // Q4_0: the cache type the M5 serves with; without its kernel every lesson there took the composed backward
+    for (ggml_type t : { GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
         test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, t));
     }
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 300, 37, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 128, 9, GGML_TYPE_F16)); // the tiled path's tiles exceed 32 KiB: the per-row path
     // dK/dV from a first key row: a frozen prefix, unaligned to any tile, and on the per-row path
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 300, 37, GGML_TYPE_F16, 300 - 37));
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_F16, 0, 0, true));   // masked keys hold NaN
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_F16, 203, 0, true)); // and with a frozen prefix
     test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_Q8_0, 203));
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_Q4_0, 203));
     test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 128, 9, GGML_TYPE_F16, 100));
+    // through a row list: a mind's keys scattered in a cache of 2,049 rows (a pool); tiled and per-row paths, a quantized cache
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 512, 64, GGML_TYPE_F16, 0, 2049));
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 300, 37, GGML_TYPE_Q4_0, 300 - 37, 2049));
+    test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 128, 9, GGML_TYPE_F16, 100, 2049));
+    // the Q pass split over key ranges (few rows over a deep window, ggml_metal_op_flash_attn_back_splits): one row and a
+    // few rows, a window no range divides evenly, the lesson's keys only, a quantized cache and a scattered row list
+    test_cases.emplace_back(new test_flash_attn_back(256, 16, 2, 4096, 1, GGML_TYPE_F16, 4096 - 1));
+    test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 3001, 3, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 2500, 5, GGML_TYPE_Q4_0, 2500 - 5));
+    test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 2500, 2, GGML_TYPE_Q8_0, 0, 4099));
     test_cases.emplace_back(new test_cross_entropy_loss_index());
     test_cases.emplace_back(new test_cross_entropy_loss_index({30000, 2, 1, 1})); // a vocabulary's width; few rows keep the finite difference above f32 rounding
     test_cases.emplace_back(new test_cross_entropy_loss_index({10, 5, 4, 3}, true));
@@ -16659,6 +16706,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Continuum fork: pooled keys read in place at rows of the QSA cache's cells; 7 rows is a partial group of keys
+    // (one score alone sits on the 1e-6 NMSE bound at f16 with 4 heads, with or without rows)
+    for (int kv : { 7, 65, 300 }) {
+        for (int bs : { 1, 9 }) {
+            for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, type_K, 1024));
+            }
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -16674,7 +16731,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // backward costs about 2.5 forwards of matmul work
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 2048, 256, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 2048, 256, GGML_TYPE_F16, 2048 - 256)); // the reply's keys only
+    // a lesson riding a deep decode (the M5, 2026-12-15: one labelled row at 245k-392k held the Core 10.9-18.4 s, ~46 us
+    // per context token): one row over 131072 keys, its own key the only one with a dK/dV, beside 64 rows at the same depth
+    test_cases.emplace_back(new test_flash_attn_back(256, 16, 2, 131072, 1, GGML_TYPE_F16, 131072 - 1));
+    test_cases.emplace_back(new test_flash_attn_back(256, 16, 2, 131072, 64, GGML_TYPE_F16, 131072 - 64));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 131072, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {4, 1}, 2048, 256, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    // Continuum fork: QSA decode at a resident's depth (Qwen4-35B-A3B: dk 256, 2 kv heads x 8, top-k 2048 + tail of 3)
+    for (int kv : { 65536, 524288 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2051));
+        // its selection: 4 indexer heads over kv/4 pooled keys read in place, the top 512 pools, their cells' mask
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv/4, 1, 1, 1, GGML_TYPE_F16, kv));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {kv/4, 1, 1, 1}, 512));
+        test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, kv, 4, kv/4, 512, 3, true, 1, 1, 1, true, true));
+    }
 
     // OUT_PROD at the shapes a LoRA backward emits (dx = out_prod(W, dy^T), trans_b): a 1.5B
     // (n_embd 1536, ffn 8960) and a 27B (n_embd 5120, ffn 17408) at 1024 tokens, plus the
@@ -17117,6 +17187,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t kv : {16384, 32768, 65536}) {
         for (int64_t nq : {1, 2, 4, 8, 16, 32, 64}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
+        }
+    }
+
+    // Qwen4 QSA on a deep context: 16 query heads over 2 KV heads, 2,048 selected cells, one token and a prefill chunk
+    for (int64_t kv : {131072, 786432}) {
+        for (int64_t nq : {1, 4, 64, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nq, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
         }
     }
 

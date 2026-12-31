@@ -9,8 +9,10 @@
 #include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
 
+#include <algorithm>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #define GGML_METAL_NAME "MTL"
 #define GGML_METAL_MAX_DEVICES 16
@@ -305,6 +307,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
         case GGML_OP_GATED_DELTA_NET_BACK:
             {
                 res += ggml_metal_op_gated_delta_net_back_extra(tensor);
+            } break;
+        case GGML_OP_FLASH_ATTN_BACK:
+            {
+                res += ggml_metal_op_flash_attn_back_extra_part(tensor);
             } break;
         case GGML_OP_CROSS_ENTROPY_LOSS:
             {
@@ -1015,6 +1021,124 @@ static const char * ggml_backend_metal_tuning_device_token(ggml_backend_dev_t de
     return ggml_metal_device_id_token(ggml_metal_device_get_props(ctx_dev)->device_id);
 }
 
+// Continuum fork: the next graph runs one kernel at a time and keeps each op's GPU time (ggml_backend_profile_next_graph)
+static void ggml_backend_metal_profile_next_graph(ggml_backend_t backend) {
+    GGML_UNUSED(backend);
+    ggml_metal_timing_profile_next();
+}
+
+static int ggml_backend_metal_last_graph_ops(ggml_backend_t backend, struct ggml_backend_op_time * out, int cap) {
+    GGML_UNUSED(backend);
+    std::vector<int> ops(GGML_OP_COUNT);
+    std::vector<double> seconds(GGML_OP_COUNT);
+    std::vector<int> kernels(GGML_OP_COUNT);
+    std::vector<long long> groups(GGML_OP_COUNT);
+    std::vector<long long> threads(GGML_OP_COUNT);
+    std::vector<double>    again(GGML_OP_COUNT);
+    std::vector<long long> read(4 * GGML_OP_COUNT);
+    const int n = ggml_metal_timing_last_ops(ops.data(), seconds.data(), kernels.data(), groups.data(), threads.data(), again.data(), read.data(), std::min(cap, (int) GGML_OP_COUNT));
+    for (int i = 0; i < n; ++i) {
+        out[i] = { (enum ggml_op) ops[i], (int64_t) (seconds[i] * 1e6), kernels[i], (int64_t) groups[i], (int64_t) threads[i], (int64_t) (again[i] * 1e6),
+                   (int64_t) read[4*i + 0], (int64_t) read[4*i + 1], (int64_t) read[4*i + 2], (int64_t) read[4*i + 3] };
+    }
+    return n;
+}
+
+// Continuum fork: the last graph's GPU times on this backend (ggml_backend_last_graph_gpu)
+static bool ggml_backend_metal_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us) {
+    GGML_UNUSED(backend);
+    double busy = 0.0, span = 0.0, gap = 0.0;
+    if (!ggml_metal_timing_last(&busy, &span, &gap)) {
+        return false;
+    }
+    *busy_us = (int64_t) (busy * 1e6);
+    *span_us = (int64_t) (span * 1e6);
+    *gap_us  = (int64_t) (gap * 1e6);
+    return true;
+}
+
+// Continuum fork (UNIFIED-PAGING.md): a Metal buffer's residency ended or requested (ggml_backend_buffer_set_resident)
+static void ggml_backend_metal_buffer_set_resident(ggml_backend_buffer_t buf, bool resident) {
+    if (buf->iface.get_base == ggml_backend_metal_buffer_shared_i.get_base || buf->iface.get_base == ggml_backend_metal_buffer_private_i.get_base) {
+        ggml_metal_buffer_set_resident((ggml_metal_buffer_t) buf->context, resident);
+    }
+}
+
+// Continuum fork (paged tensors): a reserved buffer (ggml_metal_buffer_reserve) is address space for paged roots and
+// holds no memory: the ops read its tensors through their page tables, and any host access to its bytes is a defect.
+static void ggml_backend_metal_buffer_reserved_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_metal_buffer_free((ggml_metal_buffer_t) buffer->context);
+}
+
+static void * ggml_backend_metal_buffer_reserved_get_base(ggml_backend_buffer_t buffer) {
+    return ggml_metal_buffer_get_base((ggml_metal_buffer_t) buffer->context);
+}
+
+[[noreturn]] static void ggml_backend_metal_buffer_reserved_touched(const char * how) {
+    GGML_ABORT("%s of a reserved buffer: a paged root holds no memory, its pages are read through its table", how);
+}
+
+static void ggml_backend_metal_buffer_reserved_memset_tensor(ggml_backend_buffer_t, ggml_tensor *, uint8_t, size_t, size_t) {
+    ggml_backend_metal_buffer_reserved_touched("memset");
+}
+
+static void ggml_backend_metal_buffer_reserved_set_tensor(ggml_backend_buffer_t, ggml_tensor *, const void *, size_t, size_t) {
+    ggml_backend_metal_buffer_reserved_touched("a write");
+}
+
+static void ggml_backend_metal_buffer_reserved_get_tensor(ggml_backend_buffer_t, const ggml_tensor *, void *, size_t, size_t) {
+    ggml_backend_metal_buffer_reserved_touched("a read");
+}
+
+static bool ggml_backend_metal_buffer_reserved_cpy_tensor(ggml_backend_buffer_t, const ggml_tensor *, ggml_tensor *) {
+    ggml_backend_metal_buffer_reserved_touched("a copy");
+}
+
+static void ggml_backend_metal_buffer_reserved_clear(ggml_backend_buffer_t, uint8_t) {
+    ggml_backend_metal_buffer_reserved_touched("a clear");
+}
+
+static ggml_backend_buffer_i ggml_backend_metal_buffer_reserved_i = {
+    /* .free_buffer   = */ ggml_backend_metal_buffer_reserved_free_buffer,
+    /* .get_base      = */ ggml_backend_metal_buffer_reserved_get_base,
+    /* .init_tensor   = */ NULL,
+    /* .memset_tensor = */ ggml_backend_metal_buffer_reserved_memset_tensor,
+    /* .set_tensor    = */ ggml_backend_metal_buffer_reserved_set_tensor,
+    /* .get_tensor    = */ ggml_backend_metal_buffer_reserved_get_tensor,
+    /* .set_tensor_2d = */ NULL,
+    /* .get_tensor_2d = */ NULL,
+    /* .cpy_tensor    = */ ggml_backend_metal_buffer_reserved_cpy_tensor,
+    /* .clear         = */ ggml_backend_metal_buffer_reserved_clear,
+    /* .reset         = */ NULL,
+    /* .set_tensor_n  = */ NULL,
+    /* .get_tensor_n  = */ NULL,
+    /* .cpy_tensor_n  = */ NULL,
+};
+
+static ggml_backend_buffer_t ggml_backend_metal_buft_alloc_reserved(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_metal_buffer_t res = ggml_metal_buffer_reserve((ggml_metal_device_t) buft->device->context, size);
+    return res == NULL ? NULL : ggml_backend_buffer_init(buft, ggml_backend_metal_buffer_reserved_i, res, size);
+}
+
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): whether a compute failed (ggml_backend_failed)
+static bool ggml_backend_metal_failed(ggml_backend_t backend) {
+    return ggml_backend_is_metal(backend) && ggml_metal_failed((ggml_metal_t) backend->context);
+}
+
+// Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): a failed compute's state cleared (ggml_backend_recover)
+static bool ggml_backend_metal_recover(ggml_backend_t backend) {
+    if (!ggml_backend_is_metal(backend)) {
+        return false;
+    }
+    ggml_metal_recover((ggml_metal_t) backend->context);
+    return true;
+}
+
+// Continuum fork (UNIFIED-PAGING.md, "The pager"): the device's allocated bytes (ggml_backend_dev_allocated)
+static size_t ggml_backend_metal_dev_allocated(ggml_backend_dev_t dev) {
+    return ggml_metal_device_get_allocated((ggml_metal_device_t) dev->context);
+}
+
 // [MOE-GATHER #23] Metal repr of an expert-table entry: GPU-VA byte delta of the slot relative to
 // src0_cpy's tensor start. CPU-pointer deltas do NOT transfer across MTLBuffers — both ends must
 // resolve through MTLBuffer.gpuAddress (ggml_metal_buffer_gpu_va). Fails (false) when either side
@@ -1041,6 +1165,7 @@ static bool ggml_backend_metal_moe_gather_entry(const struct ggml_tensor * src0_
         return false;
     }
     *entry = (int64_t) (va_slot - va_src0);
+    ggml_metal_buffer_addressed(ctx_slot); // Continuum fork: a table reads it by address, so the queue holds it while resident
     return true;
 }
 
@@ -1089,6 +1214,33 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_tuning_device_token") == 0) {
         return (void *)ggml_backend_metal_tuning_device_token;
+    }
+    if (strcmp(name, "ggml_backend_page_offset") == 0) { // Continuum fork (paged tensors): the same delta, relative to the page table
+        return (void *)ggml_backend_metal_moe_gather_entry;
+    }
+    if (strcmp(name, "ggml_backend_buft_alloc_reserved") == 0) { // Continuum fork (paged tensors)
+        return (void *)ggml_backend_metal_buft_alloc_reserved;
+    }
+    if (strcmp(name, "ggml_backend_profile_next_graph") == 0) {
+        return (void *)ggml_backend_metal_profile_next_graph;
+    }
+    if (strcmp(name, "ggml_backend_last_graph_ops") == 0) {
+        return (void *)ggml_backend_metal_last_graph_ops;
+    }
+    if (strcmp(name, "ggml_backend_last_graph_gpu") == 0) {
+        return (void *)ggml_backend_metal_last_graph_gpu;
+    }
+    if (strcmp(name, "ggml_backend_buffer_set_resident") == 0) {
+        return (void *)ggml_backend_metal_buffer_set_resident;
+    }
+    if (strcmp(name, "ggml_backend_failed") == 0) {
+        return (void *)ggml_backend_metal_failed;
+    }
+    if (strcmp(name, "ggml_backend_recover") == 0) {
+        return (void *)ggml_backend_metal_recover;
+    }
+    if (strcmp(name, "ggml_backend_dev_allocated") == 0) {
+        return (void *)ggml_backend_metal_dev_allocated;
     }
     if (strcmp(name, "ggml_backend_moe_gather_entry") == 0) {
         return (void *)ggml_backend_metal_moe_gather_entry;

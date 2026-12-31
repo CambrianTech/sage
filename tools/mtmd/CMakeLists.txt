@@ -24,6 +24,11 @@ set(MTMD_CORE_SOURCES
     mtmd-helper.h
     mtmd-model.cpp
     mtmd-subcontext.cpp
+    mtmd-frame.cpp
+    mtmd-frame-upload.cpp
+    mtmd-frame.h
+    mtmd-rows.cpp
+    mtmd-rows.h
     mtmd-graph.cpp
     mtmd-subcontext.h
     mtmd-impl.h

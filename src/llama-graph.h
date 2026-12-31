@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 #include "llama-adapter-seq.h" // Continuum
+#include "llama-persona-graph.h" // Continuum
 
 #include <cstdint>
 #include <cstdlib>
@@ -56,6 +57,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_INDEXER_ROWS, // Continuum fork: the lightning indexer reads pooled keys in place (ggml_lightning_indexer_rows)
 };
 
 enum llm_ffn_op_type : int {
@@ -290,6 +292,18 @@ public:
 
 // true if the context pools spans instead of sequences
 bool llm_graph_pools_spans(const llama_cparams & cparams);
+// Continuum fork (card 745d1ea3): the width of her kv_rows lists when this graph attends by rows, else 0. The walk
+// attends over its window's plain mask. One owner: the dense mask and the sparse selection both ask here.
+uint32_t llm_graph_n_kv_rows(const llama_cparams & cparams, const llama_kv_cache_context * mctx);
+// Continuum (sage 84822e51): whether the walk attends through her kv_rows list, as serving does: a cache several minds
+// share (a pool), where her cells are not the cells [0, n_win), on devices whose backward reads a list (fa_back_rows)
+bool llm_graph_walk_listed(const llama_cparams & cparams);
+// Continuum: whether a graph node is a layer's output, the rows its next layer reads: what a recomputed backward keeps
+bool llm_graph_is_layer_output(const ggml_tensor * node);
+// how many of the model's layers have an output the recompute knows in this graph
+uint32_t llm_graph_layers_named(ggml_cgraph * graph, uint32_t n_layer);
+// whether this context CAN walk through a list: a shared cache whose flash attention reads row lists, forward and back
+bool llm_graph_pool_walks(const llama_cparams & cparams);
 
 // number of pooled rows, fixed when pooling spans to avoid a realloc
 int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch);
@@ -326,6 +340,7 @@ public:
 class llm_graph_input_training_rows : public llm_graph_input_i {
 public:
     void set_input(const llama_ubatch * ubatch) override;
+    ggml_tensor * history_rows = nullptr; // shared by every paged K/V tap in this tile
     ggml_tensor * public_rows = nullptr;
     ggml_tensor * label_rows = nullptr;
     ggml_tensor * shadow_rows = nullptr;
@@ -447,6 +462,12 @@ public:
     ggml_tensor * self_v_idxs = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     llm_attn_mask self_attn_mask;
+    // Continuum: a lesson riding a decode that serving reads through kv_rows: the dense mask its backward reads
+    // (ggml_flash_attn_ext_set_back_mask, llama-graph-lesson.cpp)
+    llm_attn_mask self_attn_mask_back;
+
+    // the masks' one filler, for this input and the hybrid inputs that hold it
+    void set_masks(const llama_kv_cache_context * mctx, const llama_ubatch * ubatch) const;
 
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
@@ -947,11 +968,14 @@ struct llm_graph_params {
     const llama_adapter_lora * shadow = nullptr;
     uint32_t                   n_shadow_rows = 0;
     bool                       reserve_mixed_inputs = false;
-    // the physical attention stream of each of the ubatch's unique sequences (seq_id_unq order): the graph's K/V
-    // views are built at these streams, so a graph is reused only when they match
+    // the attention stream each of the ubatch's unique sequences is viewed at (seq_id_unq order): its physical stream,
+    // or a slot of the step view (llama_memory_i::graph_streams). The graph's K/V views are built at these streams, so
+    // a graph is reused only when they match
     std::vector<uint32_t> streams = {};
     // the ubatch's rows grouped by the adapter set each sequence wears (llama-adapter-seq.h); empty: the context's set
     llama_adapter_seq_groups seq_groups = {};
+    // which device rows layer_inp_src is (llama-device-rows.h): a freed buffer's address comes back, its id never does
+    uint64_t device_rows = 0;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -974,7 +998,7 @@ struct llm_graph_params {
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences
-        if (can_reuse_ubatch && ubatch.equal_seqs()) {
+        if (can_reuse_ubatch && ubatch.equal_seqs() && !llama_persona_reuse_ignores_seqs(cparams)) { // Continuum
             if (!ubatch.data) {
                 // if the old ubatch does not own it's data, then we cannot guarantee that it is still alive, and
                 //   therefore we cannot perform the sequence id check. normally should never happen
@@ -1037,6 +1061,7 @@ struct llm_graph_params {
             shadow == other.shadow &&
             n_shadow_rows == other.n_shadow_rows &&
             seq_groups == other.seq_groups && // Continuum (llama-adapter-seq.h)
+            device_rows == other.device_rows && // Continuum (llama-device-rows.h)
             cross == other.cross;
     }
 };
@@ -1254,6 +1279,8 @@ struct llm_graph_context {
     // the in-place training attention's K/V grad sinks (tap k, chunk k, tap v, chunk v), set by
     // build_attn_train before build_attn_mha and taken by the FLASH_ATTN_EXT it builds
     mutable std::array<ggml_tensor *, 4> walk_grad_sinks = {};
+    mutable int32_t walk_grad_tail = 0; // Continuum: masked rows after the sinks' rows (llama-graph-lesson.cpp)
+    mutable ggml_tensor * walk_back_mask = nullptr; //   and the dense mask its backward reads where serving reads kv_rows
 
     const llama_hadamard * hdmd;
 
@@ -1429,6 +1456,7 @@ struct llm_graph_context {
     // or uploaded from ubatch.embd_state
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
 
+    ggml_tensor * build_inp_device_rows(llm_graph_input_embd & inp) const; // Continuum (llama-device-rows.cpp)
     ggml_tensor * build_inp_pos() const;
 
     // applies the RoPE of layer il, cur is returned as is if the layer has none
@@ -1692,6 +1720,10 @@ struct llm_graph_context {
     void train_fa_kv(ggml_tensor *& k, ggml_tensor *& v) const;
     // a training graph's flash attention node: its backward tile and the walk's grad sinks
     void train_fa_node(ggml_tensor * cur) const;
+    // a lesson read through its own write (its view `k`, serving's): its K/V gradient sunk into its own rows
+    // (llama-graph-lesson.cpp)
+    void train_lesson_sinks(const llama_kv_cache_context * mctx_cur, ggml_tensor * k_cur, ggml_tensor * v_cur, bool flash,
+            const ggml_tensor * k, const llm_attn_mask & attn, const llm_attn_mask & back) const;
 
     // THE ONE RULE for how many recurrent states a graph keeps per sequence, read by every family's
     // state write (delta-net, mamba, lfm2, bailing) and by the ops that produce snapshots. Serving with

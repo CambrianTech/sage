@@ -372,8 +372,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_back(
     assert(op->op == GGML_OP_FLASH_ATTN_BACK);
 
     char name[256];
-    if (strcmp(pass, "scale") == 0) {
-        snprintf(name, 256, "kernel_flash_attn_back_scale");
+    if (strcmp(pass, "scale") == 0 || strcmp(pass, "stats_merge") == 0 || strcmp(pass, "dq_reduce") == 0) {
+        snprintf(name, 256, "kernel_flash_attn_back_%s", pass); // f32 partials whatever the cache's type
     } else {
         snprintf(name, 256, "kernel_flash_attn_back_%s_%s", pass, ggml_type_name(op->src[1]->type));
     }
@@ -577,15 +577,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
     char name[256];
 
     const int16_t nh = op->src[0]->ne[1];
+    const bool has_rows = op->src[4] != nullptr; // Continuum fork: the keys read in place at rows
 
     snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(op->src[1]->type));
-    snprintf(name, 256, "%s_nh=%d", base, nh);
+    snprintf(name, 256, "%s_nh=%d_rows=%d", base, nh, has_rows);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
         ggml_metal_cv_set_int16(cv, nh, FC_LIGHTNING_INDEXER + 0);
+        ggml_metal_cv_set_bool (cv, has_rows, FC_LIGHTNING_INDEXER + 1);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2035,12 +2037,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_p
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(
         ggml_metal_library_t lib,
-        const ggml_tensor * op) {
+        const ggml_tensor * op,
+        bool rows) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
 
-    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16", ggml_type_name(op->src[1]->type));
+    // rows: only the rows a K/V row list names, written compact (Continuum fork, a pool mind's rows)
+    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16%s", ggml_type_name(op->src[1]->type), rows ? "_rows" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
     if (!res.pipeline) {
@@ -2250,6 +2254,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         bool    has_kvpad,
         bool    has_sparse,
         bool    has_rows,
+        bool    has_heads,
         int32_t nqpsg,
         int32_t ne,
         int32_t nsg,
@@ -2279,7 +2284,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             dv,
             qne_suffix);
 
-    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
+    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_heads=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
             base,
             has_mask,
             has_sinks,
@@ -2288,6 +2293,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             has_kvpad,
             has_sparse,
             has_rows,
+            has_heads,
             ns10,
             ns20,
             nsg, nwg);
@@ -2303,6 +2309,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         ggml_metal_cv_set_bool(cv, has_kvpad,  FC_FLASH_ATTN_EXT_VEC + 4);
         ggml_metal_cv_set_bool(cv, has_sparse, FC_FLASH_ATTN_EXT_VEC + 5);
         ggml_metal_cv_set_bool(cv, has_rows,   FC_FLASH_ATTN_EXT_VEC + 6);
+        ggml_metal_cv_set_bool(cv, has_heads,  FC_FLASH_ATTN_EXT_VEC + 7);
 
         ggml_metal_cv_set_int32(cv, ns10, FC_FLASH_ATTN_EXT_VEC + 20);
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT_VEC + 21);

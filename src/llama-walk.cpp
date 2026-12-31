@@ -1,14 +1,17 @@
 #include "llama-walk.h"
 
 #include "llama-cparams.h"
+#include "llama-graph.h"
 #include "llama-hparams.h"
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cstring>
 
-llama_walk_plan llama_walk_plan::of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch) {
+llama_walk_plan llama_walk_plan::of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch,
+        const std::vector<uint32_t> & edges) {
     GGML_ASSERT(n_batch > 0 && labels.size() >= n_ctx);
     llama_walk_plan plan;
     for (int64_t i = (int64_t) n_ctx - 1; i >= 0; --i) {
@@ -24,8 +27,13 @@ llama_walk_plan llama_walk_plan::of(const std::vector<llama_token> & labels, uin
             ++end;
         }
         const size_t j0 = plan.chunks.size();
-        for (uint32_t c0 = p; c0 < end; c0 += n_batch) {
-            const uint32_t n = std::min(c0 + n_batch, end) - c0;
+        for (uint32_t c0 = p, n = 0; c0 < end; c0 += n) {
+            uint32_t to = std::min(c0 + n_batch, end);
+            const auto edge = std::upper_bound(edges.begin(), edges.end(), c0);
+            if (edge != edges.end() && *edge < to) {
+                to = *edge;
+            }
+            n = to - c0;
             plan.chunks.push_back({ c0, n, labelled ? n : 0 });
             plan.n_labels += labelled ? n : 0;
         }
@@ -103,41 +111,98 @@ size_t llama_walk_acc::kv_bytes(const llama_hparams & hparams, uint32_t n_pos) {
     return bytes;
 }
 
-size_t llama_walk_acc::state_bytes(const llama_memory_recurrent * recr) {
-    size_t bytes = 0;
-    if (recr != nullptr) {
-        for (size_t il = 0; il < recr->r_l.size(); ++il) {
-            bytes += recr->r_l[il] ? recr->r_l[il]->nb[1] : 0;
-            bytes += recr->s_l[il] ? recr->s_l[il]->nb[1] : 0;
+// Checkpoint payload, F32 adjoints and their keys all follow the memory owner's
+// layout. Qwen4's PLE convolution has a separate history alongside R and S.
+template<class F>
+static void gradient_rows(const llama_memory_recurrent * recr, F visit) {
+    if (recr) {
+        for (size_t slot = 0; slot < recr->persona_tensors().size(); ++slot) {
+            if (const auto * row = recr->persona_gradient_source(slot)) { visit(row); }
         }
     }
+}
+
+size_t llama_walk_acc::state_bytes(const llama_memory_recurrent * recr) {
+    // llama_context::state_seq_get_size: the format's mark and the sequence, then the memory's own
+    return recr ? sizeof(uint32_t) + sizeof(llama_seq_id) + recr->state_cell_bytes() : 0;
+}
+
+size_t llama_walk_acc::acc_bytes(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos) {
+    size_t bytes = kv_bytes(hparams, n_pos);
+    gradient_rows(recr, [&](const ggml_tensor * row) { bytes += row->ne[0]*sizeof(float); });
     return bytes;
 }
 
-bool llama_walk_acc::init(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, llama_cparams & cparams) {
+bool llama_walk_acc::resolve_states(const llm_graph_result & graph, std::string & why) {
+    resolved.clear();
+    for (const auto & ws : graph.t_walk_state) {
+        const auto it = state.find(ws.cache);
+        const auto * name = ws.cache ? ws.cache->name : "(null)";
+        if (it == state.end()) {
+            why = std::string("walk has no recurrent gradient for ") + name;
+            return false;
+        }
+        const auto count = ggml_nelements(it->second);
+        if ((ws.tap && ggml_nelements(ws.tap) != count) || (ws.gs && ggml_nelements(ws.gs) != count)) {
+            why = std::string("walk recurrent gradient shape mismatch for ") + name;
+            return false;
+        }
+        resolved.push_back(it->second);
+    }
+    return true;
+}
+
+void llama_walk_acc::shape(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos) {
     const uint32_t n_layer = hparams.n_layer();
     k.assign(n_layer, nullptr);
     v.assign(n_layer, nullptr);
     state.clear();
     state_ready = false;
-    ctx.reset(ggml_init({ 4*n_layer*ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true }));
+    resolved.clear();
+    const size_t slots = 2*n_layer + (recr ? recr->persona_tensors().size() : 0);
+    ctx.reset(ggml_init({ slots*ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true }));
+    gradient_rows(recr, [&](const ggml_tensor * row) {
+        state.emplace(row, ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, row->ne[0], 1));
+    });
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (hparams.is_recr(il)) {
-            // a recurrent layer has no K/V: its state carries the chain, one sequence's row
-            if (recr != nullptr) {
-                state[recr->r_l[il]] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_r(), 1);
-                state[recr->s_l[il]] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_s(), 1);
-            }
             continue;
         }
         k[il] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_k_gqa(il), n_pos);
         v[il] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, hparams.n_embd_v_gqa(il), n_pos);
     }
+}
+
+bool llama_walk_acc::init(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, llama_cparams & cparams) {
+    shape(hparams, recr, n_pos);
+    described = false;
     buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
     if (!buf) {
         return false;
     }
     ggml_backend_buffer_clear(buf.get(), 0);
+    bind(cparams);
+    return true;
+}
+
+bool llama_walk_acc::describe(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, uint32_t run_base, llama_cparams & cparams) {
+    shape(hparams, recr, n_pos);
+    described = true;
+    size_t largest = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        largest = std::max(largest, ggml_nbytes(t));
+    }
+    buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), largest));
+    if (!buf) {
+        return false;
+    }
+    void * at = ggml_backend_buffer_get_base(buf.get());
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+        if (ggml_backend_tensor_alloc(buf.get(), t, at) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+    }
+    base = run_base;
     bind(cparams);
     return true;
 }
@@ -159,12 +224,34 @@ void llama_walk_acc::unbind() {
 }
 
 void llama_walk_acc::start_run(uint32_t run_base) {
+    GGML_ASSERT(!described && "a described accumulator prices a walk: it never runs one");
     ggml_backend_buffer_clear(buf.get(), 0);
     state_ready = false;
     base = run_base;
     if (bound != nullptr) {
         bound->walk_acc_base = base;
     }
+}
+
+size_t llama_walk_acc::kept_bytes() const {
+    return buf && !described ? ggml_backend_buffer_get_size(buf.get()) : 0;
+}
+
+bool llama_walk_acc::keep(void * dst, size_t size) const {
+    if (size == 0 || size != kept_bytes()) {
+        return false;
+    }
+    memcpy(dst, ggml_backend_buffer_get_base(buf.get()), size);
+    return true;
+}
+
+bool llama_walk_acc::adopt(const void * src, size_t size, uint32_t run_base, bool ready) {
+    if (size == 0 || size != kept_bytes() || run_base != base) {
+        return false;
+    }
+    memcpy(ggml_backend_buffer_get_base(buf.get()), src, size);
+    state_ready = ready;
+    return true;
 }
 
 llama_walk_acc::~llama_walk_acc() {

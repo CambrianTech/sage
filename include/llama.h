@@ -456,6 +456,14 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // Continuum fork (llama-context-persona.cpp): the minds one step of a persona pool carries, known before the
+        // first reserve; 0 = every sequence (n_seq_max)
+        uint32_t n_seq_step;
+
+        // Each pooled batch is an independent sequence. Allows a decoder to
+        // omit persistent KV when it can process the entire sequence at once.
+        bool independent_embeddings;
     };
 
     struct llama_model_tensor_override {
@@ -797,6 +805,12 @@ extern "C" {
     };
     LLAMA_API struct llama_weight_allocation llama_model_weight_allocation(const struct llama_model * model);
 
+    // Continuum: the weights the loader reads on demand from the file (llama_lazy_mode: mapped, their pages come
+    // and go with use, never resident as a whole). They are part of llama_model_weight_allocation().host, so a
+    // planner charging memory for a model subtracts them. On a no_alloc model: what a real load with the same
+    // params would map on demand.
+    LLAMA_API uint64_t llama_model_lazy_weight_bytes(const struct llama_model * model);
+
     // Get the default chat template. Returns nullptr if not available
     // If name is NULL, returns the default chat template
     LLAMA_API const char * llama_model_chat_template(const struct llama_model * model, const char * name);
@@ -878,6 +892,12 @@ extern "C" {
     // Get metadata value as a string by index
     LLAMA_API int32_t llama_adapter_meta_val_str_by_index(const struct llama_adapter_lora * adapter, int32_t i, char * buf, size_t buf_size);
 
+    // Continuum: which lineage an adapter is of, 32 hex digits in its file's metadata (llama_adapter_meta_val_str). Minted
+    // where a fresh adapter is written (common_lora_write_fresh) and nowhere else, and written again by every save, so two
+    // files that name one lineage are versions of one adapter, whatever their names, paths and bytes. An adapter that names
+    // none is of an unknown one: never assumed new, never assumed another's.
+    #define LLAMA_ADAPTER_LINEAGE "adapter.lineage"
+
     // Write the adapter's CURRENT A/B tensors (and its alpha and the model's architecture)
     // as a GGUF LoRA that llama_adapter_lora_init loads back: the output of LoRA-only
     // training (llama_opt_params.adapter). Returns 0 on success.
@@ -896,6 +916,18 @@ extern "C" {
                                                      size_t bytes, bool host, void * user_data);
     LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init_admitted(struct llama_model * model,
             const char * path, llama_adapter_admission_callback callback, void * user_data);
+    // Where an adapter's tensors live. DEVICE: beside the weight each adapts (serving's genes). SHADOW: a shadow that
+    // learns, where her optimizer's block can be mapped (MIND-PARTS §8c point 3): beside the weight on a device that
+    // wraps host memory (Metal, the CPU), host tensors on one that cannot (CUDA, Vulkan), so her optimizer state is her
+    // gene's block and her step runs beside her, holding no device byte. HOST: host tensors everywhere (what SHADOW
+    // does on CUDA, testable on any device).
+    enum llama_adapter_placement {
+        LLAMA_ADAPTER_PLACEMENT_DEVICE = 0,
+        LLAMA_ADAPTER_PLACEMENT_SHADOW = 1,
+        LLAMA_ADAPTER_PLACEMENT_HOST   = 2,
+    };
+    LLAMA_API struct llama_adapter_lora * llama_adapter_lora_init_placed(struct llama_model * model,
+            const char * path, enum llama_adapter_placement placement);
     LLAMA_API bool llama_adapter_lora_measure(struct llama_model * model, const char * path,
             llama_adapter_memory_callback callback, void * user_data);
     LLAMA_API bool llama_adapter_lora_measure_metadata(const struct llama_model * model,
@@ -1046,15 +1078,97 @@ extern "C" {
     // Continuum fork (UNIFIED-PAGING.md, slice 2): her KV in storage the caller owns (a block of the block layer: her
     // mapped file), for life. storage_bytes is how much one mind's storage takes on this context (0: the memory has no
     // storage a stream can view). attach builds her storage over base..base+bytes, once, before her first bind; from
-    // then on binding her points the stream at it and saving her points it away, and no byte is copied. The memory
-    // must outlive her. unsupported where a KV device cannot wrap host memory; layout_mismatch when bytes is short.
+    // then on, where the KV device views host memory, binding her points the stream at it and saving her points it
+    // away, and no byte is copied; where it cannot (a discrete GPU) her storage is her rows' home on the host and a
+    // move copies rows between it and the stream (only the rows past those the stream still holds). The memory must
+    // outlive her. layout_mismatch when bytes is short.
     LLAMA_API size_t  llama_persona_storage_bytes(const struct llama_context * ctx);
+    // Continuum fork (llama-kv-cache-pages.cpp): the rows of one page of a mind's storage on this context, where the
+    // device wraps her storage a page at a time as her rows reach it (a bind makes whole pages resident); 0 where it is
+    // wrapped whole. With storage_bytes and the context's rows per sequence, what her bind will take, before it.
+    LLAMA_API uint32_t llama_persona_page_rows(const struct llama_context * ctx);
+    // Continuum fork (card f3f7b030): the cells of a unified pool no sequence holds now (0 for a context whose
+    // sequences each have their own stream). Its owner reads this before a load, pages another mind out when her rows
+    // need more, and so never issues a load that would answer LLAMA_PERSONA_STATUS_NO_FREE_CELL.
+    LLAMA_API uint32_t llama_persona_pool_free_cells(const struct llama_context * ctx);
+    // Continuum fork (card f3f7b030): the rows one mind's storage holds in a unified pool. A pool's stream is every
+    // mind's cells together, so its width is not a mind's; the owner of the node's memory sets this from what each
+    // mind needs and the node has now, and sets it again whenever that changes. llama_persona_storage_bytes and
+    // llama_persona_storage_attach read it; a storage already attached keeps the rows it was built with. Until it is
+    // set a pool has no storage (storage_bytes 0). More rows than before retakes the worst-case graph reserve
+    // before this returns. false: not a pool, rows is 0 or more than the pool's cells, or that reserve did not fit.
+    LLAMA_API bool     llama_persona_pool_set_rows(struct llama_context * ctx, uint32_t rows);
+    LLAMA_API uint32_t llama_persona_pool_rows(const struct llama_context * ctx);
+    // Continuum fork (card f3f7b030): the minds one step carries in a unified pool. Say it BEFORE the rows at a
+    // start: a reserve never shrinks, and rows said first are reserved for every sequence. The
+    // worst-case graph is reserved for that many minds, each at her rows, and not for every sequence of the context;
+    // llama_decode answers -1 before computing anything for a batch that carries more. Said again whenever the
+    // owner of that number changes it; more than before retakes the reserve before this returns. Never said, the
+    // reserve is for every sequence. false: not a pool, minds is 0 or more than the context's sequences, or
+    // the reserve did not fit.
+    LLAMA_API bool     llama_persona_pool_set_minds(struct llama_context * ctx, uint32_t minds);
+    // Continuum fork (card f3f7b030, tiles): a mind's OLDEST rows out of a unified pool and back, while her newer
+    // rows stay. save_below moves her cells at positions below pos (those she alone holds: a cell another sequence
+    // shares frees nothing and stays) into her attached storage and frees them; load_from brings back her rows out
+    // at positions >= pos, the newest of those out. A memory with an indexer rounds pos down to a whole pool. While
+    // rows of hers are out, llama_decode answers -1 for her before computing anything, a whole save and a rewind to
+    // a checkpoint below them answer LLAMA_PERSONA_STATUS_ROWS_OUT, and llama_persona_pool_fault names the positions
+    // [p0, p1) to bring in (false: all of her is in). Statuses as llama_persona_save / llama_persona_load.
+    LLAMA_API int32_t  llama_persona_pool_save_below(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, struct llama_persona * persona);
+    LLAMA_API int32_t  llama_persona_pool_load_from(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, struct llama_persona * persona);
+    LLAMA_API bool     llama_persona_pool_fault(const struct llama_context * ctx, llama_seq_id seq_id, llama_pos * p0, llama_pos * p1);
     LLAMA_API int32_t llama_persona_storage_attach(struct llama_context * ctx, struct llama_persona * persona, void * base, size_t bytes);
-    // Whether her storage can be caller memory (the KV device wraps host memory). Where it cannot, storage_reserve
-    // gives her storage in the fork's own device memory (VRAM), hers for life and viewed the same way; out_of_memory
-    // when it does not fit, and she moves by row copy until room is made.
+    // Whether the KV device views her storage where it lies (a move by pointer), or copies through it.
     LLAMA_API bool    llama_persona_storage_viewable(const struct llama_context * ctx);
-    LLAMA_API int32_t llama_persona_storage_reserve(struct llama_context * ctx, struct llama_persona * persona);
+    // Continuum fork (UNIFIED-PAGING.md, "The pager"): her storage's device residency a page at a time, the memory owner's
+    // to set while she is parked. A page is one run of rows of every layer's K and V (the indexer's too), so relief lets
+    // go of what an arrival lacks and no more. Ending a page's residency lets the OS page it out (to her file, where she
+    // maps one); requesting it makes it resident before a step reads it, and a bind requests every page it had not.
+    // llama_persona_pages: how many pages she has (writing up to `cap` of them: each one's bytes, 0 where her rows have
+    // not reached it, and whether it is resident); -2 her attention's and indexer's pages are different runs, -3 no
+    // array for a nonzero cap.
+    // llama_persona_set_pages_resident: pages [first, first + count) kept or let go; the pages whose residency changed.
+    // Ending a bound mind's is refused (-1): a step reads her. -2 as above, -3 a range past her pages.
+    LLAMA_API int32_t llama_persona_pages(const struct llama_persona * persona, int32_t cap, uint64_t * bytes, bool * resident);
+    LLAMA_API int32_t llama_persona_set_pages_resident(struct llama_persona * persona, int32_t first, int32_t count, bool resident);
+    // Continuum fork: the last graph this context's device completed, on the device's own clock: its work (busy, summed
+    // over its command buffers), its span (first start to last end) and the device's idle gap before it, in us. Read
+    // after the step landed (its logits read). False where no backend times its graphs (CPU; CUDA until it does).
+    // Continuum fork: the next graph this context computes runs one kernel at a time on a backend that can profile it,
+    // its device time kept by leading op (a measuring step, serialized: ask it only for a step to be explained). Then,
+    // once it landed, up to `cap` ops that ran: the op's name (static), its device time and kernels; returns how many,
+    // 0 where no backend profiles (CPU; CUDA until it does). A profiled step has no llama_last_graph_gpu.
+    // `groups` and `threads`: the work its kernels handed the device (threadgroups, and threads over all of them).
+    struct llama_op_time { const char * op; int64_t gpu_us; int32_t kernels; int64_t groups; int64_t threads; int64_t again_us; int64_t rows; int64_t row_bytes; int64_t listed; int64_t variant; };
+    LLAMA_API void    llama_profile_next_graph(struct llama_context * ctx);
+    LLAMA_API int32_t llama_last_graph_ops(const struct llama_context * ctx, struct llama_op_time * out, int32_t cap);
+    LLAMA_API bool    llama_last_graph_gpu(const struct llama_context * ctx, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);
+    // The bytes of her storage the device has wrapped (her reached pages): what her residency pins.
+    LLAMA_API size_t  llama_persona_reached_bytes(const struct llama_persona * persona);
+    // The device her storage is paged on: its recommended working set and every byte it has allocated now, resident or
+    // not. False where her storage is not paged on a device that says (copied storage, CUDA, the CPU).
+    LLAMA_API bool    llama_persona_device_memory(const struct llama_persona * persona, size_t * working_set, size_t * allocated);
+
+    // What one context holds on the device its first backend runs on, by owner (the model's weights, the context's
+    // memory, its compute buffers), beside what that device has allocated in all and its working set: a relaunch that
+    // does not free the context before it shows as `allocated` growing by one context. False where the device says
+    // nothing of its allocations.
+    struct llama_device_account {
+        size_t working_set;
+        size_t allocated;
+        size_t model;
+        size_t context;
+        size_t compute;
+    };
+    LLAMA_API bool    llama_context_device_account(const struct llama_context * ctx, struct llama_device_account * out);
+
+    // Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): a context whose compute failed (out of memory) computes
+    // again: its backends drop the failed work, its memory and every mind's storage are kept. What the failed graph wrote
+    // is not trusted: the caller rewinds the minds it stepped to a kept checkpoint and makes room before it steps again.
+    LLAMA_API bool    llama_context_recover(struct llama_context * ctx);
+    // Whether a compute this context submitted failed on its device since it last recovered, read after
+    // llama_synchronize (which reports nothing): the step that failed is the one the caller just waited for.
+    LLAMA_API bool    llama_context_failed(const struct llama_context * ctx);
 
     // Continuum fork (CONTINUUM-ENGINE 4.16; UNIFIED-PAGING slice 2): her record on disk and back, so a restart demotes
     // her instead of dropping her. write_file writes what a completed save holds (file_mismatch when none) to `path`
@@ -1066,9 +1180,47 @@ extern "C" {
     // generation) is read as one holding her rows: the migration of minds a format-1 stop preserved. file_mismatch and
     // io_error leave her as she was. Bind her afterwards as after a save.
     LLAMA_API int32_t llama_persona_write_file(const struct llama_persona * persona, const char * path, uint64_t generation);
+    // Quote both extents without attaching pages or changing the blocks. A short source
+    // can only supply its occupied rows. It must never back a live writable tensor.
+    struct llama_persona_storage_plan {
+        size_t source_bytes;
+        size_t writable_bytes;
+        uint32_t source_rows;
+        uint32_t occupied_rows;
+        bool grow;
+    };
+    LLAMA_API int32_t llama_persona_plan_file(const struct llama_context * ctx, struct llama_persona * persona, const char * path, uint64_t generation, struct llama_persona_storage_plan * plan);
+
+    // Check the record before opening its mapped storage. On success the fresh blocks retain
+    // its physical plane pitch for attach. read_file still checks the record before commit.
+    // The driver describes a disjoint immutable source over a smaller mapping.
+    // Only fresh, unbound destination blocks may move with it to a worker. Keep
+    // both mappings leased, the destination exclusive, and the original durable
+    // until publication. No live context is touched by the worker.
+    struct llama_persona_source;
+    LLAMA_API int32_t llama_persona_source_init(const struct llama_context * ctx, struct llama_persona * destination,
+            const void * base, size_t bytes, uint32_t rows, struct llama_persona_source ** out);
+    LLAMA_API int32_t llama_persona_read_expanded(struct llama_persona * destination, const char * path,
+            uint64_t generation, const struct llama_persona_source * source);
+    LLAMA_API void llama_persona_source_free(struct llama_persona_source * source);
+
+    LLAMA_API int32_t llama_persona_file_storage(const struct llama_context * ctx, struct llama_persona * persona, const char * path, uint64_t generation, size_t * bytes);
     LLAMA_API int32_t llama_persona_read_file(struct llama_persona * persona, const char * path, uint64_t generation);
 
     LLAMA_API const char * llama_persona_status_name(int32_t status);
+
+    // The statuses a caller acts on by value, never by name. LLAMA_PERSONA_STATUS_NO_FREE_CELL: a load into a
+    // unified pool found fewer free cells than her rows (or no free recurrent cell). Nothing changed; the caller makes
+    // room (another mind out) and loads again.
+    enum llama_persona_status {
+        LLAMA_PERSONA_STATUS_DONE         = 0,
+        LLAMA_PERSONA_STATUS_NO_FREE_CELL = 10,
+        LLAMA_PERSONA_STATUS_ROWS_OUT     = 21, // a page fault: llama_persona_pool_fault names the rows to bring in
+        // A stream reads pages of another's (a head taken by llama_persona_share, llama-kv-cache-fork.cpp) and this would
+        // change, write alone or take again rows in them. Nothing changed; the caller lets the borrower go first (its
+        // whole sequence removed), then asks again.
+        LLAMA_PERSONA_STATUS_LENT         = 23,
+    };
 
     // A checkpoint of a BOUND sequence at its current position, taken without moving her: her recurrent rows (every
     // snapshot group) are copied out, her attention KV stays where it is. A rewind writes the rows back and cuts what she
@@ -1091,6 +1243,9 @@ extern "C" {
         uint64_t move; // which of her moves (counted from 1): what a later device-time receipt names
     };
     LLAMA_API struct llama_persona_traffic_receipt llama_persona_last_move(const struct llama_persona * persona);
+    // The bytes her lived routing holds while she is not bound (llama-routing-rows.h): hers, charged to her owner; 0 while
+    // she is bound (the context's table holds them then, llama_lived_routing_bytes) or before she has served.
+    LLAMA_API size_t llama_persona_routing_bytes(const struct llama_persona * persona);
     // Why her last file write or read returned io_error: the step that failed and the OS's own error for it (errno, or
     // GetLastError for a Windows replace; 0 when the OS gave none, e.g. a read that met the end of a short file). Kept
     // until her next file write or read, which clears it. The caller holds the path.
@@ -1108,6 +1263,9 @@ extern "C" {
         int32_t os_error;
     };
     LLAMA_API struct llama_persona_io_receipt llama_persona_last_io_failure(const struct llama_persona * persona);
+    // Continuum: which check refused her record when her last llama_persona_read_file answered file_mismatch; a
+    // static string, empty when it did not. The status alone names none of its causes.
+    LLAMA_API const char * llama_persona_last_file_refusal(const struct llama_persona * persona);
     // Wait until her last move's queued copies have landed (nothing when they have, or when it queued none): the
     // completion a receipt's time is measured to, apart from the enqueue. Returns whether it had to wait.
     LLAMA_API bool llama_persona_settle(const struct llama_persona * persona);
@@ -1131,8 +1289,45 @@ extern "C" {
     LLAMA_API void    llama_persona_checkpoint_free(struct llama_persona_checkpoint * checkpoint);
     LLAMA_API int32_t llama_persona_checkpoint_take(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * out);
     LLAMA_API int32_t llama_persona_checkpoint_rewind(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, const struct llama_persona_checkpoint * in);
-    // The position a taken checkpoint holds through (-1 when none is taken), and the bytes its buffers hold allocated.
+    // `her` empty sequence takes sequence `donor`'s state as it stood at `head`, a checkpoint taken from the donor's cells
+    // and uncut since: the attention cells up to it by reference (no byte is copied, the two sequences hold them
+    // together) and the checkpoint's recurrent rows in a cell of her own. She then stands at the checkpoint's position
+    // whatever the donor has decoded since. One pool only (kv_unified); refused whole, changing nothing, otherwise
+    // (a llama_persona_move status). Whose prefix `her` may read is the caller's to decide: the checkpoint's owner is
+    // not checked here, the cells are.
+    LLAMA_API int32_t llama_persona_share(struct llama_context * ctx, llama_seq_id donor, llama_seq_id her, const struct llama_persona_checkpoint * head);
+    // A kept point's rows in the caller's memory (an extent of her slab) in place of buffers of the checkpoint's own.
+    // `rows_bytes`: the exact length to give, 0 for a memory that keeps no recurrent rows. `take_into` writes them at
+    // `dst` (64-byte aligned, exactly `rows_bytes` long) and sets `written` to `len`, or to 0 when she holds no
+    // recurrent state; any other outcome is a refusal that leaves no checkpoint. `rewind_from` reads them back from
+    // `src`: the same bytes, or `len` 0 for a checkpoint taken with no recurrent state (anything else is refused).
+    // The bytes between tensors are written as zeros, so what was taken reads back byte for byte and saves the same.
+    // Neither keeps a pointer into the caller's memory after it returns.
+    LLAMA_API size_t  llama_persona_checkpoint_rows_bytes(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_persona_checkpoint_take_into(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * out, uint8_t * dst, size_t len, size_t * written);
+    LLAMA_API int32_t llama_persona_checkpoint_rewind_from(struct llama_context * ctx, llama_seq_id seq_id, uint64_t persona_id, uint64_t epoch, struct llama_persona_checkpoint * in, const uint8_t * src, size_t len);
+    // llama_persona_share for a head taken by `take_into`: its recurrent rows are read from `src` (the bytes take_into
+    // wrote, or `len` 0 for a head taken with no recurrent state), as `rewind_from` reads them. A head that holds its
+    // own rows is refused here and one that does not is refused by llama_persona_share, each layout_mismatch.
+    LLAMA_API int32_t llama_persona_share_from(struct llama_context * ctx, llama_seq_id donor, llama_seq_id her, struct llama_persona_checkpoint * head, const uint8_t * src, size_t len);
     LLAMA_API llama_pos llama_persona_checkpoint_pos(const struct llama_persona_checkpoint * checkpoint);
+    // What a taken checkpoint's header says, by value: whose it is, the recurrent layout it was taken under, where she
+    // was, and every recurrent field a rewind checks. It is what the caller binds a kept point's rows to (a digest
+    // over these values and the rows refuses rows paired with another header), so it reads the same from the handle
+    // that took it and from one read back from its file. Not in it: the lineage and mark of the cells it was taken
+    // from, which a restart replaces. Returns done, or no_checkpoint (and `out` untouched) when nothing is taken.
+    struct llama_persona_checkpoint_header {
+        uint64_t  persona;
+        uint64_t  epoch;
+        uint64_t  layout;
+        llama_pos pos;
+        llama_pos rs_pos;
+        uint32_t  rs_idx;
+        uint32_t  rs_pend;
+        uint32_t  rs_max;
+        bool      has_state;
+    };
+    LLAMA_API int32_t llama_persona_checkpoint_header_of(const struct llama_persona_checkpoint * checkpoint, struct llama_persona_checkpoint_header * out);
     LLAMA_API size_t    llama_persona_checkpoint_bytes(const struct llama_persona_checkpoint * checkpoint);
     // Her checkpoint across a restart, beside her record of the same stop's generation. A write takes only a checkpoint
     // still valid against the parked blocks it is written with (her owner, her cells' lineage, uncut at or below its
@@ -1366,6 +1561,8 @@ extern "C" {
     //    0 - success
     //    1 - could not find a KV slot for the batch (try reducing the size of the batch or increase the context)
     //    2 - aborted     (processed ubatches will remain in the context's memory)
+    //    3 - Continuum fork: a ubatch's labelled step was refused (llama_opt_failure says why; the epoch stopped). The
+    //        context and its device are sound; that ubatch's positions are removed, earlier ubatches remain
     //   -1 - invalid input batch
     // < -1 - fatal error (processed ubatches will remain in the context's memory)
     DEPRECATED(LLAMA_API int32_t llama_decode(
@@ -1578,6 +1775,29 @@ extern "C" {
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+
+    // Continuum fork (llama-device-rows.h): embedding rows that stay on the device. An encoder writes them there (for
+    // images mtmd_encode_rows) and decodes read them there; no float of theirs is on the host. The caller owns them.
+    struct llama_device_rows; // F32 [n_embd, n_rows] in one device buffer
+    struct llama_device_rows_shape {
+        ggml_backend_dev_t dev;
+        int64_t n_embd;
+        int64_t n_rows;
+    };
+    // What this context's first layer reads: its width, on its device. A plain value: read it once, on the context's
+    // own thread, and use it anywhere.
+    LLAMA_API struct llama_device_rows_shape llama_device_rows_shape_for(const struct llama_context * ctx, int64_t n_rows);
+    LLAMA_API size_t llama_device_rows_bytes(struct llama_device_rows_shape shape); // what they will take (0: no such shape)
+    LLAMA_API struct llama_device_rows * llama_device_rows_init(struct llama_device_rows_shape shape); // NULL: no such shape, or the device refused
+    // Frees them, unless a context may still read them: false then, and they are the caller's as before.
+    LLAMA_API bool llama_device_rows_free(struct llama_device_rows * rows);
+    LLAMA_API struct ggml_tensor * llama_device_rows_tensor(struct llama_device_rows * rows); // for the encoder's graph to write
+    // Every llama_batch_ext_add_embd_row() entry of this batch numbers a row of `rows`. Say it before adding entries;
+    // llama_batch_ext_clear() forgets it. False: entries of other rows are already in the batch.
+    LLAMA_API bool llama_batch_ext_set_device_rows(struct llama_batch_ext * batch, struct llama_device_rows * rows);
+    // This context reads `rows` no more. Never waits: false while its last step on them is still in flight, so ask once
+    // that step completed. Each context lets go of its own; none of them frees.
+    LLAMA_API bool llama_device_rows_release(struct llama_context * ctx, struct llama_device_rows * rows);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
@@ -2132,6 +2352,15 @@ extern "C" {
         // must be F32. NULL keeps the full-model walk.
         struct llama_adapter_lora * adapter;
 
+        // Continuum: the gene the shadow is a moved copy of, for this selection of the shadow only (each selection
+        // says it again; released with the shadow). The lesson's sequence names its set (llama_set_seq_adapters_lora)
+        // and that set holds this gene: her unlabelled rows wear it as served, and on her labelled rows the shadow
+        // stands in its place, so those rows never carry it twice. It is the caller's to name, never inferred: it must
+        // be loaded on the model, hold the shadow's targets at the shadow's rank, and be worn by the lesson's sequence
+        // at the scale the context wears the shadow at, or the selection (or the decode of a labelled row) is refused
+        // by name. NULL: the shadow only adds to what her rows wear.
+        struct llama_adapter_lora * replaces;
+
         // Recompute each layer's intermediates in the backward pass from its input (the
         // per-layer residual, "l_out") instead of keeping every layer's alive: about one extra
         // forward, and one layer's attention scores in memory instead of all of them.
@@ -2253,7 +2482,10 @@ extern "C" {
     // Reports *_required static/host/workspace and shared_compute_held by buffer type.
     // Measurement is not a lease: admission must revalidate before actual allocation.
     // Select only in disposable metadata: preserve serving scheduler buffers and optimizer state.
-    LLAMA_API bool llama_opt_measure_shadow(struct llama_context * ctx, struct llama_opt_params params,
+    // `seq`, here and in every measure below, is the sequence the lesson runs on: the graph is built under the adapter
+    // set that sequence wears (her own named set, llama_set_seq_adapters_lora, or the context's), so the frozen genes
+    // she trains under are priced. A sequence outside the context is refused.
+    LLAMA_API bool llama_opt_measure_shadow(struct llama_context * ctx, struct llama_opt_params params, llama_seq_id seq,
             llama_opt_memory_callback callback, void * user_data);
     // One whole-reply optimizer graph, yielded by graph nodes, never token batches.
     // Measures the commit graph only: accumulation-only callers use the general
@@ -2261,10 +2493,22 @@ extern "C" {
     // reply_rows are the rows it trains, lesson_rows the whole lesson its attention reads
     // (context and reply), so attention is priced at the lesson, never the served window.
     // Execution remeasures its geometry and re-admits growth before mutation.
-    LLAMA_API bool llama_opt_measure_shadow_graph(struct llama_context * ctx, struct llama_opt_params params,
+    LLAMA_API bool llama_opt_measure_shadow_graph(struct llama_context * ctx, struct llama_opt_params params, llama_seq_id seq,
             uint32_t reply_rows, uint32_t lesson_rows, llama_opt_memory_callback callback, void * user_data);
-    LLAMA_API bool llama_opt_measure_memory(struct llama_context * ctx,
+    // Continuum (IN-PROCESS-LEARNING.md, "Memory"): what learning a reply of `reply` rows ending a lesson of `lesson`
+    // rows in tiles of `tile` needs, allocating nothing on the device: the graph of its last tile (the most any tile
+    // reads and taps), with no second arena (a tile keeps nothing between units), and walk_host_required, the walk's
+    // host accumulator and checkpoints by its own plan. Briefly holds the reply's accumulator to build the graph.
+    // Rows: optimizer_*_required, walk_host_required, shared_compute_required/held per buffer type.
+    LLAMA_API bool llama_opt_learn_cost(struct llama_context * ctx, struct llama_opt_params params, llama_seq_id seq,
+            uint32_t tile, uint32_t reply, uint32_t lesson, llama_opt_memory_callback callback, void * user_data);
+    LLAMA_API bool llama_opt_measure_memory(struct llama_context * ctx, llama_seq_id seq,
             llama_opt_memory_callback callback, void * user_data);
+    // What one in-place step of `params.adapter` costs: her newest `rows` rows labelled in an ordinary decode at the end
+    // of a context of `context` rows, committed in the step, nothing retained. Rows: optimizer_*_required,
+    // shared_compute_required/held per buffer type.
+    LLAMA_API bool llama_opt_in_place_cost(struct llama_context * ctx, struct llama_opt_params params, llama_seq_id seq,
+            uint32_t rows, uint32_t context, llama_opt_memory_callback callback, void * user_data);
 
 
     // The bytes this context's memory holds on non-host (GPU) buffers: the K/V cache for the whole
@@ -2312,6 +2556,23 @@ extern "C" {
 
     // The compute buffer bytes the kept graphs hold beside the context's own.
     LLAMA_API size_t llama_graph_slots_bytes(const struct llama_context * ctx);
+
+    // Every graph the context has submitted to its devices (Continuum): over a run of decodes, the computes each took.
+    // A decode of several minds is one compute when its memory can read them together, one per mind when it cannot.
+    LLAMA_API uint64_t llama_get_graphs_submitted(const struct llama_context * ctx);
+
+    // One compute serves a step's minds wherever their streams are (Continuum, llama-kv-cache-step-view.cpp): a step
+    // whose sequences' streams are not one ascending run of neighbours is read through the step view, a second address
+    // of the same K/V pages. `steps`: the ubatches read through it; `pointed`: its slots pointed at a mind's pages for
+    // them (none when the same minds step again); `waited`: the ubatches whose pointing waited for work still reading
+    // the view. All zero where the memory has no view (its K/V is not paged), and such a step is split into one
+    // compute per run of neighbours.
+    struct llama_step_view_stats {
+        uint64_t steps;
+        uint64_t pointed;
+        uint64_t waited;
+    };
+    LLAMA_API struct llama_step_view_stats llama_get_step_view_stats(const struct llama_context * ctx);
 
     // Name whom sequence `seq` serves (Continuum): her steps keep their graph in her own slot, so a
     // mind returning to a stream another mind used finds hers, and a change of her shape rebuilds only
@@ -2393,6 +2654,9 @@ extern "C" {
         LLAMA_OPT_LEARN_MORE,
         LLAMA_OPT_LEARN_DONE,
         LLAMA_OPT_LEARN_FAILED,
+        // Continuum (llama-context-learn-park.cpp): the reply's mind is saved out. Nothing ran and the reply is still
+        // open: bind her and step again, or drain it, which ends it there. FAILED alone means the reply has ended.
+        LLAMA_OPT_LEARN_AWAY,
     };
     LLAMA_API bool llama_opt_learn_begin(
             struct llama_context * ctx, llama_seq_id seq, llama_pos n_cached,
@@ -2407,15 +2671,45 @@ extern "C" {
     // for the whole reply. Call after begin, before the first step; the optimizer must walk exactly. Steps go
     // through llama_opt_learn_step; restoration follows as for any reply.
     LLAMA_API bool llama_opt_learn_tile(struct llama_context * ctx, uint32_t tile);
+    // Continuum (MIND-PARTS.md 8c): the same walk over a lesson's planned windows instead of equal tiles: `ends` are the
+    // reply rows, ascending, where each window ends (the last = the reply's n). Exact whatever the windows.
+    LLAMA_API bool llama_opt_learn_windows(struct llama_context * ctx, const uint32_t * ends, uint32_t n_ends);
+    // The most rows a reverse unit trains from the next one on (a tile is the most in any case): what one took is known
+    // when it ends, so its owner sizes the next by it. The reverse trains last row first, so a tile's tail is one unit and
+    // the rest the next: the step is exact whatever the widths, and the tiles, their checkpoints and the walk's host
+    // memory are as planned. false: no tiled walk is open, or zero rows.
+    LLAMA_API bool llama_opt_learn_widest(struct llama_context * ctx, uint32_t rows);
     // What the last tiled step did: the rows it decoded (a span tile, a forward tile, the rows its train decodes) and
     // the rows it trained. The lane's measure of one unit's work, and the proof no unit does more than its tile.
     struct llama_opt_learn_unit { uint32_t decoded; uint32_t trained; };
     LLAMA_API struct llama_opt_learn_unit llama_opt_learn_last_unit(const struct llama_context * ctx);
+    // Continuum (llama-context-learn-keep.cpp; IN-PROCESS-LEARNING.md, "Across a stop"): an open tiled walk kept over
+    // a stop. Everything a walk's reverse tiles have produced is its gradient so far (the K/V and state accumulator,
+    // the adapter's accumulated gradient, the loss sums) and the frontier it reached; its forward is a function of the
+    // context, the adapter and the tile plan, and is replayed. Between two steps:
+    //   keepable: NEW with the bytes to keep; STANDS while a resumed walk is still replaying to the frontier it was
+    //             resumed with (what the caller holds is still the authority); NOTHING when no reverse tile is done.
+    //   keep:     those bytes into the caller's memory. The reply stays open: its owner then drains it as for any
+    //             cancel, which restores the sequence to its served prefix.
+    //   resume:   after begin and llama_opt_learn_tile / _windows of the SAME reply, tile plan, model and adapter
+    //             state, before the first step: the walk continues from the kept frontier. false, the reason in the
+    //             context's failure and nothing adopted: the bytes are not this walk's.
+    enum llama_opt_learn_keeps {
+        LLAMA_OPT_LEARN_KEEP_NOTHING,
+        LLAMA_OPT_LEARN_KEEP_STANDS,
+        LLAMA_OPT_LEARN_KEEP_NEW,
+    };
+    LLAMA_API enum llama_opt_learn_keeps llama_opt_learn_keepable(struct llama_context * ctx, size_t * bytes);
+    LLAMA_API bool llama_opt_learn_keep(struct llama_context * ctx, void * dst, size_t size);
+    LLAMA_API bool llama_opt_learn_resume(struct llama_context * ctx, const void * src, size_t size);
     LLAMA_API bool llama_opt_learn_draining_graph(const struct llama_context * ctx);
     // Stop admitting gradient chunks, but keep custody until step drains the original served
     // tail. Already committed optimizer steps remain committed. Call only between steps.
     // Returns false when no reply is active; repeated drain requests are harmless.
     LLAMA_API bool llama_opt_learn_drain(struct llama_context * ctx);
+    // Continuum (llama-context-learn-park.cpp): whether a live reply is open on this context. A drain while the
+    // reply's mind is saved out ends it there, so the caller that drained asks rather than assumes.
+    LLAMA_API bool llama_opt_learn_open(const struct llama_context * ctx);
     // True only while a further gradient chunk remains; restoration never needs a new grant.
     LLAMA_API bool llama_opt_learn_needs_gradient(const struct llama_context * ctx);
 

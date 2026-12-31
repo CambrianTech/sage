@@ -133,12 +133,13 @@ extern "C" {
         // only GGML_OPT_OPTIMIZER_TYPE_ADAMW needs m, v momenta per parameter tensor
         enum ggml_opt_optimizer_type optimizer;
 
-        // Recompute instead of keep (gradient checkpointing): forward nodes whose name starts
-        // with this prefix are kept for the backward pass, and every other forward intermediate
-        // the backward pass reads is recomputed from the nearest of them, just before it is
-        // needed. NULL = keep everything (the default). One layer's intermediates are then
-        // alive at a time instead of every layer's, for about one extra forward pass.
-        const char * checkpoint_prefix;
+        // Recompute instead of keep (gradient checkpointing): the forward nodes this says yes to
+        // are kept for the backward pass, and every other forward intermediate the backward pass
+        // reads is recomputed from the nearest of them, just before it is needed. NULL = keep
+        // everything (the default). One layer's intermediates are then alive at a time instead of
+        // every layer's, for about one extra forward pass. A graph with no such node is refused:
+        // recomputed from its inputs it would hold every layer at once, the cost this exists to avoid.
+        bool (*checkpoint)(const struct ggml_tensor * node);
     };
 
     // get parameters for an optimization context with defaults set where possible
@@ -255,11 +256,26 @@ extern "C" {
     GGML_API void ggml_opt_state_free(struct ggml_opt_state * state);
 
 
+    // Continuum (IN-PROCESS-LEARNING.md, "Across a stop"): a manual period's accumulated gradient, kept over a stop.
+    // size: its bytes at this boundary between two graphs of the period, 0 when no period is open. keep: those bytes
+    // and the period's index. adopt: on an optimizer over the same parameters whose next period has not begun, in
+    // graphs built per step: its first backward continues the kept period instead of starting from zero, and refuses
+    // (the context's refusal says why) if the bytes are not these parameters' gradient. forget: an adoption no
+    // backward took is dropped.
+    GGML_API size_t ggml_opt_period_size(ggml_opt_context_t opt_ctx);
+    GGML_API bool   ggml_opt_period_keep(ggml_opt_context_t opt_ctx, void * dst, size_t size, int32_t * index);
+    GGML_API bool   ggml_opt_period_adopt(ggml_opt_context_t opt_ctx, const void * src, size_t size, int32_t index);
+    GGML_API void   ggml_opt_period_forget(ggml_opt_context_t opt_ctx);
+
     // ====== Optimization Result ======
 
     GGML_API ggml_opt_result_t ggml_opt_result_init(void);
     GGML_API void ggml_opt_result_free(ggml_opt_result_t result);
     GGML_API void ggml_opt_result_reset(ggml_opt_result_t result);
+    // Continuum: a result's sums as bytes, kept and adopted with the period they belong to.
+    GGML_API size_t ggml_opt_result_size(ggml_opt_result_t result);
+    GGML_API bool   ggml_opt_result_keep(ggml_opt_result_t result, void * dst, size_t size);
+    GGML_API bool   ggml_opt_result_adopt(ggml_opt_result_t result, const void * src, size_t size);
 
     // get data from result, uncertainties are optional and can be ignored by passing NULL
     GGML_API void ggml_opt_result_ndata(   ggml_opt_result_t result, int64_t * ndata);                  // writes 1 value, number of datapoints
@@ -281,7 +297,7 @@ extern "C" {
     // head: logits = W x, with its adapters and scales; MUL_MAT, MUL, ADD and SCALE nodes): that
     // head is taken out of gf and computed for `rows` rows of hidden at a time, and the loss is
     // the mean over every row (GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_TARGETS only). Under recompute
-    // (checkpoint_prefix) only one slice's outputs and their gradient exist at a time, never the
+    // (checkpoint) only one slice's outputs and their gradient exist at a time, never the
     // [n_outputs x rows] tensor and its gradient. A head with any other node is not sliced.
     // Returns the number of slices (1: not sliced; accuracy is reported only then).
     GGML_API int ggml_opt_prepare_alloc_head(
@@ -334,6 +350,11 @@ extern "C" {
     // Why the last ggml_opt_alloc returned false, in words a caller can put in front of a person
     // ("" when it did not refuse): a node the device backend cannot run, or the memory gate.
     GGML_API const char * ggml_opt_refusal(ggml_opt_context_t opt_ctx);
+
+    // Whether the last evaluation's update left a value that is not finite and was put back: the parameters, moments
+    // and step count are bit for bit what they were, its gradients are dropped, and ggml_opt_refusal names the tensor.
+    // The evaluation's forward pass stands. Graphs built per step only (ggml_opt_prepare_alloc).
+    GGML_API bool ggml_opt_update_undone(ggml_opt_context_t opt_ctx);
 
     // Caps what a graph may add on each non-CPU device, over and above the device's own free
     // figure (0 = no cap). For callers that know physical memory better than the driver does: on

@@ -49,6 +49,7 @@ public:
     //
 
     const char * training_error(const llama_batch & batch, bool flash_attn) const override;
+    bool seq_rm_attention(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override; // Continuum (llama-memory-train.cpp)
 
     llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,
@@ -56,7 +57,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
-    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override;
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
     bool has_pending_update() const override { return mem_attn->has_pending_update() || mem_recr->has_pending_update(); }
@@ -93,21 +94,40 @@ public:
     llama_persona_move persona_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const override;
     llama_device_access persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const override;
     llama_device_access persona_load_access(const llama_persona_blocks & in) const override;
-    int32_t persona_empty_stream() const override { return mem_attn->persona_empty_stream(); }
+    llama_persona_move persona_empty_stream(const llama_persona_blocks & in, uint32_t & stream) const override {
+        return mem_attn->persona_empty_stream(in, stream);
+    }
     // her attention and recurrent storage in one run of memory (llama-persona-recurrent-storage.cpp)
-    size_t persona_storage_bytes() const override;
+    size_t persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) const override;
+    uint32_t persona_page_rows() const override;
+    uint32_t persona_pool_free_cells() const override { return mem_attn->persona_pool_free_cells(); }
+    bool persona_pool_set_rows(uint32_t rows) override { return mem_attn->persona_pool_set_rows(rows); }
+    uint32_t persona_pool_rows() const override { return mem_attn->persona_pool_rows(); }
+    bool persona_reserve_outgrown() override { return mem_attn->persona_reserve_outgrown(); }
+    bool persona_checkpoint_spans(std::vector<size_t> & bytes) const override { return mem_recr->persona_checkpoint_spans(bytes); }
+    bool persona_pooled() const override { return mem_attn->persona_pooled(); }
+    void lesson_listed(bool listed) override { mem_attn->lesson_listed(listed); }
+    // her recurrent state is one cell, needed at every step: it stays; only her attention rows are paged by range
+    llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) override { return mem_attn->persona_pool_save_below(seq_id, pos, out); }
+    llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) override { return mem_attn->persona_pool_load_from(seq_id, pos, in); }
+    llama_pos persona_pool_out_below(llama_seq_id seq_id) const override { return mem_attn->persona_pool_out_below(seq_id); }
     bool persona_storage_viewable() const override;
-    llama_persona_move persona_reserve_storage(llama_persona_blocks & blocks) const override;
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
     llama_persona_move persona_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,
                                           llama_persona_slot & slot) const override;
     void persona_copy_with(const llama_persona_copier * copier) override;
+    // Continuum: its attention reads a step through the step view, its recurrent part fences the cells a step moves
+    void persona_fences_with(llama_device_fences * fences) override { mem_attn->persona_fences_with(fences); mem_recr->persona_fences_with(fences); }
+    void graph_streams(const llama_ubatch & ubatch, std::vector<uint32_t> & out) const override { mem_attn->graph_streams(ubatch, out); }
+    llama_step_view_stats persona_step_view_stats() const override { return mem_attn->persona_step_view_stats(); }
     void persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) override;
     void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) override;
     llama_persona_move persona_check_checkpoint(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out) const override;
     void persona_commit_checkpoint(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out) override;
     llama_persona_move persona_check_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) const override;
     void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) override;
+    llama_persona_move persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const override; // llama-persona-share.cpp
+    void persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) override;
 
     uint32_t seq_stream(llama_seq_id seq_id) const override { return mem_attn->seq_stream(seq_id); }
     llama_memory_recurrent * get_mem_recr() const;
@@ -127,7 +147,10 @@ public:
     explicit llama_memory_hybrid_context(llama_memory_status status);
 
     // init full
-    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem, bool single_stream = false, uint32_t rows = 0);
+    explicit llama_memory_hybrid_context(llama_memory_hybrid * mem);
+
+    // Continuum: one sequence's planned step (init_full_single_stream)
+    llama_memory_hybrid_context(llama_memory_hybrid * mem, const llama_planned_step & step);
 
     // init update
     explicit llama_memory_hybrid_context(

@@ -5,6 +5,7 @@
 #include "llama-kv-cell-index.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bitset>
 #include <cassert>
@@ -73,6 +74,21 @@ struct llama_kv_rows_slice {
     llama_pos p_min = -1;
 };
 
+// Continuum fork (card 745d1ea3): where each cell sits in the kv_rows lists of one ubatch, the inverse of
+// get_seq_cells. The one translation from a cell to a row: whatever is written in row space reads it.
+struct llama_kv_row_map {
+    uint32_t n_rows   = 0; // 0: this ubatch does not attend by rows
+    uint32_t n_slices = 0;
+    uint32_t n_cells  = 0;
+    std::vector<int32_t> row;          // [n_slices*n_cells]: her row, -1 for a cell her slice's list does not hold
+    std::vector<int32_t> slice_of_seq; // the slice whose list holds the sequence's cells, -1 for one not in the ubatch
+
+    int32_t of(llama_seq_id seq, uint32_t cell) const {
+        const int32_t s = slice_of_seq[seq];
+        return s < 0 ? -1 : row[(size_t) s*n_cells + cell];
+    }
+};
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
@@ -95,34 +111,54 @@ public:
             seq_bits[s].swap(other.seq_bits[s]);
         }
         std::swap(stale, other.stale);
-        std::swap(lineage_id, other.lineage_id);
+        std::swap(lineage_of, other.lineage_of);
         checkpoints.swap(other.checkpoints);
     }
 
     // Checkpoint handles own their positions. The cells retain a weak receipt for each
     // live prefix. A cut revokes just the receipts whose prefix it changes.
+    // Continuum (card f3f7b030): receipts and lineage are per sequence. Positions are a sequence's own, so in a
+    // unified pool one mind's cut never revokes another's checkpoints, and her receipts and lineage travel with her
+    // cells when she pages out and in (a page is a transfer, never a reset).
     using checkpoint_position = std::shared_ptr<const llama_pos>;
-    uint64_t lineage() const { return lineage_id; }
+    uint64_t lineage(llama_seq_id seq_id) const { return lineage_of.at(seq_id); }
 
-    void note_cut(llama_pos first) {
-        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(), [first](const auto & weak) {
-            const auto mark = weak.lock();
-            return !mark || *mark >= first;
+    // a cut of `seq_id` (every sequence for a negative id) at or past `first`
+    void note_cut(llama_seq_id seq_id, llama_pos first) {
+        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(), [seq_id, first](const auto & r) {
+            const auto mark = r.mark.lock();
+            return !mark || ((seq_id < 0 || r.seq == seq_id) && *mark >= first);
         }), checkpoints.end());
     }
 
+    // `seq_id`'s receipts and lineage move to `into` as its sequence `as` (her page out of a pool, or back in), and
+    // `seq_id` here starts a new lineage with none: what she counted on went with her
+    void move_checkpoints(llama_seq_id seq_id, llama_kv_cells & into, llama_seq_id as) {
+        into.lineage_of.at(as) = lineage_of.at(seq_id);
+        into.checkpoints.erase(std::remove_if(into.checkpoints.begin(), into.checkpoints.end(),
+            [as](const auto & r) { return r.seq == as; }), into.checkpoints.end());
+        for (auto & r : checkpoints) {
+            if (r.seq == seq_id && !r.mark.expired()) {
+                into.checkpoints.push_back({ as, r.mark });
+            }
+        }
+        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(),
+            [seq_id](const auto & r) { return r.seq == seq_id; }), checkpoints.end());
+        lineage_of.at(seq_id) = next_lineage();
+    }
+
     void prepare_checkpoint() {
-        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(), [](const auto & weak) {
-            return weak.expired();
+        checkpoints.erase(std::remove_if(checkpoints.begin(), checkpoints.end(), [](const auto & r) {
+            return r.mark.expired();
         }), checkpoints.end());
         checkpoints.reserve(checkpoints.size() + 1);
     }
 
-    void mark_checkpoint(const checkpoint_position & mark) { checkpoints.emplace_back(mark); }
+    void mark_checkpoint(llama_seq_id seq_id, const checkpoint_position & mark) { checkpoints.push_back({ seq_id, mark }); }
 
-    bool holds_checkpoint(const checkpoint_position & mark) const {
-        return mark && std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto & weak) {
-            return weak.lock() == mark;
+    bool holds_checkpoint(llama_seq_id seq_id, const checkpoint_position & mark) const {
+        return mark && std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto & r) {
+            return r.seq == seq_id && r.mark.lock() == mark;
         });
     }
 
@@ -158,7 +194,9 @@ public:
     }
 
     void reset() {
-        lineage_id = next_lineage();
+        for (auto & l : lineage_of) {
+            l = next_lineage();
+        }
         checkpoints.clear();
         stale.reset();
         for (uint32_t i = 0; i < pos.size(); ++i) {
@@ -289,6 +327,80 @@ public:
         }
 
         return res;
+    }
+
+    // Continuum (card f3f7b030): sequence `seq_id`'s cells `idxs`, ordered by position, as a cell object of their own
+    // (rows [0, n), indexed, carrying only `seq_id`): a mind paging out of a unified pool. Allocates; a page-out's
+    // check calls it, so its commit never does.
+    llama_kv_cells gather(const std::vector<uint32_t> & idxs, llama_seq_id seq_id) const {
+        llama_kv_cells res;
+        res.resize(idxs.size());
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+            assert(shift[idx] == 0 && seq[idx].test(seq_id));
+            res.pos[j] = pos[idx];
+            res.ext[j] = ext[idx];
+            res.seq[j].set(seq_id);
+            res.used.insert(j);
+            res.seq_pos_add(j);
+        }
+        res.settle_all();
+        return res;
+    }
+
+    // Continuum (card f3f7b030, tiles): `head`'s rows, then sequence `seq_id`'s cells `idxs` here after them: a mind's
+    // older rows leaving a pool behind those already out. Allocates.
+    llama_kv_cells gather_after(const llama_kv_cells & head, uint32_t n_head, const std::vector<uint32_t> & idxs, llama_seq_id seq_id) const {
+        llama_kv_cells res;
+        res.resize(n_head + idxs.size());
+        for (uint32_t j = 0; j < n_head; ++j) {
+            res.pos[j] = head.pos[j];
+            res.ext[j] = head.ext[j];
+            res.seq[j].set(seq_id);
+            res.used.insert(j);
+            res.seq_pos_add(j);
+        }
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+            assert(shift[idx] == 0 && seq[idx].test(seq_id));
+            res.pos[n_head + j] = pos[idx];
+            res.ext[n_head + j] = ext[idx];
+            res.seq[n_head + j].set(seq_id);
+            res.used.insert(n_head + j);
+            res.seq_pos_add(n_head + j);
+        }
+        res.settle_all();
+        return res;
+    }
+
+    // Continuum (tiles): rows [first, first + idxs.size()) of `from` into the empty cells `idxs` here, as `seq_id`
+    void scatter_rows(const std::vector<uint32_t> & idxs, const llama_kv_cells & from, uint32_t first, llama_seq_id seq_id) {
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+            assert(pos[idx] == -1 && from.shift[first + j] == 0);
+            pos[idx] = from.pos[first + j];
+            ext[idx] = from.ext[first + j];
+            seq[idx].reset();
+            seq[idx].set(seq_id);
+            used.insert(idx);
+            seq_pos_add(idx);
+        }
+    }
+
+    // Continuum (card f3f7b030): `from`'s rows [0, n) into the empty cells `idxs` here, as sequence `seq_id`: a mind
+    // paging into a unified pool, her positions and tokens as they were
+    void scatter(const std::vector<uint32_t> & idxs, const llama_kv_cells & from, llama_seq_id seq_id) {
+        assert(idxs.size() == from.pos.size());
+        for (uint32_t j = 0; j < idxs.size(); ++j) {
+            const auto idx = idxs[j];
+            assert(pos[idx] == -1 && from.shift[j] == 0);
+            pos[idx] = from.pos[j];
+            ext[idx] = from.ext[j];
+            seq[idx].reset();
+            seq[idx].set(seq_id);
+            used.insert(idx);
+            seq_pos_add(idx);
+        }
     }
 
     // set the state of cells [i, i + other.pos.size()) (used for save/restore the state of the cells)
@@ -554,6 +666,10 @@ public:
         }
         seq_pos[to].swap(seq_pos[from]);
         seq_bits[to].swap(seq_bits[from]);
+        std::swap(lineage_of.at(to), lineage_of.at(from));
+        for (auto & r : checkpoints) {
+            r.seq = r.seq == from ? to : (r.seq == to ? from : r.seq);
+        }
         const bool was_stale = stale.test(from);
         stale.set(from, stale.test(to));
         stale.set(to, was_stale);
@@ -603,6 +719,11 @@ public:
             int32_t * dst = data + s*n_per_seq;
             int32_t * end = dst + n_per_seq;
 
+            if (rows_by_position(slices[s], dst, end)) { // Continuum: one sequence's slice, in her position order
+                std::fill(dst, end, -1);
+                continue;
+            }
+
             for (uint32_t w = 0; w < n_words; ++w) {
                 uint64_t word = 0;
                 for (const llama_seq_id seq_id : slices[s].seq_ids) {
@@ -623,6 +744,23 @@ public:
 
             std::fill(dst, end, -1);
         }
+    }
+
+    // Continuum (card f3f7b030): a slice of one sequence lists her cells in her position order (her index is sorted by
+    // (position, cell)), never in cell order. In a unified pool her newest cell can land below her older ones once
+    // another mind frees lower cells, and attention then summed her keys in another order (8.9e-08 apart, the same
+    // token). The mask reads the same list, so the order changes nothing else. A slice coupling several sequences keeps
+    // the cell-order walk.
+    bool rows_by_position(const llama_kv_rows_slice & slice, int32_t *& dst, const int32_t * end) const {
+        if (slice.seq_ids.size() != 1) {
+            return false;
+        }
+        const auto & sp = seq_pos_get(slice.seq_ids[0]);
+        for (auto it = sp.lower_bound({ slice.p_min, 0 }); it != sp.end(); ++it) {
+            GGML_ASSERT(dst < end);
+            *dst++ = (int32_t) it->second;
+        }
+        return true;
     }
 
     // the minimum position of sequence seq_id currently present in any of the cells
@@ -752,8 +890,19 @@ private:
         static std::atomic<uint64_t> next { 1 };
         return next.fetch_add(1, std::memory_order_relaxed);
     }
-    uint64_t  lineage_id = next_lineage();
-    std::vector<std::weak_ptr<const llama_pos>> checkpoints;
+    static std::array<uint64_t, LLAMA_MAX_SEQ> fresh_lineages() {
+        std::array<uint64_t, LLAMA_MAX_SEQ> out;
+        for (auto & l : out) {
+            l = next_lineage();
+        }
+        return out;
+    }
+    struct checkpoint_receipt {
+        llama_seq_id                     seq;
+        std::weak_ptr<const llama_pos>   mark;
+    };
+    std::array<uint64_t, LLAMA_MAX_SEQ> lineage_of = fresh_lineages();
+    std::vector<checkpoint_receipt>     checkpoints;
 
     bool has_shift = false;
 

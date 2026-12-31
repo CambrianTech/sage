@@ -55,6 +55,9 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
+    // Continuum fork: the one-stream full context the learning measure and planner reserve on, with the indexer's
+    // context beside the attention's, as every qwen4exp graph reads it (llama-memory-hybrid-idx.cpp)
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
@@ -73,8 +76,39 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    // Continuum fork: a persona move carries her attention, her recurrent state and her indexer keys, and regroups her
+    // pools from her cells after it (llama-persona-hybrid-idx.cpp)
+    llama_persona_move persona_prepare(llama_persona_blocks & blocks) const override;
+    llama_persona_move persona_check_save(llama_seq_id seq_id, llama_persona_blocks & out) const override;
+    llama_persona_move persona_check_load(llama_seq_id seq_id, uint32_t stream, const llama_persona_blocks & in,
+                                          llama_persona_slot & slot) const override;
+    llama_device_access persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const override;
+    llama_device_access persona_load_access(const llama_persona_blocks & in) const override;
+    void persona_copy_with(const llama_persona_copier * copier) override;
+    // Continuum: its indexer is stepped at its attention's slots, so the two view a step together or neither does
+    // (llama-persona-hybrid-idx.cpp)
+    void persona_fences_with(llama_device_fences * fences) override;
+    // a sequence whose stale pools the next graph re-pools, which its ubatch need not hold (kpool_build_state)
+    void persona_fence_repooled(llama_seq_id seq_id) const;
+    void persona_commit_save(llama_seq_id seq_id, llama_persona_blocks & out) override;
+    void persona_commit_load(llama_seq_id seq_id, llama_persona_slot & slot, llama_persona_blocks & in) override;
+    void persona_commit_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) override;
+    llama_persona_move persona_check_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const override; // llama-persona-share.cpp: refused, her indexer keys are not shared yet
+    void persona_commit_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) override; // llama-persona-share.cpp
+    // her indexer keys follow her attention and recurrent storage in her one run of memory, in a pool or on a stream
+    // of her own (where both caches page): llama-persona-hybrid-idx.cpp
+    size_t persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) const override;
+    storage_extents persona_extents(std::optional<llama_persona_view::plane_pitch> pitch) const override;
+    bool persona_pool_set_rows(uint32_t rows) override;
+    bool persona_reserve_outgrown() override;
+    llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out) override;
+    llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in) override;
+    bool persona_storage_viewable() const override;
+    llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
+
     // Continuum: what this memory refuses to carry in a training batch (llama-memory-train.cpp)
     const char * training_error(const llama_batch & batch, bool flash_attn) const override;
+    bool seq_rm_attention(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override;
 
     //
     // llama_memory_hybrid_idx specific API
@@ -84,6 +118,11 @@ public:
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
+    // the most pools the indexer cache can hold at once, over every sequence (llama-persona-hybrid-idx.cpp)
+    uint32_t kpool_count_max() const;
+    // Continuum: the pools a planned graph scores, and those it writes (llama-persona-hybrid-idx.cpp)
+    struct kpool_plan { uint32_t pools; uint32_t written; };
+    kpool_plan kpool_planned(const llama_planned_step & step, uint32_t held) const;
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
@@ -129,8 +168,16 @@ private:
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
 
+    // Continuum fork (llama-persona-hybrid-idx.cpp): a mind's pool layout and its pending stale position leave a slot
+    // with her and come back with her. give() restores them only where her cells are the slot's cells exactly.
+    void persona_layout_take(llama_seq_id seq_id, llama_persona_idx_layout & out);
+    bool persona_layout_give(llama_seq_id seq_id, llama_persona_idx_layout & in);
+    void persona_layout_share(llama_seq_id donor, llama_seq_id her, llama_pos head_end);
+
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
+
+    llama_device_fences * persona_fences = nullptr; // Continuum: the context's owner of waiting on the device
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
 };
@@ -142,6 +189,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // Continuum fork: every cell's pooled key in place [n_embd, 1, n_cells], for an indexer that reads rows of it
+        ggml_tensor * pooled_rows() const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -160,6 +209,9 @@ public:
 
     // used to create a full-cache context
     explicit llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem);
+
+    // used to create a one-stream full-cache context of `rows` cells (Continuum fork: the learning measure and planner)
+    llama_memory_hybrid_idx_context(llama_memory_hybrid_idx * mem, const llama_planned_step & step);
 
     // used to create an update context
     llama_memory_hybrid_idx_context(
@@ -201,9 +253,13 @@ public:
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         bool by_rows = false) const; // Continuum fork (card 745d1ea3): pool_idxs and tail_idxs as her kv_rows
 
 private:
+    // a full-cache context's k-pool state: every pool the cache can hold is new, so the graph reserves the worst case
+    void kpool_reserve(const llama_planned_step & step);
+
     llama_memory_hybrid_idx * mem = nullptr;
 
     // streams per ubatch, read from the slot infos before ctx_idx takes them
@@ -219,6 +275,9 @@ private:
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
+
+    // Continuum: the cells this ubatch's padded pools write, its own (llama-memory-hybrid-idx.cpp)
+    void kpool_pad_cells(const llama_ubatch & ubatch, uint32_t n_pads, std::vector<int64_t> & pads) const;
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;

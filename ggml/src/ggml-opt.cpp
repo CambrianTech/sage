@@ -38,8 +38,8 @@ struct ggml_opt_dataset {
 struct ggml_opt_context {
     // why the last ggml_opt_alloc refused ("" when it did not)
     std::string                refusal;
-    // forward nodes named with this prefix are kept; the rest are recomputed (empty = keep all)
-    std::string                checkpoint_prefix;
+    // the forward nodes this says yes to are kept; the rest are recomputed (null = keep all)
+    bool                     (*checkpoint)(const ggml_tensor *) = nullptr;
     ggml_backend_sched_t       backend_sched        = nullptr;
     ggml_cgraph              * allocated_graph      = nullptr;
     ggml_cgraph              * allocated_graph_copy = nullptr;
@@ -92,6 +92,8 @@ struct ggml_opt_context {
     std::unordered_map<const struct ggml_tensor *, struct ggml_tensor *> param_v;
     std::unordered_set<const struct ggml_tensor *> checkpoint_parameters;
     struct ggml_tensor * loss_grad_acc = nullptr;
+    // a restored block whose saved bytes had lost dL/dL: its steps since then moved nothing (ggml_opt_seed_restored_loss)
+    bool restored_seed_lost = false;
     bool accumulators_created          = false;
 
     // ggml_opt_set_next_step: a caller-driven period, for the next graph only
@@ -100,7 +102,14 @@ struct ggml_opt_context {
     float                next_loss_scale = 1.0f;
     struct ggml_tensor * next_extra_loss = nullptr;
     bool                 period_fresh    = true; // the next backward starts a period (zeroed gradients)
+    // Continuum: a kept period's gradient, adopted where the next period would start from zero (ggml_opt_period_adopt)
+    std::vector<uint8_t> period_kept;
+    int32_t              period_kept_index = 0;
     bool                 checkpoint_ready = false;
+    // Continuum: an optimizer update has completed (or a learned state was restored) and nothing since has changed
+    // the parameters or the optimizer's moments. Gradient-only graphs and a gradient reset leave it standing: they
+    // touch only gradients, so the state at the last update is still the state.
+    bool                 checkpoint_committed = false;
     bool                 evaluation_attempted = false;
     bool                 restore_pending = false;
     bool                 restore_preparation_failed = false;
@@ -116,6 +125,9 @@ struct ggml_opt_context {
     struct ggml_tensor * label_weights      = nullptr;
     // ggml_opt_prepare_alloc_head: the outputs' row slices, in row order (empty: one outputs)
     std::vector<struct ggml_tensor *> output_slices;
+    // Continuum: every parameter and moment as it stood before the running update, held only while it runs
+    std::vector<std::pair<struct ggml_tensor *, std::vector<float>>> before_update;
+    bool update_undone = false; // the last evaluation's update was not finite and was put back; its forward stands
 
     int64_t iter               = 1;
     int32_t opt_period         = 1;
@@ -317,7 +329,7 @@ struct ggml_opt_params ggml_opt_default_params(
         /*get_opt_pars    =*/ ggml_opt_get_default_optimizer_params,
         /*get_opt_pars_ud =*/ nullptr,
         /*optimizer       =*/ GGML_OPT_OPTIMIZER_TYPE_ADAMW,
-        /*checkpoint_prefix =*/ nullptr,
+        /*checkpoint      =*/ nullptr,
     };
 }
 
@@ -395,12 +407,11 @@ static ggml_tensor * ggml_opt_recompute_node(
     return clone;
 }
 
-static void ggml_opt_checkpoint(ggml_context * ctx, ggml_cgraph * g, int n_fwd, const char * prefix) {
+static void ggml_opt_checkpoint(ggml_context * ctx, ggml_cgraph * g, int n_fwd, bool (*checkpoint)(const ggml_tensor *)) {
     std::unordered_set<ggml_tensor *> forward;
     std::unordered_set<ggml_tensor *> keep;
     // roots of the buffers the forward pass writes in place, each with its last write's position
     std::unordered_map<ggml_tensor *, int> mutated;
-    const size_t plen = strlen(prefix);
     for (int i = 0; i < n_fwd; ++i) {
         ggml_tensor * node = g->nodes[i];
         forward.insert(node);
@@ -430,14 +441,19 @@ static void ggml_opt_checkpoint(ggml_context * ctx, ggml_cgraph * g, int n_fwd, 
         for (int k = 0; k < GGML_MAX_SRC && !reads_mutated; ++k) {
             reads_mutated = node->src[k] != nullptr && written_after(node->src[k], i);
         }
-        if (strncmp(ggml_get_name(node), prefix, plen) == 0 || (node->flags & GGML_TENSOR_FLAG_LOSS) ||
+        // A selection (the experts a router chose, an indexer's top keys) is a decision the forward made, not a value:
+        // recomputed, it is re-decided on activations that differ in the last bits, and the backward differentiates a
+        // network the forward never ran (Qwen4-35B-A3B on the M5, 2026-12-22: the fused forward and the unfused recompute
+        // chose different experts in 2.5-2.9% of rows, and the exact walk's step fell to cosine 0.9342). Kept, its readers
+        // in the forward and the backward read the same choice. What is kept is the root, every candidate's id per row
+        // (an argsort is ne[0] wide; the top-k is a view of it), so its cost grows with the axis ranked: measured on the
+        // 35B's router (256 candidates) as 2507.2 MiB for the chunk graph against 2507.9 MiB re-deciding it.
+        const bool selection = node->op == GGML_OP_ARGSORT || node->op == GGML_OP_TOP_K || node->op == GGML_OP_ARGMAX;
+        if (selection || checkpoint(node) || (node->flags & GGML_TENSOR_FLAG_LOSS) ||
                 (node->flags & GGML_TENSOR_FLAG_OUTPUT) || reads_mutated ||
                 (node->view_src != nullptr && written_after(node, i))) {
             keep.insert(node);
         }
-    }
-    if (keep.empty()) {
-        return; // no checkpoint named: nothing to rewrite
     }
     std::unordered_map<ggml_tensor *, ggml_tensor *> clones;
     std::vector<ggml_tensor *> backward(g->nodes + n_fwd, g->nodes + g->n_nodes);
@@ -584,6 +600,27 @@ static uint64_t ggml_opt_layout_mix(uint64_t hash, const ggml_tensor * t) {
     return hash;
 }
 
+// dL/dL of a restored block. Every backward pass starts from this tensor; a fresh block gets it from
+// ggml_graph_reset, a restored one is not reset (that would zero her moments and gradients), so it must hold 1 in the
+// bytes it was saved with. A block kept as an APFS clone did not: a clone carries nothing Metal wrote through the
+// block's mapping (the M5, 2026-12-18: five of seven minds restored a seed of 0.0), and every step after that was a
+// zero-gradient step that still counted. Only this one tensor is written; moments, gradients and iter are kept.
+static void ggml_opt_seed_restored_loss(ggml_opt_context_t opt_ctx) {
+    ggml_tensor * seed = opt_ctx->loss_grad_acc;
+    if (seed == nullptr || seed->buffer == nullptr) {
+        return; // no loss accumulator in this block: nothing a backward pass starts from here
+    }
+    const std::vector<float> one(ggml_nelements(seed), 1.0f);
+    std::vector<float> was(one.size());
+    ggml_backend_tensor_get(seed, was.data(), 0, ggml_nbytes(seed));
+    if (was == one) {
+        return;
+    }
+    opt_ctx->restored_seed_lost = true;
+    GGML_LOG_WARN("%s: the restored block's loss seed was %g, not 1: its steps since it was saved moved nothing; seeded\n", __func__, (double) was[0]);
+    ggml_backend_tensor_set(seed, one.data(), 0, ggml_nbytes(seed));
+}
+
 static bool ggml_opt_alloc_static(ggml_opt_context_t opt_ctx, ggml_cgraph * reset) {
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ggml_backend_sched_get_backend(opt_ctx->backend_sched, 0));
     // where the trained parameters live: a step updates m and v in place beside them, and a step the scheduler ran on
@@ -635,6 +672,7 @@ static bool ggml_opt_alloc_static(ggml_opt_context_t opt_ctx, ggml_cgraph * rese
         ggml_backend_buft_name(buft), block.restored ? "restored" : "fresh");
     if (block.restored) {
         opt_ctx->iter = *block.steps + 1; // iter counts from 1 (ggml_opt_committed_steps)
+        ggml_opt_seed_restored_loss(opt_ctx);
     } else {
         ggml_graph_reset(reset);
         *block.steps = 0;
@@ -847,6 +885,11 @@ static bool ggml_opt_build(ggml_opt_context_t opt_ctx, bool allocate = true) {
             return false;
         }
     }
+    if (opt_ctx->checkpoint && std::none_of(opt_ctx->gf->nodes, opt_ctx->gf->nodes + opt_ctx->gf->n_nodes, opt_ctx->checkpoint)) {
+        opt_ctx->refusal = "the training graph is to be recomputed from its layers' outputs and names none: every layer would be held at once";
+        GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
+        return false;
+    }
 
     if (!opt_ctx->accumulators_created) {
         GGML_ASSERT(opt_ctx->build_type_alloc >= GGML_OPT_BUILD_TYPE_GRAD);
@@ -922,8 +965,8 @@ static bool ggml_opt_build(ggml_opt_context_t opt_ctx, bool allocate = true) {
             }
         }
     }
-    if (!opt_ctx->checkpoint_prefix.empty()) {
-        ggml_opt_checkpoint(opt_ctx->ctx_compute, opt_ctx->gb_grad, opt_ctx->gf->n_nodes, opt_ctx->checkpoint_prefix.c_str());
+    if (opt_ctx->checkpoint) {
+        ggml_opt_checkpoint(opt_ctx->ctx_compute, opt_ctx->gb_grad, opt_ctx->gf->n_nodes, opt_ctx->checkpoint);
     }
 
     if (opt_ctx->buf_static) {
@@ -1008,7 +1051,7 @@ ggml_opt_context_t ggml_opt_init(struct ggml_opt_params params) {
     result->get_opt_pars     = params.get_opt_pars;
     result->get_opt_pars_ud  = params.get_opt_pars_ud;
     result->optimizer        = params.optimizer;
-    result->checkpoint_prefix = params.checkpoint_prefix ? params.checkpoint_prefix : "";
+    result->checkpoint        = params.checkpoint;
 
     GGML_ASSERT(result->opt_period >= 1);
 
@@ -1098,7 +1141,11 @@ int64_t ggml_opt_committed_steps(ggml_opt_context_t opt_ctx) {
 
 void ggml_opt_visit_owned_buffers(ggml_opt_context_t opt_ctx, ggml_opt_buffer_callback callback, void * user_data) {
     if (!opt_ctx || !callback) { return; }
-    if (opt_ctx->buf_static) { callback(opt_ctx->buf_static, "optimizer_static", user_data); }
+    // Continuum: static state in the caller's block (ggml_opt_set_static_storage) is the caller's memory, counted by
+    // whoever owns the block and never asked of the static allocation callback: reported here as owned, the caller's
+    // accounting read it as bytes nobody admitted and refused every later lesson on the context (the M5, 12 times in
+    // 2026-12-10/11, one reply lesson learned in two days)
+    if (opt_ctx->buf_static && !opt_ctx->static_storage) { callback(opt_ctx->buf_static, "optimizer_static", user_data); }
     if (opt_ctx->buf_cpu && opt_ctx->buf_cpu != opt_ctx->buf_static) {
         callback(opt_ctx->buf_cpu, "optimizer_host", user_data);
     }
@@ -1106,21 +1153,185 @@ void ggml_opt_visit_owned_buffers(ggml_opt_context_t opt_ctx, ggml_opt_buffer_ca
 
 void ggml_opt_reset(ggml_opt_context_t opt_ctx, bool optimizer) {
     GGML_ASSERT(!opt_ctx->allocation_pending && !ggml_backend_sched_graph_pending(opt_ctx->backend_sched));
-    opt_ctx->checkpoint_ready = false;
+    // Continuum: clearing accumulated gradients returns her to her last completed update, which is still savable.
+    // (The 5090, 2026-12-10 22:48Z: two seats refused shadow_state_write after one learned step each, then a tiled
+    // reply was revoked: its gradient-only graphs and this reset had each cleared the flag, so a committed step
+    // could not be saved.) An optimizer reset is no learned state.
+    opt_ctx->checkpoint_committed = opt_ctx->checkpoint_committed && !optimizer;
+    opt_ctx->checkpoint_ready = opt_ctx->checkpoint_committed && opt_ctx->checkpoint_trusted;
+    // a graph nothing allocated has no gradients to clear, and no memory to clear them in
+    const bool allocated = opt_ctx->allocated_graph != nullptr;
     if (optimizer) {
-        ggml_graph_reset(opt_ctx->gb_opt);
+        if (allocated) { ggml_graph_reset(opt_ctx->gb_opt); }
+        // her moments belong to her parameters (param_m, param_v), never to a step's graph: with no graph allocated
+        // (a refused step) the count below returned to 1 over moments left standing, so the next update corrected
+        // the bias of old moments as if they were new
+        for (auto * moments : { &opt_ctx->param_m, &opt_ctx->param_v }) {
+            for (auto & entry : *moments) {
+                if (entry.second->buffer != nullptr || entry.second->data != nullptr) { ggml_set_zero(entry.second); }
+            }
+        }
         opt_ctx->iter = 1;
         if (opt_ctx->static_steps) { *opt_ctx->static_steps = 0; }
-    } else {
+    } else if (allocated) {
         ggml_graph_reset(opt_ctx->gb_grad);
     }
     // Dynamic graphs do not own the persistent accumulator map. A revoked partial
     // manual period must not flow into the next reply; preserve Adam moments unless
     // optimizer reset was explicitly requested above.
-    for (auto & entry : opt_ctx->param_grad_acc) { ggml_set_zero(entry.second); }
+    // (an accumulator the first step has not allocated holds nothing yet)
+    for (auto & entry : opt_ctx->param_grad_acc) {
+        if (entry.second->buffer != nullptr || entry.second->data != nullptr) { ggml_set_zero(entry.second); }
+    }
     opt_ctx->period_fresh = true;
     opt_ctx->opt_i = 0;
+    opt_ctx->period_kept.clear(); // Continuum: a kept period no backward adopted is abandoned with the one reset here
 
+}
+
+// Continuum (IN-PROCESS-LEARNING.md, "Across a stop"): a manual period's accumulated parameter gradient as bytes its
+// owner keeps over a stop: every accumulator whole, in parameter-name order (a pointer is local to a graph and a
+// process). Kept at a boundary between two graphs of the period; adopted by a fresh optimizer over the same
+// parameters, where its next period would otherwise start from zero.
+static bool opt_period_accs(ggml_opt_context_t ctx, std::vector<ggml_tensor *> & accs, size_t & bytes) {
+    std::map<std::string, ggml_tensor *> by_name;
+    for (const auto & [param, acc] : ctx->param_grad_acc) {
+        if (param->name[0] == '\0' || !by_name.emplace(param->name, acc).second) {
+            return false;
+        }
+        if (acc->buffer == nullptr && acc->data == nullptr) {
+            return false; // an accumulator the first step has not allocated holds nothing yet
+        }
+    }
+    bytes = 0;
+    for (const auto & entry : by_name) {
+        accs.push_back(entry.second);
+        bytes += ggml_nbytes(entry.second);
+    }
+    return !accs.empty();
+}
+
+size_t ggml_opt_period_size(ggml_opt_context_t ctx) {
+    std::vector<ggml_tensor *> accs;
+    size_t bytes = 0;
+    if (ctx->period_fresh || ctx->allocation_pending || !opt_period_accs(ctx, accs, bytes)) {
+        return 0; // no period is open: nothing accumulated since the last update
+    }
+    return bytes;
+}
+
+bool ggml_opt_period_keep(ggml_opt_context_t ctx, void * dst, size_t size, int32_t * index) {
+    std::vector<ggml_tensor *> accs;
+    size_t bytes = 0;
+    if (ctx->period_fresh || ctx->allocation_pending || !opt_period_accs(ctx, accs, bytes) || bytes != size) {
+        return false;
+    }
+    auto * at = static_cast<uint8_t *>(dst);
+    for (ggml_tensor * acc : accs) {
+        ggml_backend_tensor_get(acc, at, 0, ggml_nbytes(acc));
+        at += ggml_nbytes(acc);
+    }
+    *index = ctx->opt_i;
+    return true;
+}
+
+bool ggml_opt_period_adopt(ggml_opt_context_t ctx, const void * src, size_t size, int32_t index) {
+    // only a period not yet begun continues a kept one, and only in graphs built per step: theirs is the one place a
+    // period's accumulators are cleared (ggml_opt_alloc), which is where the kept gradient lands instead
+    if (!ctx->period_fresh || ctx->opt_i != 0 || ctx->static_graphs || ctx->allocation_pending || size == 0 || index < 0
+            || !ctx->period_kept.empty()) {
+        return false;
+    }
+    const auto * from = static_cast<const uint8_t *>(src);
+    ctx->period_kept.assign(from, from + size);
+    ctx->period_kept_index = index;
+    return true;
+}
+
+void ggml_opt_period_forget(ggml_opt_context_t ctx) {
+    ctx->period_kept.clear();
+    ctx->period_kept.shrink_to_fit();
+}
+
+// The kept gradient into the accumulators the first backward just built. false, with the refusal said: it is not
+// these parameters' gradient, and a period never continues on a gradient of another shape.
+static bool opt_period_resume(ggml_opt_context_t ctx) {
+    std::vector<ggml_tensor *> accs;
+    size_t bytes = 0;
+    if (!opt_period_accs(ctx, accs, bytes) || bytes != ctx->period_kept.size()) {
+        ctx->refusal = "the kept period's gradient (" + std::to_string(ctx->period_kept.size())
+            + " bytes) is not these parameters' (" + std::to_string(bytes) + " bytes): the period was not resumed";
+        GGML_LOG_ERROR("%s: %s\n", __func__, ctx->refusal.c_str());
+        return false;
+    }
+    const uint8_t * at = ctx->period_kept.data();
+    for (ggml_tensor * acc : accs) {
+        ggml_backend_tensor_set(acc, at, 0, ggml_nbytes(acc));
+        at += ggml_nbytes(acc);
+    }
+    ctx->opt_i = ctx->period_kept_index;
+    ggml_opt_period_forget(ctx);
+    return true;
+}
+
+// A result's sums as bytes, for the period kept with them: counts, then each array.
+size_t ggml_opt_result_size(ggml_opt_result_t result) {
+    if (result == nullptr) {
+        return 0; // a reply that asked for no sums keeps none
+    }
+    return 5*sizeof(int64_t) + result->loss.size()*sizeof(float) + result->ndata_batch.size()*sizeof(int64_t)
+        + result->pred.size()*sizeof(int32_t);
+}
+
+bool ggml_opt_result_keep(ggml_opt_result_t result, void * dst, size_t size) {
+    if (size != ggml_opt_result_size(result)) {
+        return false;
+    }
+    if (result == nullptr) {
+        return true;
+    }
+    const int64_t head[5] = { result->ndata, result->ncorrect, (int64_t) result->loss.size(),
+        (int64_t) result->ndata_batch.size(), (int64_t) result->pred.size() };
+    auto * at = static_cast<uint8_t *>(dst);
+    const auto put = [&at](const void * from, size_t n) { if (n > 0) { memcpy(at, from, n); at += n; } };
+    put(head, sizeof(head));
+    put(result->loss.data(), result->loss.size()*sizeof(float));
+    put(result->ndata_batch.data(), result->ndata_batch.size()*sizeof(int64_t));
+    put(result->pred.data(), result->pred.size()*sizeof(int32_t));
+    return true;
+}
+
+bool ggml_opt_result_adopt(ggml_opt_result_t result, const void * src, size_t size) {
+    if (result == nullptr) {
+        return size == 0; // sums kept for a reply that now asks for none are another reply's
+    }
+    int64_t head[5];
+    if (size < sizeof(head)) {
+        return false;
+    }
+    const auto * at = static_cast<const uint8_t *>(src);
+    memcpy(head, at, sizeof(head));
+    at += sizeof(head);
+    if (head[2] < 0 || head[3] < 0 || head[4] < 0) {
+        return false;
+    }
+    const size_t loss = (size_t) head[2], batches = (size_t) head[3], pred = (size_t) head[4];
+    const size_t rest = size - sizeof(head);
+    // each count bounded by what is left, so no sum of them wraps
+    if (loss > rest/sizeof(float) || batches > rest/sizeof(int64_t) || pred > rest/sizeof(int32_t)
+            || loss*sizeof(float) + batches*sizeof(int64_t) + pred*sizeof(int32_t) != rest) {
+        return false;
+    }
+    result->ndata = head[0];
+    result->ncorrect = head[1];
+    result->loss.resize(loss);
+    result->ndata_batch.resize(batches);
+    result->pred.resize(pred);
+    const auto take = [&at](void * into, size_t n) { if (n > 0) { memcpy(into, at, n); at += n; } };
+    take(result->loss.data(), loss*sizeof(float));
+    take(result->ndata_batch.data(), batches*sizeof(int64_t));
+    take(result->pred.data(), pred*sizeof(int32_t));
+    return true;
 }
 
 // Stable names describe parameter identity; pointer addresses are local to a graph.
@@ -1374,6 +1585,7 @@ bool ggml_opt_state_apply(ggml_opt_context_t ctx, ggml_opt_state * state) {
     ctx->period_fresh = true;
     ctx->checkpoint_trusted = true;
     ctx->checkpoint_ready = !state->initial;
+    ctx->checkpoint_committed = !state->initial;
     ctx->restore_pending = false;
     return true;
 }
@@ -1713,6 +1925,52 @@ static void opt_disarm_evaluation(ggml_opt_context_t opt_ctx) {
 
 }
 
+// Where a step's graph puts its memory: its `top` largest tensors, nodes and the leaves it allocates (inputs, not views
+// or weights). Said for every refused graph (a refusal that names only a total cannot be fixed: the M5, 2026-12-10,
+// "needs 14111.7 MiB more" three times and no line saying which tensors), and for an allocated one on GGML_OPT_TOP=N.
+static void opt_log_largest(ggml_opt_context_t opt_ctx, size_t top) {
+    const ggml_cgraph * g = opt_ctx->allocated_graph_copy;
+    std::vector<std::pair<size_t, const ggml_tensor *>> rows;
+    for (int i = 0; i < g->n_nodes; ++i) {
+        if (g->nodes[i]->view_src == nullptr) {
+            rows.emplace_back(ggml_nbytes(g->nodes[i]), g->nodes[i]);
+        }
+    }
+    for (int i = 0; i < g->n_leafs; ++i) {
+        const ggml_tensor * l = g->leafs[i];
+        if (l->view_src == nullptr && (l->flags & GGML_TENSOR_FLAG_INPUT)) {
+            rows.emplace_back(ggml_nbytes(l), l);
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto & x, const auto & y) { return x.first > y.first; });
+    size_t sum = 0;
+    for (const auto & r : rows) {
+        sum += r.first;
+    }
+    GGML_LOG_ERROR("%s: graph of %d nodes, %d leafs: its tensors sum to %.1f MiB, the peak so far %.1f MiB\n", __func__,
+        g->n_nodes, g->n_leafs, sum/1048576.0, opt_ctx->peak_graph_bytes/1048576.0);
+    const size_t n = std::min(rows.size(), top);
+    for (size_t i = 0; i < n; ++i) {
+        const ggml_tensor * t = rows[i].second;
+        GGML_LOG_ERROR("%s: top %2zu: %8.1f MiB %-12s %-6s [%lld,%lld,%lld,%lld] %s <- %s %s [%lld,%lld] | %s %s [%lld,%lld]\n", __func__, i,
+            rows[i].first/1048576.0, ggml_op_desc(t), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1],
+            (long long) t->ne[2], (long long) t->ne[3], t->name,
+            t->src[0] ? ggml_op_desc(t->src[0]) : "-", t->src[0] ? t->src[0]->name : "", t->src[0] ? (long long) t->src[0]->ne[0] : 0LL,
+            t->src[0] ? (long long) t->src[0]->ne[1] : 0LL,
+            t->src[1] ? ggml_op_desc(t->src[1]) : "-", t->src[1] ? t->src[1]->name : "", t->src[1] ? (long long) t->src[1]->ne[0] : 0LL,
+            t->src[1] ? (long long) t->src[1]->ne[1] : 0LL);
+    }
+}
+
+// Continuum: a refused step holds no graph. The scheduler was reset before the refusal, so the step's graphs have no
+// memory behind their tensors; kept, the next gradient reset (a cancelled lesson) wrote zeros through them.
+// (The M5, 2026-12-10 20:13Z, 21:22Z, 22:19Z: a lesson's 14.1 GiB graph was refused, the decode failed, the lesson
+// was cancelled, and ggml_opt_reset -> ggml_graph_reset took the serving core down with SIGSEGV each time.)
+static void opt_refused_unallocated(ggml_opt_context_t opt_ctx) {
+    opt_disarm_evaluation(opt_ctx);
+    opt_ctx->allocated_graph = nullptr; // static graphs stay built, and stay unallocated
+}
+
 void ggml_opt_eval_quarantine(ggml_opt_context_t opt_ctx) {
     ggml_backend_sched_graph_discard(opt_ctx->backend_sched);
     opt_ctx->checkpoint_trusted = false;
@@ -1777,6 +2035,10 @@ bool ggml_opt_measure_alloc(ggml_opt_context_t opt_ctx, bool backward,
     if (*host_bytes) { add(opt_ctx->ctx_cpu, cpu); }
     ggml_cgraph * graph = opt_ctx->build_type == GGML_OPT_BUILD_TYPE_OPT ? opt_ctx->gb_opt :
         opt_ctx->build_type == GGML_OPT_BUILD_TYPE_GRAD ? opt_ctx->gb_grad : opt_ctx->gf;
+    if (const ggml_tensor * unsupported = ggml_backend_sched_unsupported_node(sched, graph)) { // Continuum: refused, never the split's assert
+        opt_ctx->refusal = std::string("no backend computes ") + ggml_op_desc(unsupported) + " " + unsupported->name;
+        return false;
+    }
     ggml_backend_sched_reset(sched);
     ggml_backend_sched_measure_graph_external(sched, graph, graph_sizes, external.data(), owners.data(), external.size());
     ggml_backend_sched_reset(sched);
@@ -1825,8 +2087,12 @@ static bool opt_alloc(ggml_opt_context_t opt_ctx, bool backward, bool build_only
             // this, a period's step applied the SUM of every gradient since the run began, since
             // each backward adds into the accumulator in place (test-opt-dynamic-accum).
             if (backward && (opt_ctx->next_manual ? opt_ctx->period_fresh : opt_ctx->opt_i == 0)) {
-                for (auto & [param, acc] : opt_ctx->param_grad_acc) {
-                    ggml_set_zero(acc);
+                if (!opt_ctx->period_kept.empty()) {
+                    if (!opt_period_resume(opt_ctx)) { return false; } // Continuum: the period continues a kept one
+                } else {
+                    for (auto & [param, acc] : opt_ctx->param_grad_acc) {
+                        ggml_set_zero(acc);
+                    }
                 }
             }
         }
@@ -1885,34 +2151,19 @@ static bool opt_alloc(ggml_opt_context_t opt_ctx, bool backward, bool build_only
     if (backward) {
         ggml_backend_sched_t sched  = opt_ctx->backend_sched;
         ggml_backend_t       device = ggml_backend_sched_get_backend(sched, 0);
+        // Refuse only a node NO backend of the scheduler can run (ggml-backend-supported.cpp). A device "no" with
+        // another backend's "yes" falls back as it always has: Metal has no GET_ROWS_BACK and runs it on the CPU (the
+        // M5 2026-10-06, refused by the first version of this check).
         if (device != nullptr) {
-            ggml_cgraph * g = opt_ctx->allocated_graph_copy;
-            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
-                ggml_tensor * node = ggml_graph_node(g, i);
-                switch (node->op) {
-                    case GGML_OP_NONE: case GGML_OP_VIEW: case GGML_OP_RESHAPE:
-                    case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
-                        continue; // metadata, no kernel
-                    default:
-                        break;
-                }
-                // Refuse only a node NO backend of the scheduler can run. A device "no" with
-                // another backend's "yes" falls back as it always has: Metal has no GET_ROWS_BACK
-                // and runs it on the CPU (the M5 2026-10-06, refused by the first version of this
-                // check). supports_op is truthful, so a "yes" is a kernel that will not abort.
-                bool runnable = false;
-                for (int b = 0; b < ggml_backend_sched_get_n_backends(sched) && !runnable; ++b) {
-                    runnable = ggml_backend_supports_op(ggml_backend_sched_get_backend(sched, b), node);
-                }
-                if (!runnable) {
-                    const ggml_tensor * s0 = node->src[0];
-                    opt_ctx->refusal = std::string("the training graph has a node no backend can run (")
-                        + ggml_backend_name(device) + " included): " + ggml_op_desc(node) + " '" + node->name + "'"
-                        + (s0 ? std::string(" on '") + s0->name + "'" + (ggml_is_contiguous(s0) ? "" : " (a non-contiguous view)") : std::string())
-                        + "; nothing was allocated and serving is unaffected";
-                    GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
-                    return false;
-                }
+            if (const ggml_tensor * node = ggml_backend_sched_unsupported_node(sched, opt_ctx->allocated_graph_copy)) {
+                const ggml_tensor * s0 = node->src[0];
+                opt_ctx->refusal = std::string("the training graph has a node no backend can run (")
+                    + ggml_backend_name(device) + " included): " + ggml_op_desc(node) + " '" + node->name + "'"
+                    + (s0 ? std::string(" on '") + s0->name + "'" + (ggml_is_contiguous(s0) ? "" : " (a non-contiguous view)") : std::string())
+                    + "; nothing was allocated and serving is unaffected";
+                GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
+                opt_refused_unallocated(opt_ctx);
+                return false;
             }
         }
     }
@@ -1967,48 +2218,16 @@ static bool opt_alloc(ggml_opt_context_t opt_ctx, bool backward, bool build_only
         }
         if (!ok) {
             ggml_backend_sched_reset(sched);
-            opt_ctx->allocated_graph = nullptr;
-            opt_ctx->eval_ready      = false;
             opt_ctx->refusal = "optimizer workspace allocation was refused";
+            opt_log_largest(opt_ctx, 8);
+            opt_refused_unallocated(opt_ctx);
             return false;
         }
     }
     opt_ctx->allocated_graph = graph;
 
-    // GGML_OPT_TOP=N: the graph's N largest tensors, nodes and the leaves it allocates (inputs, not
-    // views or weights), where its memory goes
     if (const char * top = getenv("GGML_OPT_TOP")) {
-        ggml_cgraph * g = opt_ctx->allocated_graph_copy;
-        std::vector<std::pair<size_t, const ggml_tensor *>> rows;
-        for (int i = 0; i < g->n_nodes; ++i) {
-            if (g->nodes[i]->view_src == nullptr) {
-                rows.emplace_back(ggml_nbytes(g->nodes[i]), g->nodes[i]);
-            }
-        }
-        for (int i = 0; i < g->n_leafs; ++i) {
-            const ggml_tensor * l = g->leafs[i];
-            if (l->view_src == nullptr && (l->flags & GGML_TENSOR_FLAG_INPUT)) {
-                rows.emplace_back(ggml_nbytes(l), l);
-            }
-        }
-        std::sort(rows.begin(), rows.end(), [](const auto & x, const auto & y) { return x.first > y.first; });
-        size_t sum = 0;
-        for (const auto & r : rows) {
-            sum += r.first;
-        }
-        GGML_LOG_INFO("%s: graph of %d nodes, %d leafs: its tensors sum to %.1f MiB, the peak so far %.1f MiB\n", __func__,
-            g->n_nodes, g->n_leafs, sum/1048576.0, opt_ctx->peak_graph_bytes/1048576.0);
-        const size_t n = std::min<size_t>(rows.size(), (size_t) atoi(top));
-        for (size_t i = 0; i < n; ++i) {
-            const ggml_tensor * t = rows[i].second;
-            GGML_LOG_INFO("%s: top %2zu: %8.1f MiB %-12s %-6s [%lld,%lld,%lld,%lld] %s <- %s %s [%lld,%lld] | %s %s [%lld,%lld]\n", __func__, i,
-                rows[i].first/1048576.0, ggml_op_desc(t), ggml_type_name(t->type), (long long) t->ne[0], (long long) t->ne[1],
-                (long long) t->ne[2], (long long) t->ne[3], t->name,
-                t->src[0] ? ggml_op_desc(t->src[0]) : "-", t->src[0] ? t->src[0]->name : "", t->src[0] ? (long long) t->src[0]->ne[0] : 0LL,
-                t->src[0] ? (long long) t->src[0]->ne[1] : 0LL,
-                t->src[1] ? ggml_op_desc(t->src[1]) : "-", t->src[1] ? t->src[1]->name : "", t->src[1] ? (long long) t->src[1]->ne[0] : 0LL,
-                t->src[1] ? (long long) t->src[1]->ne[1] : 0LL);
-        }
+        opt_log_largest(opt_ctx, (size_t) atoi(top));
     }
 
     opt_ctx->eval_ready = true;
@@ -2058,6 +2277,51 @@ bool ggml_opt_alloc_for_restore(ggml_opt_context_t opt_ctx) {
     opt_ctx->restore_preparation_failed = !allocated;
     opt_ctx->restore_pending = allocated;
     return allocated;
+}
+
+// Continuum: an update is whole or it did not happen. AdamW writes the parameters and both moments in place, so one
+// gradient that is not finite (or whose square overflows) ruins all three for good: the M5, 2026-12-17, every tensor
+// of a 35B shadow NaN at its first step. What the update changes is read to the host before it runs.
+static void opt_update_begin(ggml_opt_context_t opt_ctx) {
+    opt_ctx->before_update.clear();
+    auto keep = [&](ggml_tensor * t) {
+        GGML_ASSERT(t->type == GGML_TYPE_F32 && ggml_is_contiguous(t));
+        std::vector<float> values((size_t) ggml_nelements(t));
+        ggml_backend_tensor_get(t, values.data(), 0, ggml_nbytes(t));
+        opt_ctx->before_update.emplace_back(t, std::move(values));
+    };
+    for (int i = 0; i < opt_ctx->gf->n_nodes; ++i) {
+        ggml_tensor * node = opt_ctx->gf->nodes[i];
+        if (!(node->flags & GGML_TENSOR_FLAG_PARAM)) { continue; }
+        keep(node);
+        for (auto * moments : { &opt_ctx->param_m, &opt_ctx->param_v }) {
+            if (const auto it = moments->find(node); it != moments->end()) { keep(it->second); }
+        }
+    }
+}
+
+// The first tensor the finished update left with a value that is not finite; null when there is none.
+static const ggml_tensor * opt_update_broken(ggml_opt_context_t opt_ctx) {
+    std::vector<float> after;
+    for (const auto & [t, before] : opt_ctx->before_update) {
+        after.resize(before.size());
+        ggml_backend_tensor_get(t, after.data(), 0, ggml_nbytes(t));
+        if (!std::all_of(after.begin(), after.end(), [](float x) { return std::isfinite(x); })) { return t; }
+    }
+    return nullptr;
+}
+
+// Put back, bit for bit, what the update changed, and drop the gradients it was made from.
+static void opt_update_undo(ggml_opt_context_t opt_ctx) {
+    for (const auto & [t, before] : opt_ctx->before_update) {
+        ggml_backend_tensor_set(t, before.data(), 0, ggml_nbytes(t));
+    }
+    opt_ctx->before_update.clear();
+    for (auto & entry : opt_ctx->param_grad_acc) { ggml_set_zero(entry.second); }
+    // loss_grad_acc stays: it is the loss's own gradient, the constant every backward starts from
+    opt_ctx->period_fresh  = true;
+    opt_ctx->opt_i         = 0;
+    opt_ctx->update_undone = true;
 }
 
 enum ggml_status ggml_opt_eval_step(ggml_opt_context_t opt_ctx, ggml_opt_result_t result,
@@ -2110,15 +2374,29 @@ enum ggml_status ggml_opt_eval_step(ggml_opt_context_t opt_ctx, ggml_opt_result_
         }
     }
 
+    if (!pending && opt_ctx->allocated_graph == opt_ctx->gb_opt && !opt_ctx->static_graphs) { opt_update_begin(opt_ctx); }
     opt_ctx->evaluation_attempted = true;
+    opt_ctx->update_undone = false;
     opt_ctx->checkpoint_ready = false;
     bool graph_complete = max_nodes == 0;
     const enum ggml_status status = max_nodes == 0
         ? ggml_backend_sched_graph_compute(opt_ctx->backend_sched, opt_ctx->allocated_graph_copy)
         : ggml_backend_sched_graph_step(opt_ctx->backend_sched, opt_ctx->allocated_graph_copy, max_nodes, &graph_complete);
     if (status == GGML_STATUS_SUCCESS && !graph_complete) { return status; }
+    if (const ggml_tensor * broken = status == GGML_STATUS_SUCCESS ? opt_update_broken(opt_ctx) : nullptr) {
+        opt_ctx->refusal = std::string("the update left \"") + broken->name + "\" with values that are not finite: it was "
+            "undone, and the parameters, moments and step count are as they were before it";
+        GGML_LOG_ERROR("%s: %s\n", __func__, opt_ctx->refusal.c_str());
+        opt_update_undo(opt_ctx);
+        opt_ctx->checkpoint_ready = opt_ctx->checkpoint_trusted && opt_ctx->checkpoint_committed; // the last update still stands
+        opt_disarm_evaluation(opt_ctx);
+        *complete = true;
+        return GGML_STATUS_FAILED;
+    }
+    opt_ctx->before_update.clear();
     opt_ctx->checkpoint_trusted &= status == GGML_STATUS_SUCCESS;
     opt_ctx->checkpoint_ready = opt_ctx->checkpoint_trusted && opt_ctx->allocated_graph == opt_ctx->gb_opt;
+    opt_ctx->checkpoint_committed = opt_ctx->checkpoint_trusted && (opt_ctx->checkpoint_committed || opt_ctx->checkpoint_ready);
     if (status != GGML_STATUS_SUCCESS) {
         // the step's gradients (and the optimizer update inside this graph) were computed on
         // memory the backend says it did not have: the run must stop, never continue on them
@@ -2402,6 +2680,10 @@ GGML_API const char * ggml_opt_optimizer_name(enum ggml_opt_optimizer_type o) {
         default:
             return "undefined";
     };
+}
+
+bool ggml_opt_update_undone(ggml_opt_context_t opt_ctx) {
+    return opt_ctx->update_undone;
 }
 
 const char * ggml_opt_refusal(ggml_opt_context_t opt_ctx) {

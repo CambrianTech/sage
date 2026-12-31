@@ -25,9 +25,13 @@ set(LLAMA_CORE_SOURCES
     llama-adapter-seq.cpp
     llama-output-ring.cpp
     llama-device-fences.cpp
+    llama-device-rows.cpp
     llama-context-opt-measure.cpp
+    llama-context-supported.cpp
     llama-context-learn.cpp
     llama-context-learn-tiles.cpp
+    llama-context-learn-keep.cpp
+    llama-context-learn-park.cpp
     llama-context-lesson.cpp
     llama-walk.cpp
     llama-lived-routing.cpp
@@ -35,15 +39,25 @@ set(LLAMA_CORE_SOURCES
     llama-grammar.cpp
     llama-graph.cpp
     llama-graph-train.cpp
+    llama-graph-lesson.cpp
     llama-graph-embeddings.cpp
     llama-hparams.cpp
     llama-impl.cpp
     llama-io.cpp
     llama-kv-cache.cpp
     llama-kv-cache-persona.cpp
+    llama-kv-cache-pool.cpp
+    llama-kv-cache-pages.cpp
+    llama-kv-cache-share-streams.cpp
+    llama-kv-cache-fork.cpp
+    llama-kv-cache-step-view.cpp
+    llama-kv-cache-lesson.cpp
     llama-persona-storage.cpp
     llama-persona-view.cpp
+    llama-weights-view.cpp
     llama-persona-recurrent-storage.cpp
+    llama-persona-hybrid-idx.cpp
+    llama-persona-share.cpp
     llama-memory-train.cpp
     llama-kv-cache-iswa.cpp
     llama-kv-cache-dsa.cpp

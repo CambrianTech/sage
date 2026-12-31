@@ -239,12 +239,20 @@ bool llama_context::pin_lived(llama_seq_id seq, llama_pos pos0, int32_t n_pos) {
     if (n_pos <= 0 || !lived_routing.lived(seq, pos0, n_pos)) {
         return false;
     }
+    pin_span(seq, pos0, n_pos);
+    return true;
+}
+
+// Continuum: pin [pos0, pos0 + n_pos) of `seq` whether or not serving routed every row of it: a row she lived replays
+// its routing, a row she never served routes afresh (its mask 0 in llm_graph_input_pinned_experts::set_input). A
+// lesson's reply is a correction she never served, and the tail it restores is what she did serve.
+void llama_context::pin_span(llama_seq_id seq, llama_pos pos0, int32_t n_pos) {
+    synchronize(); // every serving ubatch so far has reached the table
     lived_routing.pin_seq = seq;
     lived_routing.pin0    = pos0;
     lived_routing.pin_n   = n_pos;
     cparams.lived_routing = &lived_routing;
     drop_reusable_graphs(); // a graph built without this pin has no input to carry it
-    return true;
 }
 
 void llama_context::clear_pin() {
@@ -293,6 +301,30 @@ void llama_context::routing_queue(const llm_graph_result * res, const llama_ubat
     GGML_ASSERT(backend != nullptr);
     ggml_backend_tensor_get_async(backend, buf, pending.ids.data(), 0, bytes);
     lived_routing.host_us += ggml_time_us() - t0;
+}
+
+// Her rows leave the table with her: everything serving queued for them lands first, then the table's slot for `seq`
+// is empty until the next mind bound there brings hers.
+llama_routing_rows llama_context::routing_take(llama_seq_id seq) {
+    synchronize(); // queued routing lands at synchronize (routing_settle)
+    if (seq < 0 || (size_t) seq >= lived_routing.seqs.size()) {
+        return {};
+    }
+    llama_routing_rows rows = std::move(lived_routing.seqs[seq]);
+    lived_routing.seqs[seq] = {};
+    return rows;
+}
+
+void llama_context::routing_give(llama_seq_id seq, llama_routing_rows && rows) {
+    if (seq < 0) {
+        return;
+    }
+    synchronize(); // nothing queued for the previous mind may land over hers
+    if ((size_t) seq >= lived_routing.seqs.size()) {
+        lived_routing.seqs.resize((size_t) seq + 1);
+    }
+    lived_routing.seqs[seq] = std::move(rows);
+    rows = {};
 }
 
 void llama_context::routing_settle() {

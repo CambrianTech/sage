@@ -11,9 +11,11 @@
 #include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache.h"
+#include "llama-graph.h"
 #include "llama-model.h"
 #include "llama.h"
 
+#include <new>
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -44,7 +46,7 @@ static bool llama_set_param(struct ggml_tensor * tensor, llama_opt_param_filter 
 
 // whether every GPU this context computes on has a kernel for ggml_flash_attn_back, at this
 // model's attention shape and this context's cache types (the CPU has one)
-bool llama_context::opt_fa_back_native() const {
+bool llama_context::opt_fa_back_native(bool rows) const {
     const llama_hparams & hp = model.hparams;
     uint32_t il = 0;
     while (il < hp.n_layer() && hp.is_recr(il)) {
@@ -61,7 +63,7 @@ bool llama_context::opt_fa_back_native() const {
     if (kv == nullptr) {
         return false;
     }
-    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true };
+    ggml_init_params ip = { 9*ggml_tensor_overhead(), nullptr, /*no_alloc =*/ true };
     ggml_context_ptr ctx(ggml_init(ip));
     const int64_t H = hp.n_head(il), Hkv = hp.n_head_kv(il), D = hp.n_embd_head_k(il), Dv = hp.n_embd_head_v(il);
     ggml_tensor * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, D,  8,  H);
@@ -69,7 +71,9 @@ bool llama_context::opt_fa_back_native() const {
     ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), kv->type_v(), Dv, 64, Hkv);
     ggml_tensor * m = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 8);
     ggml_tensor * d = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, Dv, H, 8);
-    ggml_tensor * op = ggml_flash_attn_back(ctx.get(), q, k, v, m, d, 1.0f, 0);
+    // through a row list: a lesson in a cache several minds share then costs her rows, never the cache's
+    ggml_tensor * r = rows ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 64) : nullptr;
+    ggml_tensor * op = ggml_flash_attn_back(ctx.get(), q, k, v, r, m, d, 1.0f, 0);
     for (const auto & backend : backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
         const auto type = dev ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
@@ -105,6 +109,36 @@ const char * llama_context::opt_untrainable(const llama_adapter_lora * adapter, 
     if (!selected) {
         return "the parameter filter selected none of the adapter's tensors";
     }
+    return opt_unreplaceable(adapter, lopt_params.replaces);
+}
+
+// why `shadow` cannot stand in for `replaces` on labelled rows, or nullptr (also for no gene to replace). The caller
+// names the gene; these are what must hold of it, never how it is found.
+const char * llama_context::opt_unreplaceable(const llama_adapter_lora * shadow, const llama_adapter_lora * replaces) const {
+    if (replaces == nullptr) {
+        return nullptr;
+    }
+    if (replaces == shadow) {
+        return "the shadow cannot replace itself";
+    }
+    {
+        std::shared_lock<std::shared_mutex> lock(model.loras_mutex); // an adapter may load or free on another thread
+        if (model.loras.count(const_cast<llama_adapter_lora *>(replaces)) == 0) {
+            return "the gene the shadow replaces is not loaded on this model";
+        }
+    }
+    if (replaces->ab_map.size() != shadow->ab_map.size()) {
+        return "the gene the shadow replaces holds other targets than the shadow";
+    }
+    for (const auto & [name, ab] : shadow->ab_map) {
+        const auto theirs = replaces->ab_map.find(name);
+        if (theirs == replaces->ab_map.end()) {
+            return "the gene the shadow replaces holds other targets than the shadow";
+        }
+        if (!ggml_are_same_shape(theirs->second.a, ab.a) || !ggml_are_same_shape(theirs->second.b, ab.b)) {
+            return "the gene the shadow replaces holds a target at another rank than the shadow";
+        }
+    }
     return nullptr;
 }
 
@@ -112,14 +146,13 @@ ggml_opt_params llama_context::opt_params_for(llama_opt_params lopt_params) {
     ggml_opt_params opt_params = ggml_opt_default_params(sched.get(), GGML_OPT_LOSS_TYPE_CROSS_ENTROPY_TARGETS);
     opt_params.opt_period      = std::min(n_batch(), opt_n_ctx_train) / std::min(n_ubatch(), opt_n_ctx_train);
     opt_params.get_opt_pars    = lopt_params.get_opt_pars;
-    // per-layer recompute: the layer outputs are the checkpoints (llm_graph names them l_out-N)
-    opt_params.checkpoint_prefix = lopt_params.recompute ? "l_out" : nullptr;
+    opt_params.checkpoint      = lopt_params.recompute ? llm_graph_is_layer_output : nullptr;
     opt_params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
     opt_params.optimizer       = lopt_params.optimizer_type;
     return opt_params;
 }
 
-bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows, uint32_t lesson_rows) {
+bool llama_context::opt_measure_shadow(llama_opt_params params, llama_seq_id seq, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows, uint32_t lesson_rows, uint32_t tile_rows) {
     if (!callback || !params.adapter || opt_reply) {
         opt_failure = "shadow preflight requires an idle learning boundary";
         return false;
@@ -136,6 +169,7 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory
         ggml_opt_params opt_params;
         uint32_t window;
         const llama_adapter_lora * shadow;
+        const llama_adapter_lora * replaces;
         // constructed before the owners below are taken: a map whose construction throws (MSVC's
         // allocates) leaves the scheduler and graph slots where they were, since the guard's
         // destructor never runs for a guard not fully built (the 5090's bad_alloc, 2026-11-26)
@@ -150,9 +184,10 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory
             ctx.opt_params_base = opt_params;
             ctx.opt_n_ctx_train = window;
             ctx.opt_shadow = shadow;
+            ctx.opt_replaces = replaces;
             for (const auto & item : flags) { item.first->flags = item.second; }
         }
-    } restore{*this, cparams, opt_params_base, opt_n_ctx_train, opt_shadow, {},
+    } restore{*this, cparams, opt_params_base, opt_n_ctx_train, opt_shadow, opt_replaces, {},
               std::move(sched), std::move(gf_res_prev)};
     for (const auto * adapter : {opt_shadow, static_cast<const llama_adapter_lora *>(params.adapter)}) {
         if (!adapter) { continue; }
@@ -168,9 +203,14 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory
         llama_set_param(item.second.b, params.param_filter, params.param_filter_ud);
     }
     opt_shadow = params.adapter;
+    opt_replaces = params.replaces;
     opt_n_ctx_train = n_ctx();
     cparams.training = true;
-    cparams.fa_back_native = opt_fa_back_native();
+    cparams.fa_back_native = opt_fa_back_native(false);
+    cparams.fa_back_rows   = cparams.fa_back_native && opt_fa_back_native(true);
+    if (memory) {
+        memory->lesson_listed(llm_graph_pool_walks(cparams)); // a lesson read through her list sits in any free cells
+    }
     size_t max_nodes = graph_max_nodes();
     if (cparams.flash_attn && !cparams.fa_back_native) {
         max_nodes += (size_t) model.hparams.n_layer() * ggml_flash_attn_ext_back_n_nodes(opt_n_ctx_train, 0);
@@ -179,17 +219,29 @@ bool llama_context::opt_measure_shadow(llama_opt_params params, llama_opt_memory
                 max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     opt_reset_graph_results(max_nodes);
     opt_params_base = opt_params_for(params);
-    return opt_measure_memory(callback, user_data, phase, held_scheduler, reply_rows, lesson_rows);
+    return opt_measure_memory(seq, callback, user_data, phase, held_scheduler, reply_rows, lesson_rows, tile_rows);
 }
 
-bool llama_opt_measure_shadow(llama_context * ctx, llama_opt_params params,
+bool llama_opt_measure_shadow(llama_context * ctx, llama_opt_params params, llama_seq_id seq,
         llama_opt_memory_callback callback, void * user_data) {
-    return ctx && ctx->opt_measure_shadow(params, callback, user_data, llama_context::opt_measure_phase::accumulation_and_commit);
+    return ctx && ctx->opt_measure_shadow(params, seq, callback, user_data, llama_context::opt_measure_phase::accumulation_and_commit);
 }
 
-bool llama_opt_measure_shadow_graph(llama_context * ctx, llama_opt_params params, uint32_t reply_rows, uint32_t lesson_rows,
+bool llama_opt_learn_cost(llama_context * ctx, llama_opt_params params, llama_seq_id seq, uint32_t tile, uint32_t reply, uint32_t lesson,
         llama_opt_memory_callback callback, void * user_data) {
-    return ctx && reply_rows > 0 && ctx->opt_measure_shadow(params, callback, user_data,
+    return ctx && tile > 0 && ctx->opt_measure_shadow(params, seq, callback, user_data,
+            llama_context::opt_measure_phase::tile, reply, lesson, tile);
+}
+
+bool llama_opt_in_place_cost(llama_context * ctx, llama_opt_params params, llama_seq_id seq, uint32_t rows, uint32_t context,
+        llama_opt_memory_callback callback, void * user_data) {
+    return ctx && rows > 0 && ctx->opt_measure_shadow(params, seq, callback, user_data,
+            llama_context::opt_measure_phase::in_place_step, rows, context);
+}
+
+bool llama_opt_measure_shadow_graph(llama_context * ctx, llama_opt_params params, llama_seq_id seq, uint32_t reply_rows, uint32_t lesson_rows,
+        llama_opt_memory_callback callback, void * user_data) {
+    return ctx && reply_rows > 0 && ctx->opt_measure_shadow(params, seq, callback, user_data,
             llama_context::opt_measure_phase::whole_reply_commit, reply_rows, lesson_rows);
 }
 
@@ -197,15 +249,10 @@ bool llama_opt_measure_shadow_graph(llama_context * ctx, llama_opt_params params
 // device maps host memory (Metal, the CPU); refused, by the allocation's name, where it cannot yet (pinned staging)
 static bool opt_static_storage(size_t bytes, uint64_t layout, ggml_backend_buffer_type_t buft, ggml_opt_static_block * out, void * user_data) {
     const auto * params = static_cast<const llama_opt_params *>(user_data);
+    if (!llama_buft_maps_host(buft)) {
+        return false; // her shadow was placed where it cannot be mapped (llama_adapter_lora_init_placed SHADOW never is)
+    }
     ggml_backend_dev_t dev = ggml_backend_buft_is_host(buft) ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) : ggml_backend_buft_get_device(buft);
-    if (dev == nullptr) {
-        return false;
-    }
-    ggml_backend_dev_props props;
-    ggml_backend_dev_get_props(dev, &props);
-    if (!props.caps.buffer_from_host_ptr) {
-        return false;
-    }
     llama_opt_block block = { nullptr, 0, nullptr, false };
     const size_t alignment = ggml_backend_buft_get_alignment(buft);
     if (!params->static_storage(bytes, layout, alignment, &block, params->static_storage_data) || block.data == nullptr || block.size < bytes ||
@@ -284,7 +331,11 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     // attention layer's tiled backward adds for this window (one count, owned by ggml).
     // the attention backward: one op where every GPU has the kernel, else composed tiles whose node
     // count grows with the window (decided first: it sizes the graph)
-    cparams.fa_back_native = opt_fa_back_native();
+    cparams.fa_back_native = opt_fa_back_native(false);
+    cparams.fa_back_rows   = cparams.fa_back_native && opt_fa_back_native(true);
+    if (memory) {
+        memory->lesson_listed(llm_graph_pool_walks(cparams)); // a lesson read through her list sits in any free cells
+    }
     {
         size_t max_nodes = graph_max_nodes();
         if (cparams.flash_attn && !cparams.fa_back_native) {
@@ -295,20 +346,26 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
                     max_nodes, cparams.pipeline_parallel, cparams.op_offload));
     }
 
-    LLAMA_LOG_INFO("%s: the attention backward is %s\n", __func__,
-            cparams.fa_back_native ? "one op (ggml_flash_attn_back): no score is kept" : "composed from tiles (a device has no ggml_flash_attn_back kernel)");
+    // a fast-path miss is said where it is read: composed, a lesson's graph grows with every row its attention's view
+    // holds (the M5 served Q4_0, Metal's kernel took F32/F16/Q8_0, and its lessons were refused at 13 to 58 GiB for
+    // weeks behind an info line no log kept)
+    if (cparams.fa_back_native) {
+        LLAMA_LOG_INFO("%s: the attention backward is one op (ggml_flash_attn_back): no score is kept\n", __func__);
+        if (!cparams.fa_back_rows) {
+            LLAMA_LOG_WARN("%s: the attention backward does NOT read K/V through a row list on a device here: a lesson riding a decode "
+                    "reads the whole cache view by a dense mask, every mind's cells in a pool\n", __func__);
+        }
+    } else if (cparams.flash_attn) {
+        LLAMA_LOG_WARN("%s: the attention backward is COMPOSED FROM TILES: a device has no ggml_flash_attn_back kernel for this model's attention at this cache's types; "
+                "a lesson's graph grows with the whole view its attention reads\n", __func__);
+    }
 
     // one target token per row: no one-hot tensor as wide as the vocabulary beside the logits
     ggml_opt_params opt_params = opt_params_for(lopt_params);
-    opt_ctx = ggml_opt_init(opt_params);
+    opt_ctx = opt_new_optimizer(lopt_params, opt_params);
     opt_bind_admission(opt_ctx, lopt_params);
-    if (lopt_params.static_storage != nullptr) {
-        auto & kept = opt_storages[lopt_params.adapter] = lopt_params; // the provider outlives the optimizer it feeds
-        ggml_opt_set_static_storage(opt_ctx, opt_static_storage, &kept);
-    }
     opt_workspace_admission = lopt_params.workspace_admission;
     opt_workspace_admission_data = lopt_params.workspace_admission_data;
-    ggml_opt_set_alloc_budget(opt_ctx, opt_memory_budget);
     opt_params_base = opt_params;
 
     llama_opt_param_filter param_filter = lopt_params.param_filter;
@@ -326,6 +383,7 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
         }
         // the trained adapter is the shadow: labelled rows only, never a serving row
         opt_shadow = lopt_params.adapter;
+        opt_replaces = lopt_params.replaces;
         opt_minds.emplace(lopt_params.adapter, opt_ctx);
         LLAMA_LOG_INFO("%s: LoRA-only training: %lld adapter tensors trainable, base frozen\n", __func__, (long long) n_params);
         return true;
@@ -355,14 +413,36 @@ bool llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     return true;
 }
 
+// One shadow's optimizer, the first on a context and every later one alike: its static state (gradient accumulators,
+// moments) goes in the caller's block when the caller gives one, never in a buffer of the backend's own (a second
+// mind's optimizer created without its block kept its moments in device memory no one counted and no restart
+// restored, the M5, 2026-12-07: one block on disk for four minds committing)
+ggml_opt_context_t llama_context::opt_new_optimizer(const llama_opt_params & lopt_params, const ggml_opt_params & params) {
+    ggml_opt_context_t optimizer = ggml_opt_init(params);
+    ggml_opt_set_alloc_budget(optimizer, opt_memory_budget);
+    if (lopt_params.static_storage != nullptr) {
+        auto & kept = opt_storages[lopt_params.adapter] = lopt_params; // the provider outlives the optimizer it feeds
+        ggml_opt_set_static_storage(optimizer, opt_static_storage, &kept);
+    }
+    return optimizer;
+}
+
 // Another mind's shadow on a configured serving context. Only the active shadow's tensors are
 // parameters, so a graph never carries a parameter the active optimizer was not built with; each
 // shadow keeps its own optimizer (moments, accumulators), so a switch back resumes where it was.
 bool llama_context::opt_select(const llama_adapter_lora * adapter, struct llama_opt_params lopt_params) {
     if (adapter == opt_shadow) {
+        // each selection says what the shadow stands in for, the same shadow's too: a lesson that replaces nothing after
+        // one that did must not inherit its gene (and a refused gene changes nothing)
+        if (const char * why = opt_unreplaceable(adapter, lopt_params.replaces)) {
+            opt_failure = why;
+            return false;
+        }
         opt_bind_admission(opt_ctx, lopt_params);
         opt_workspace_admission = lopt_params.workspace_admission;
         opt_workspace_admission_data = lopt_params.workspace_admission_data;
+        opt_replaces = lopt_params.replaces;
+        sched_need_reserve = sched_need_reserve || graph_max_nodes() > sched_max_nodes;
         return true;
     }
     // checked before the previous shadow's parameters are cleared: a refused switch changes nothing
@@ -389,8 +469,7 @@ bool llama_context::opt_select(const llama_adapter_lora * adapter, struct llama_
         params.get_opt_pars    = lopt_params.get_opt_pars;
         params.get_opt_pars_ud = lopt_params.get_opt_pars_ud;
         params.optimizer       = lopt_params.optimizer_type;
-        opt_ctx = ggml_opt_init(params);
-        ggml_opt_set_alloc_budget(opt_ctx, opt_memory_budget);
+        opt_ctx = opt_new_optimizer(lopt_params, params);
         opt_minds.emplace(adapter, opt_ctx);
         LLAMA_LOG_INFO("%s: a new shadow's optimizer: %lld adapter tensors trainable (%zu shadows)\n", __func__,
                 (long long) n_params, opt_minds.size());
@@ -399,6 +478,9 @@ bool llama_context::opt_select(const llama_adapter_lora * adapter, struct llama_
     opt_workspace_admission = lopt_params.workspace_admission;
     opt_workspace_admission_data = lopt_params.workspace_admission_data;
     opt_shadow = adapter;
+    opt_replaces = lopt_params.replaces;
+    // her set's rows are two groups in a lesson's ubatch (seq_adapters_max_nodes): re-reserve only if they could exceed
+    sched_need_reserve = sched_need_reserve || graph_max_nodes() > sched_max_nodes;
     return true;
 }
 
@@ -420,6 +502,7 @@ bool llama_context::opt_release(const llama_adapter_lora * adapter) {
             ab.b->flags &= ~GGML_TENSOR_FLAG_PARAM;
         }
         opt_shadow = nullptr;
+        opt_replaces = nullptr;
         opt_ctx    = nullptr;
         // no optimizer is selected: the next graph is a serving graph (a reply that restored no tail
         // left training on, and a serving decode built in training mode aborts the engine)
@@ -506,7 +589,15 @@ bool llama_context::opt_walk::checkpoint(std::vector<uint8_t> & snap) {
         return true;
     }
     lctx.synchronize();
-    snap.resize(lctx.state_seq_get_size(seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    const size_t bytes = lctx.state_seq_get_size(seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    try {
+        snap.resize(bytes);
+    } catch (const std::bad_alloc &) {
+        // the lesson ends by name and her stable self is restored; thrown past here it ends the process, and every
+        // mind on the node with it (the 5090, 2026-12-26 04:47Z)
+        lctx.opt_fail("the walk has no host memory for a recurrent checkpoint of " + std::to_string(bytes) + " bytes");
+        return false;
+    }
     if (lctx.state_seq_get_data(seq, snap.data(), snap.size(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != snap.size()) {
         lctx.opt_fail("the walk could not read the recurrent state of sequence " + std::to_string(seq) + " at a checkpoint");
         return false;
@@ -522,7 +613,7 @@ bool llama_context::opt_walk::checkpoint(std::vector<uint8_t> & snap) {
 // prepare the ubatch at all (the 5090, 2026-10-10: "init_batch: failed to prepare attention
 // ubatches" after "retrying at 512").
 bool llama_context::opt_walk::rewind(uint32_t p_pop, const std::vector<uint8_t> & snap, uint32_t p_to) {
-    const bool popped = recr != nullptr ? (attn == nullptr || attn->seq_rm(seq, p_pop, -1)) : lctx.memory->seq_rm(seq, p_pop, -1);
+    const bool popped = recr != nullptr ? (attn == nullptr || lctx.memory->seq_rm_attention(seq, p_pop, -1)) : lctx.memory->seq_rm(seq, p_pop, -1);
     if (!popped) {
         LLAMA_LOG_ERROR("%s: could not pop the cache to [0, %u)\n", __func__, p_pop);
         lctx.opt_stop_requested.store(true);
@@ -573,6 +664,11 @@ bool llama_context::opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const l
     const uint32_t n_labels = ubatch.n_labels();
     opt_walk * walk = opt_walk_active;
     const llama_walk_chunk * xc = walk != nullptr ? walk->xc : nullptr;
+
+    if (xc && !walk->acc.resolve_states(*res, opt_failure)) {
+        opt_fail(opt_failure);
+        return false;
+    }
 
     struct ggml_context * ctx_compute_opt;
     {
@@ -633,9 +729,10 @@ bool llama_context::opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const l
                 ggml_opt_accumulate_grad(opt_ctx, io.tv, io.av);
             }
         }
-        for (const auto & ws : res->t_walk_state) {
+        for (size_t i = 0; i < res->t_walk_state.size(); ++i) {
+            const auto & ws = res->t_walk_state[i];
             if (ws.tap) {
-                ggml_opt_accumulate_grad(opt_ctx, ws.tap, walk->acc.state.at(ws.cache));
+                ggml_opt_accumulate_grad(opt_ctx, ws.tap, walk->acc.gradient(i));
             }
         }
     }
@@ -676,8 +773,9 @@ bool llama_context::opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const l
     if (xc != nullptr) {
         // the later chunk's dL/d(entry state) is this chunk's exit gradient; then the
         // accumulator takes this chunk's own
-        for (const auto & ws : res->t_walk_state) {
-            ggml_tensor * a = walk->acc.state.at(ws.cache);
+        for (size_t i = 0; i < res->t_walk_state.size(); ++i) {
+            const auto & ws = res->t_walk_state[i];
+            ggml_tensor * a = walk->acc.gradient(i);
             if (ws.gs) {
                 GGML_ASSERT(ggml_nbytes(a) == ggml_nbytes(ws.gs));
                 ggml_backend_tensor_set(ws.gs, a->data, 0, ggml_nbytes(ws.gs));
@@ -688,8 +786,14 @@ bool llama_context::opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const l
     ggml_opt_eval(opt_ctx, opt_result_active);
     ggml_free(ctx_compute_opt);
     if (const char * why = ggml_opt_refusal(opt_ctx); why[0] != '\0') {
-        // the backend failed the graph (ggml_opt_eval): the run fails, as a refused graph does
+        if (opt_lesson_open && ggml_opt_update_undone(opt_ctx)) {
+            // a lesson riding a decode: its update was put back and nothing committed, and the decode's own rows were
+            // computed whole. The lesson ends; the decode stands (a hybrid's recurrent state cannot give rows back)
+            opt_failure = why;
+            return opt_lesson(0);
+        }
         opt_fail(why);
+        // the backend failed the graph (ggml_opt_eval): the run fails, as a refused graph does
         return false;
     }
     if (xc != nullptr && !res->t_walk_state.empty()) {
@@ -737,7 +841,7 @@ void llama_context::opt_walk::run_exact() {
 
     // THE HOST BUDGET (llama_walk_plan::stride_for): the K/V accumulators and the recurrent state
     // checkpoints are both known before anything runs
-    const size_t kv_bytes    = llama_walk_acc::kv_bytes(lctx.model.hparams, n_pos);
+    const size_t kv_bytes    = llama_walk_acc::acc_bytes(lctx.model.hparams, recr, n_pos);
     const size_t state_bytes = llama_walk_acc::state_bytes(recr);
     const size_t budget      = lctx.opt_walk_host_budget;
     const size_t stride      = plan.stride_for(budget, kv_bytes, state_bytes);
@@ -1158,7 +1262,7 @@ bool llama_context::opt_prepare_restore(const llama_batch & retained) {
     }
     // Use the same full-capacity single-stream planning view as admission. Never apply, decode, or
     // graph_reserve here: allocation does not insert cache cells or execute a retained sample.
-    auto planning = memory ? memory->init_full_single_stream(0) : llama_memory_context_ptr{};
+    auto planning = memory ? memory->init_full_single_stream({}) : llama_memory_context_ptr{};
     if (memory && (!planning || llama_memory_status_is_fail(planning->get_status()))) {
         opt_fail("restore memory planning refused");
         return false;
@@ -1369,6 +1473,7 @@ bool llama_context::opt_mark_training(const llama_ubatch & ubatch) {
 // the training step on a freshly built graph
 llm_graph_result * llama_context::opt_train_ubatch(llm_graph_result * res, ggml_cgraph * gf, const llama_ubatch & ubatch, ggml_status & ret) {
     if (!opt_ubatch(res, gf, ubatch)) {
+        opt_step_refused = true;
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
@@ -1399,10 +1504,7 @@ void llama_context::opt_graph_params(llm_graph_params & params, const llama_ubat
         params.n_outputs = ubatch.n_tokens;
     }
     if (memory) {
-        params.streams.reserve(ubatch.n_seqs_unq);
-        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-            params.streams.push_back(memory->seq_stream(ubatch.seq_id_unq[s]));
-        }
+        memory->graph_streams(ubatch, params.streams); // the streams its K/V views are built at (the step view's slots too)
     }
 }
 

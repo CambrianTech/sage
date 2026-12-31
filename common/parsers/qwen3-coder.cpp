@@ -1,4 +1,5 @@
 #include "parsers.h"
+#include "../chat-required-call.h"
 
 common_chat_params common_chat_params_init_qwen3_coder(const common_chat_template &          tmpl,
                                                               const autoparser::generation_params & inputs) {
@@ -192,7 +193,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             // stop the content before them
             auto content_end = (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
 
-            return generation_prompt + (reasoning << p.content(p.until(content_end)) << p.repeat(tool_calls, min_calls, 1));
+            return generation_prompt + (reasoning << common_chat_before_calls(p, min_calls == 1, p.until(content_end)) << p.repeat(tool_calls, min_calls, 1));
         }
 
         // Content only parser

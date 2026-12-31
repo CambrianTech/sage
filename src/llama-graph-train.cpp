@@ -10,13 +10,24 @@
 #include "ggml-opt.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
+#include "llama-persona-graph.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <vector>
 
 void llm_graph_input_training_rows::set_input(const llama_ubatch * ubatch) {
+    if (history_rows && history_rows->buffer) {
+        // The gradient horizon ends immediately before the first row of this tile.
+        const int64_t count = history_rows->ne[0];
+        GGML_ASSERT(ubatch->pos && ubatch->pos[0] >= count);
+        std::vector<int32_t> indices(count);
+        std::iota(indices.begin(), indices.end(), int32_t(ubatch->pos[0] - count));
+        ggml_backend_tensor_set(history_rows, indices.data(), 0, ggml_nbytes(history_rows));
+    }
     const auto map = ubatch->rows();
     if (public_rows) {
         GGML_ASSERT(public_rows->ne[0] == (int64_t) map.public_rows.size());
@@ -45,6 +56,26 @@ void llm_graph_input_training_rows::set_input(const llama_ubatch * ubatch) {
             ggml_backend_tensor_set(rows, local.data(), 0, ggml_nbytes(rows));
         }
     }
+}
+
+// The models name it two ways: "l_out", and "l_last" where the layer hands on hyper-connected streams (qwen4exp,
+// deepseek4). Only "l_out" was known to the recompute, so Qwen4 trained with every layer's intermediates alive: 893 MiB
+// against 147 for a 128-row step of its 40-layer topology at toy width (the M5, 2026-12-25, test-walk-exact).
+bool llm_graph_is_layer_output(const ggml_tensor * node) {
+    const auto named = [&](const char * name) { return strncmp(ggml_get_name(node), name, strlen(name)) == 0; };
+    return named("l_out") || named("l_last");
+}
+
+uint32_t llm_graph_layers_named(ggml_cgraph * graph, uint32_t n_layer) {
+    std::vector<bool> named(n_layer, false);
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const ggml_tensor * node = ggml_graph_node(graph, i);
+        const char * layer = llm_graph_is_layer_output(node) ? strrchr(node->name, '-') : nullptr;
+        if (layer != nullptr && (uint32_t) atoi(layer + 1) < n_layer) {
+            named[atoi(layer + 1)] = true;
+        }
+    }
+    return (uint32_t) std::count(named.begin(), named.end(), true);
 }
 
 bool llm_graph_context::uses_flash_attn(ggml_tensor * bias, ggml_tensor * bias_idxs, ggml_tensor * sinks, ggml_tensor * v_mla) const {
@@ -229,10 +260,55 @@ bool llm_graph_context::build_attn_train(
         const int64_t n_tokens = k_cur->ne[2];
         const int64_t n_past   = ubatch.pos[0];
         const int64_t n_win    = n_past + n_tokens;
-        ggml_tensor * rows = build_inp_train_rows();
         const int64_t base = cparams.walk_acc_base;
         const int64_t g0   = std::min<int64_t>(std::max<int64_t>(cparams.walk_grad_from, base), n_past);
         llm_graph_result::walk_layer io = { il, (uint32_t) n_past, (uint32_t) g0 };
+        // GET_ROWS follows the page table and converts cache values to F32 in one operation.
+        // A pool supplies its physical row list. A paged stream supplies the positions [g0, n_past).
+        auto gather = [&](ggml_tensor * all, ggml_tensor * indices) {
+            const int64_t d = all->ne[0], heads = all->ne[1];
+            GGML_ASSERT(all->nb[1] == ggml_row_size(all->type, d));
+            auto * cache = ggml_view_2d(ctx0, all, d*heads, all->ne[2], all->nb[2], 0);
+            return ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, cache, indices), d, heads, indices->ne[0]);
+        };
+        if (ggml_tensor * list = inp->self_attn_mask.rows) {
+            // IN A POOL (llm_graph_walk_listed) her cells lie among other minds', so nothing here is a span of cells:
+            // this chunk is stored as serving stores it, attention reads her cells through her list (position order,
+            // llama_kv_cells::rows_by_position) by the list's own mask, and the run's cached rows [g0, n_past) are
+            // gathered through the same list. Entry i of her list is her position i (asserted: walk_list_end), so the
+            // sinks are the list's last rows before its pad exactly as they are a stream's last cells: [tap][chunk],
+            // then the pad as the tail. The accumulator and the surrogate are indexed by position and do not change.
+            const int64_t n_list = list->ne[0];
+            GGML_ASSERT(list->ne[1] == 1 && "the walk's ubatch is one mind's");
+            GGML_ASSERT((int64_t) mctx_cur->get_walk_list_end(ubatch, (uint32_t) n_list) == n_win && "her list is her window: entry i is her position i");
+            GGML_ASSERT(k_cur->type == GGML_TYPE_F32 && v_cur->type == GGML_TYPE_F32);
+            ggml_tensor * written_k = mctx_cur->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il);
+            ggml_tensor * written_v = mctx_cur->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il);
+            ggml_build_forward_expand(gf, written_k);
+            ggml_build_forward_expand(gf, written_v);
+            k = mctx_cur->get_k(ctx0, il, written_k);
+            v = mctx_cur->get_v(ctx0, il, written_v);
+            GGML_ASSERT(v->nb[1] <= v->nb[2] && "a flash-attention cache holds V untransposed");
+            if (cparams.walk_exact && n_past > g0) {
+                auto * indices = ggml_view_1d(ctx0, list, n_past - g0, g0*sizeof(int32_t));
+                io.tk = gather(mctx_cur->get_k(ctx0, il), indices);
+                io.tv = gather(mctx_cur->get_v(ctx0, il), indices);
+                ggml_format_name(io.tk, "walk_tk-%d", il);
+                ggml_format_name(io.tv, "walk_tv-%d", il);
+                io.ak = walk_acc_rows(cparams.walk_acc_k[il], io.tk, g0 - base);
+                io.av = walk_acc_rows(cparams.walk_acc_v[il], io.tv, g0 - base);
+            }
+            walk_grad_sinks = { io.tk, k_cur, io.tv, v_cur };
+            walk_grad_tail  = (int32_t) (n_list - n_win);
+            if (cparams.walk_exact) {
+                if (cparams.walk_surrogate) {
+                    build_walk_surrogate(il, k_cur, v_cur, n_past - base);
+                }
+                res->t_walk.push_back(io);
+            }
+            return true;
+        }
+        ggml_tensor * rows = build_inp_train_rows();
         // the window's cells [0, n_win) of one layer's cache with this chunk's rows written
         auto write = [&](ggml_tensor * all, ggml_tensor * cur) {
             const int64_t n_embd = cur->ne[0]*cur->ne[1];
@@ -244,6 +320,16 @@ bool llm_graph_context::build_attn_train(
         };
         // the cached positions [p0, p1) as F32 [D, Hkv, p1 - p0]
         auto span = [&](ggml_tensor * all, int64_t p0, int64_t p1) {
+            if (ggml_paged_root(all)) {
+                auto *& indices = training_rows()->history_rows;
+                if (!indices) {
+                    indices = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, p1 - p0);
+                    ggml_set_input(indices);
+                    ggml_set_name(indices, "walk_history_rows");
+                }
+                GGML_ASSERT(indices->ne[0] == p1 - p0 && p1 == n_past);
+                return gather(all, indices);
+            }
             return ggml_cast(ctx0, ggml_view_3d(ctx0, all, all->ne[0], all->ne[1], p1 - p0, all->nb[1], all->nb[2], p0*all->nb[2]),
                     GGML_TYPE_F32);
         };
@@ -374,6 +460,7 @@ bool llm_graph_context::build_attn_train(
 
         k = mctx_cur->get_k(ctx0, il, written_k);
         v = mctx_cur->get_v(ctx0, il, written_v);
+        train_lesson_sinks(mctx_cur, k_cur, v_cur, uses_flash_attn(kq_b, nullptr, sinks, v_mla), k, inp->self_attn_mask, inp->self_attn_mask_back); // llama-graph-lesson.cpp
     }
     return true;
 }
@@ -390,7 +477,12 @@ bool llm_graph_context::walk_keeps_f32() const {
 // (ggml_flash_attn_ext_backward), so this copy dies with the forward (the M5, qwen3.5-4b, q8_0, window 32768:
 // 1,888 MiB against 853 at an f16 cache)
 void llm_graph_context::train_fa_kv(ggml_tensor *& k, ggml_tensor *& v) const {
-    if (!walk_keeps_f32()) {
+    // through her list the forward is serving's kernel on the cache as it is stored: a cast here would copy the whole
+    // pool's view, every mind's cells
+    // Paged flash attention reads the cache through its table in both directions.
+    // A plain cast cannot follow that table and would materialize the whole window.
+    const bool paged_native = cparams.fa_back_native && ggml_paged_root(k) && ggml_paged_root(v);
+    if (!walk_keeps_f32() || llm_graph_walk_listed(cparams) || paged_native) {
         return;
     }
     if (ggml_is_quantized(k->type)) {
@@ -409,7 +501,13 @@ void llm_graph_context::train_fa_node(ggml_tensor * cur) const {
     }
     if (walk_grad_sinks[1] != nullptr) {
         ggml_flash_attn_ext_set_grad_sinks(cur, walk_grad_sinks[0], walk_grad_sinks[1], walk_grad_sinks[2], walk_grad_sinks[3]);
+        ggml_flash_attn_ext_set_grad_tail(cur, walk_grad_tail);
+        if (walk_back_mask != nullptr) {
+            ggml_flash_attn_ext_set_back_mask(cur, walk_back_mask);
+        }
         walk_grad_sinks = {};
+        walk_grad_tail = 0;
+        walk_back_mask = nullptr;
     }
 }
 
@@ -476,10 +574,10 @@ void llm_graph_context::build_conv_state_write(
     build_walk_state_exit(s, last);
 }
 
-// Continuum: Qwen3.5's recurrent state stores take write rows, so its serving graph never depends on the cache head;
-// other families and rollback keep upstream's view-offset contract and its head equality check
+// Continuum: a family whose recurrent states take write rows (llama_persona_rs_writes_by_row) has a serving graph that
+// never depends on the cache head; training and rollback keep upstream's view-offset contract and its head check
 void llm_graph_context::build_rs_write_rows(llm_graph_input_rs * inp_rs, const llama_memory_recurrent_context * rs) const {
-    if (model.arch != LLM_ARCH_QWEN35 || cparams.training || cparams.n_rs_seq != 0) {
+    if (!llama_persona_rs_writes_by_row(model.arch) || cparams.training || cparams.n_rs_seq != 0) {
         return;
     }
     inp_rs->s_write = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, rs->get_n_rs());

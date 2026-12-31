@@ -3901,6 +3901,48 @@ static ggml_guid_t ggml_backend_cuda_guid() {
     return &guid;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "frame-fit.cuh"
+
+#include "ggml-cuda-frame.h"
+
+bool ggml_backend_cuda_write_frame(ggml_backend_t backend, ggml_tensor * input,
+        ggml_cuda_frame_writer writer, void * user) {
+    if (!writer || !ggml_backend_is_cuda(backend) || !input || !input->buffer || !input->data ||
+        !(input->flags & GGML_TENSOR_FLAG_INPUT) || input->type != GGML_TYPE_F32 ||
+        input->ne[0] <= 0 || input->ne[0] > INT_MAX || input->ne[1] <= 0 || input->ne[1] > INT_MAX ||
+        input->ne[2] != 3 || input->ne[3] != 1 ||
+        size_t(input->ne[0]) > SIZE_MAX / (3 * sizeof(float)) / size_t(input->ne[1]) ||
+        !ggml_is_contiguous(input)) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (ggml_backend_buffer_get_type(input->buffer) != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(input->buffer));
+    const uintptr_t data = reinterpret_cast<uintptr_t>(input->data);
+    const size_t size = ggml_backend_buffer_get_size(input->buffer);
+    if (!base || data < base || data % alignof(float) != 0 || data - base > size ||
+            ggml_nbytes(input) > size - (data - base)) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx->device);
+    const ggml_cuda_frame_target target = {
+        static_cast<float *>(input->data), ctx->stream(), uint32_t(input->ne[0]), uint32_t(input->ne[1]),
+        ggml_cuda_get_physical_device(ctx->device),
+    };
+    return writer(&target, user);
+}
+
+bool ggml_backend_cuda_fit_frame(ggml_backend_t backend, ggml_tensor * input,
+        const ggml_cuda_frame_job * job) {
+    sage_fit::Submission work{};
+    return sage_fit::prepare(job, work) &&
+           ggml_backend_cuda_write_frame(backend, input, sage_fit::queue, &work);
+}
+#endif
+
 bool ggml_backend_is_cuda(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
 }
@@ -4558,11 +4600,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_VIEW:
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
-<<<<<<< HEAD
-        case GGML_OP_ADD_ID:
+            // metadata only: no kernel, and a leaf (NONE) has no src[0] (the 5090 2026-12-06 84e3c7a94: these fell
+            // into the unary check below and read a null src[0] at scheduler init)
             return true;
-=======
->>>>>>> upstream/master
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_SIN:
@@ -4696,8 +4736,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
-        case GGML_OP_CROSS_ENTROPY_LOSS:
-        case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             // the kernels read every input as F32
@@ -4722,20 +4760,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
         case GGML_OP_FLASH_ATTN_EXT:
-<<<<<<< HEAD
-            return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+            // Q is read as F32 (a BF16 Q is not supported yet)
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_FLASH_ATTN_BACK:
-            return ggml_cuda_flash_attn_back_supported(op);
+            // through a row list (GGML_FA_BACK_SRC_KV_ROWS) fa-back.cu does not read yet: the graph keeps the dense back mask here
+            return op->src[GGML_FA_BACK_SRC_KV_ROWS] == nullptr && ggml_cuda_flash_attn_back_supported(op);
+        // Continuum fork: index labels (I32) beside per-row weights, outside upstream's all-F32 training group
         case GGML_OP_CROSS_ENTROPY_LOSS:
             return op->src[2] == nullptr || op->src[1]->type == GGML_TYPE_I32;
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
             return op->src[3] == nullptr || op->src[2]->type == GGML_TYPE_I32;
-        case GGML_OP_OPT_STEP_ADAMW:
-        case GGML_OP_OPT_STEP_SGD:
-=======
-            // Q is read as F32 (a BF16 Q is not supported yet)
-            return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
->>>>>>> upstream/master
         case GGML_OP_FILL:
         case GGML_OP_CUMSUM:
         case GGML_OP_TRI:
@@ -4745,7 +4779,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_SOLVE_TRI:
             return true;
         case GGML_OP_LIGHTNING_INDEXER:
-            return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
+            return op->src[4] == nullptr && ggml_cuda_lightning_indexer_supported(dev_ctx->device, op); // Continuum fork: no rows variant yet
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_CUSTOM:

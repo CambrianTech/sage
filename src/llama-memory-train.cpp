@@ -4,6 +4,11 @@
 #include "llama-memory-hybrid-idx.h"
 
 #include "llama-batch.h"
+#include "llama-memory-hybrid.h"
+
+bool llama_memory_hybrid::seq_rm_attention(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    return get_mem_attn()->seq_rm(seq_id, p0, p1);
+}
 
 
 const char * llama_kv_cache::training_error(const llama_batch & batch, bool flash_attn) const {
@@ -28,9 +33,22 @@ const char * llama_kv_cache::training_error(const llama_batch & batch, bool flas
     return nullptr;
 }
 
-const char * llama_memory_hybrid_idx::training_error(const llama_batch & batch, bool flash_attn) const {
-    if (const char * why = llama_memory_hybrid::training_error(batch, flash_attn)) {
-        return why;
+// the indexer is a side buffer over the attention cells, so it is cut where they are, and its pools regroup from the
+// cut (a reply that cut only the attention left the indexer's layout naming cells the attention had given away:
+// GGML_ASSERT(r >= 0) in the kpool state on the reply's first row, the M5, 2026-12-11)
+bool llama_memory_hybrid_idx::seq_rm_attention(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (mem_idx) {
+        const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
+        if (!mem_idx->seq_rm(seq_id, p0, p1)) {
+            return false;
+        }
+        mem_idx_stale_set(seq_id, stale);
     }
-    return get_mem_idx() ? "indexed hybrid cache row gradients are not supported" : nullptr;
+    return llama_memory_hybrid::seq_rm_attention(seq_id, p0, p1);
+}
+
+const char * llama_memory_hybrid_idx::training_error(const llama_batch & batch, bool flash_attn) const {
+    // the indexer's keys only rank (an I32 top-k builds the attention's mask), so no gradient reaches its cache:
+    // a lesson on it is a lesson on the attention and recurrent memories under it (ggml_backward_mark)
+    return llama_memory_hybrid::training_error(batch, flash_attn);
 }

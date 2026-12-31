@@ -152,7 +152,7 @@ llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
     return nullptr;
 }
 
-static void llama_adapter_lora_build(llama_model & model, const char * path_lora,
+static bool llama_adapter_lora_build(llama_model & model, const char * path_lora,
         llama_adapter_lora & adapter, gguf_context * ctx_gguf, ggml_context * ctx,
         llama_adapter_memory_callback measure, void * user_data, llama_adapter_admission_callback admission = nullptr) {
     // check metadata
@@ -347,6 +347,15 @@ static void llama_adapter_lora_build(llama_model & model, const char * path_lora
             }
         }
 
+        if (adapter.placement == LLAMA_ADAPTER_PLACEMENT_HOST ||
+                (adapter.placement == LLAMA_ADAPTER_PLACEMENT_SHADOW && !llama_buft_maps_host(buft))) {
+            auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (!cpu_dev) {
+                throw std::runtime_error(format("%s: no CPU backend found", __func__));
+            }
+            buft = ggml_backend_dev_buffer_type(cpu_dev);
+        }
+
         LLAMA_LOG_DEBUG("%s: lora for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
 
         ggml_context * dev_ctx = ctx_for_buft(buft);
@@ -381,7 +390,7 @@ static void llama_adapter_lora_build(llama_model & model, const char * path_lora
                     ggml_backend_alloc_ctx_tensors_from_buft_size(entry.second, buft),
                     ggml_backend_buft_is_host(buft), user_data);
         }
-        return;
+        return true;
     }
 
     if (admission) {
@@ -393,7 +402,9 @@ static void llama_adapter_lora_build(llama_model & model, const char * path_lora
                     ggml_backend_alloc_ctx_tensors_from_buft_size(entry.second, buft),
                     ggml_backend_buft_is_host(buft), user_data);
         }
-        if (!accepted) { throw std::runtime_error("adapter residency refused before allocation"); }
+        // A placement refusal is an ordinary result. No buffers or model
+        // registration exist yet. Return through the admission owner directly.
+        if (!accepted) { return false; }
     }
 
     // allocate tensors / buffers and zero
@@ -442,8 +453,10 @@ static void llama_adapter_lora_build(llama_model & model, const char * path_lora
     }
 
     LLAMA_LOG_INFO("%s: loaded %zu tensors from lora file\n", __func__, adapter.ab_map.size()*2);
+    return true;
 }
-static void llama_adapter_lora_init_impl(llama_model & model, const char * path_lora, llama_adapter_lora & adapter,
+
+static bool llama_adapter_lora_init_impl(llama_model & model, const char * path_lora, llama_adapter_lora & adapter,
         llama_adapter_memory_callback measure = nullptr, void * user_data = nullptr,
         llama_adapter_admission_callback admission = nullptr) {
     LLAMA_LOG_INFO("%s: loading lora adapter from '%s' ...\n", __func__, path_lora);
@@ -461,7 +474,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, const char * path_
 
     ggml_context_ptr ctx { ctx_init };
 
-    llama_adapter_lora_build(model, path_lora, adapter, ctx_gguf.get(), ctx.get(), measure, user_data, admission);
+    return llama_adapter_lora_build(model, path_lora, adapter, ctx_gguf.get(), ctx.get(), measure, user_data, admission);
 }
 
 bool llama_adapter_lora_measure(llama_model * model, const char * path,
@@ -504,9 +517,37 @@ void llama_adapter_lora_visit_memory(const llama_adapter_lora * adapter,
 llama_adapter_lora * llama_adapter_lora_init_admitted(llama_model * model, const char * path,
         llama_adapter_admission_callback callback, void * user_data) {
     if (!model || !path || !callback) { return nullptr; }
-    auto * adapter = new llama_adapter_lora(model);
     try {
-        llama_adapter_lora_init_impl(*model, path, *adapter, nullptr, user_data, callback);
+        std::unique_ptr<llama_adapter_lora> adapter(new llama_adapter_lora(model));
+        if (!llama_adapter_lora_init_impl(*model, path, *adapter, nullptr, user_data, callback)) {
+            return nullptr;
+        }
+        return adapter.release();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return nullptr;
+    }
+}
+
+bool llama_buft_maps_host(ggml_backend_buffer_type_t buft) {
+    if (ggml_backend_buft_is_host(buft)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr) {
+        return false;
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    return props.caps.buffer_from_host_ptr;
+}
+
+llama_adapter_lora * llama_adapter_lora_init_placed(llama_model * model, const char * path, llama_adapter_placement placement) {
+    if (!model || !path) { return nullptr; }
+    auto * adapter = new llama_adapter_lora(model);
+    adapter->placement = placement;
+    try {
+        llama_adapter_lora_init_impl(*model, path, *adapter);
         return adapter;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
@@ -625,7 +666,10 @@ int32_t llama_adapter_lora_save(const struct llama_adapter_lora * adapter, const
         gguf_set_arr_data(out.get(), llm_kv(LLM_KV_ADAPTER_ALORA_INVOCATION_TOKENS).c_str(),
             GGUF_TYPE_UINT32, adapter->alora_invocation_tokens.data(), adapter->alora_invocation_tokens.size());
     }
-
+    // Continuum: a version of the adapter it was loaded as (LLAMA_ADAPTER_LINEAGE)
+    if (const auto lineage = adapter->gguf_kv.find(LLAMA_ADAPTER_LINEAGE); lineage != adapter->gguf_kv.end()) {
+        gguf_set_val_str(out.get(), LLAMA_ADAPTER_LINEAGE, lineage->second.c_str());
+    }
 
     for (const auto & [name, ab] : adapter->ab_map) {
         for (const ggml_tensor * src : { ab.a, ab.b }) {

@@ -67,17 +67,14 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
         opt_fail("llama_opt_learn: sequence " + std::to_string(seq) + " has a pending recurrent rollback: finish or drop the draft first");
         return false;
     }
-    // the reply's rows, and the served tail it restores, replay the routing she served them with
-    // (llama-lived-routing.h); with capture on, a span she never served is refused by name, never routed afresh
-    if (model.hparams.n_expert > 0 && !lived_routing.capture) {
-        opt_fail("llama_opt_learn: a lesson on a mixture-of-experts base replays the routing she served, and this context "
-            "records none: turn on llama_set_routing_capture before she serves");
-        return false;
-    }
+    // the reply's rows, and the served tail it restores, replay the routing she served them with where she lived them
+    // (llama-lived-routing.h). A reply she never served (a reviewed correction is exactly that) routes afresh, as every
+    // forward of a mixture-of-experts base does: refusing it refused every correction on the M5's base (2026-12-08:
+    // "positions in [705, 712) its serving never routed", each reviewed lesson, never one learned).
     if (lived_routing.capture && !pin_lived(seq, n_cached, std::max(n, n_restore))) {
-        opt_fail("llama_opt_learn: sequence " + std::to_string(seq) + " has positions in [" + std::to_string(n_cached) + ", "
-            + std::to_string(n_cached + std::max(n, n_restore)) + ") its serving never routed; a lesson replays only what she lived");
-        return false;
+        LLAMA_LOG_INFO("%s: sequence %d positions [%d, %d) were not all served here: the rows she served replay, the rest route afresh\n",
+            __func__, seq, (int) n_cached, (int) (n_cached + std::max(n, n_restore)));
+        pin_span(seq, n_cached, std::max(n, n_restore));
     }
     // her stable recurrent state at the served prefix, for the restore
     std::vector<uint8_t> snap;
@@ -90,7 +87,7 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
             return false;
         }
     }
-    if (attn != nullptr && !attn->seq_rm(seq, n_cached, -1)) {
+    if (attn != nullptr && !memory->seq_rm_attention(seq, n_cached, -1)) {
         opt_fail("llama_opt_learn: could not drop sequence " + std::to_string(seq) + "'s cells past " + std::to_string(n_cached));
         clear_pin();
         return false;
@@ -103,7 +100,7 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
     state->labels.assign(labels, labels + n);
     state->snapshot = std::move(snap);
     state->recurrent = recr;
-    state->attention = attn;
+    state->attention = attn != nullptr ? memory.get() : nullptr;
     state->chunk_tokens = n_batch();
     state->batch = llama_batch_init_impl(std::max<int32_t>(n_batch(), n), 0, 1);
     state->result = result;
@@ -118,6 +115,7 @@ bool llama_context::opt_learn_begin(llama_seq_id seq, llama_pos n_cached, const 
 // existing stable-restoration path; no optimizer, KV, or completed update is discarded.
 bool llama_context::opt_learn_drain() {
     if (!opt_reply) { return false; }
+    if (opt_reply_drained_away()) { return true; } // Continuum: llama-context-learn-park.cpp
     if (opt_reply->graph_preparing) {
         ggml_opt_alloc_cancel(opt_ctx);
         opt_reply->graph_preparing = false;
@@ -149,6 +147,15 @@ bool llama_context::opt_learn_drain() {
     return true;
 }
 
+void llama_context::opt_shadow_quarantine() {
+    ggml_opt_eval_quarantine(opt_ctx);
+    if (opt_shadow) {
+        auto * shadow = const_cast<llama_adapter_lora *>(opt_shadow);
+        shadow->restore_quarantined = true;
+        loras->erase(shadow);
+    }
+}
+
 bool llama_context::opt_learn_needs_gradient() const {
     return opt_reply && !opt_reply->restoring && opt_reply->cursor < opt_reply->n_train;
 }
@@ -160,6 +167,7 @@ llama_opt_learn_status llama_context::opt_learn_step() {
         opt_fail("no live reply is active");
         return LLAMA_OPT_LEARN_FAILED;
     }
+    if (opt_reply_is_away()) { return LLAMA_OPT_LEARN_AWAY; } // Continuum: llama-context-learn-park.cpp
     auto & s = *opt_reply;
     if (!opt_tiles_past_ubatch()) { return LLAMA_OPT_LEARN_MORE; } // Continuum: a reply past one ubatch walks in tiles (llama-context-learn-tiles.cpp)
     if (s.graph_meta) {
@@ -188,12 +196,7 @@ llama_opt_learn_status llama_context::opt_learn_step() {
             // Release graph custody only after quiescence. Preserve uncertain writes,
             // quarantine the shadow, and restore the served sequence with stable weights.
             s.failure = "learning graph failed; parameter effects uncertain; shadow quarantined";
-            ggml_opt_eval_quarantine(opt_ctx);
-            if (opt_shadow) {
-                auto * shadow = const_cast<llama_adapter_lora *>(opt_shadow);
-                shadow->restore_quarantined = true;
-                loras->erase(shadow);
-            }
+            opt_shadow_quarantine();
             s.graph_meta.reset();
             s.graph_result->reset();
             s.cursor = s.n_train;
@@ -209,7 +212,7 @@ llama_opt_learn_status llama_context::opt_learn_step() {
     if (!s.restoring && s.cursor >= s.n_train) {
         s.restoring = true;
         s.cursor = 0;
-        bool restored = s.attention == nullptr || s.attention->seq_rm(s.seq, s.prefix, -1);
+        bool restored = s.attention == nullptr || s.attention->seq_rm_attention(s.seq, s.prefix, -1);
         if (s.recurrent != nullptr) {
             synchronize();
             restored = restored && state_seq_set_data(s.seq, s.snapshot.data(), s.snapshot.size(),

@@ -14,6 +14,9 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+// the Q slots of a threadgroup are Q query heads of ONE query row instead of Q query rows of one head: heads that share
+// a K/V head and the row's selection, so each listed K and V row is read once for all of them
+constant bool    FC_flash_attn_ext_vec_has_heads  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -43,6 +46,10 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * rows,
+        constant ggml_metal_kargs_kv_pages & pg,  // Continuum fork (paged tensors)
+        device const int64_t * pages_k,
+        device const int64_t * pages_v,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         GGML_VSIMD_ARGS_T(uint)) {
@@ -67,7 +74,13 @@ kernel void kernel_flash_attn_ext_vec(
     const short iwg = tgpig[2]%NWG;
 
     const ushort iq3 = tgpig[2]/NWG;
-    const ushort iq2 = tgpig[1];
+    // a slot's query row and query head: slots step over rows (QR = Q) or over heads (QH = Q)
+    const ushort QR = FC_flash_attn_ext_vec_has_heads ? 1 : Q;
+    const ushort QH = FC_flash_attn_ext_vec_has_heads ? Q : 1;
+#define SLOT_ROW(qq)  (iq1*QR + (FC_flash_attn_ext_vec_has_heads ? 0 : (qq)))
+#define SLOT_HEAD(qq) (iq2 + (FC_flash_attn_ext_vec_has_heads ? (qq) : 0))
+
+    const ushort iq2 = tgpig[1]*QH;
     const ushort iq1 = tgpig[0];
 
     constexpr short DK4 = DK/4;
@@ -106,21 +119,28 @@ kernel void kernel_flash_attn_ext_vec(
     // store the result for all queries in shared memory (the O matrix from the paper)
     so4 += tiisg;
 
+    // Continuum fork (paged tensors): this head's offset in K and V; a tile of C rows is resolved through its page (a
+    // page holds whole tiles), a listed row through its own, and the pad buffer of the last partial tile directly
+    uint64_t k_head = 0;
+    uint64_t v_head = 0;
+    uint64_t k_page_bytes = pg.k_page_bytes;
+    uint64_t v_page_bytes = pg.v_page_bytes;
+
     {
-        q += iq1*Q*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
+        q += iq1*QR*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
 
         const short ikv2 = iq2/(args.ne02/args.ne_12_2);
         const short ikv3 = iq3/(args.ne03/args.ne_12_3);
 
-        k += ikv2*args.nb12 + ikv3*args.nb13;
-        v += ikv2*args.nb22 + ikv3*args.nb23;
+        k_head = (uint64_t) ikv2*args.nb12 + (uint64_t) ikv3*args.nb13;
+        v_head = (uint64_t) ikv2*args.nb22 + (uint64_t) ikv3*args.nb23;
     }
 
     // load Q query rows to shared memory
     {
         for (short qq = 0; qq < Q; ++qq) {
-            const int iq1_q = iq1*Q + qq;
-            device const float4 * q4 = (device const float4 *) ((device const char *) q + qq*args.nb01);
+            const int iq1_q = SLOT_ROW(qq);
+            device const float4 * q4 = (device const float4 *) ((device const char *) q + qq*(FC_flash_attn_ext_vec_has_heads ? args.nb02 : args.nb01));
             if (iq1_q < args.ne01) {
                 for (short i = tiisg; i < PK4; i += NW) {
                     if (i < DK4) {
@@ -166,7 +186,7 @@ kernel void kernel_flash_attn_ext_vec(
         const short ty = tiisg/NL;
 
         // pointer to the mask
-        device const half * pm_base = (device const half *) (mask + iq1*Q*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
+        device const half * pm_base = (device const half *) (mask + iq1*QR*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
 
         // sparse indices: the list of finite mask entries per query row
         // the sparse path requires Q == 1 (enforced by the host)
@@ -179,8 +199,9 @@ kernel void kernel_flash_attn_ext_vec(
         // K/V row list of the current slice (ggml_flash_attn_ext_rows)
         // with kv_rows, the loop below runs over the mask columns (args.ne11) and the K/V cache rows
         // are read indirectly through the list. negative entries are padding, their mask is -INF
+        // with the sparse lists too, the loop runs over the finite mask columns and each column names its cache row
         device const int * rows_list = FC_flash_attn_ext_vec_has_rows ?
-            (device const int *) idx + (int64_t)(iq3%args.ne33)*args.ne11 : nullptr;
+            (device const int *) rows + (int64_t)(iq3%args.ne33)*args.ne_rows : nullptr;
 
         float slope = 1.0f;
 
@@ -206,7 +227,7 @@ kernel void kernel_flash_attn_ext_vec(
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                 // padded query rows clamp to row 0 of the mask to avoid OOB; their scores
                 // are forced to -inf below, so the values never affect the result.
-                pm[qq] = pm_base + ((iq1*Q + qq) < args.ne01 ? qq*(args.nb31/sizeof(half)) : -iq1*Q*(args.nb31/sizeof(half)));
+                pm[qq] = pm_base + (SLOT_ROW(qq) < args.ne01 ? (SLOT_ROW(qq) - iq1*QR)*(args.nb31/sizeof(half)) : -iq1*QR*(args.nb31/sizeof(half)));
             }
 
             // the last partial chunk uses the pad buffer as source
@@ -223,6 +244,11 @@ kernel void kernel_flash_attn_ext_vec(
                 k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
                 v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
 
+                k_head = 0;
+                v_head = 0;
+                k_page_bytes = 0;
+                v_page_bytes = 0;
+
                 if (!FC_flash_attn_ext_vec_has_mask) {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         if (ic + tiisg >= args.ne11) {
@@ -232,7 +258,7 @@ kernel void kernel_flash_attn_ext_vec(
                 } else {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         pm[qq] = (device const half *) (mask) +
-                            (iq1*Q + qq)*C +
+                            SLOT_ROW(qq)*C +
                             (iq2%args.ne32)*(C*args.ne31) +
                             (iq3%args.ne33)*(C*args.ne31*args.ne32);
                     }
@@ -247,7 +273,7 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
                     const short i = ii*NW + tiisg;
 
-                    spidx[i] = FC_flash_attn_ext_vec_has_rows ? rows_list[ic + i] : pidx[ic + i];
+                    spidx[i] = FC_flash_attn_ext_vec_has_sparse ? pidx[ic + i] : rows_list[ic + i];
                 }
                 vsimd_barrier(tiisg);
             }
@@ -256,7 +282,7 @@ kernel void kernel_flash_attn_ext_vec(
                 if (FC_flash_attn_ext_vec_has_sparse) {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         const int i11 = spidx[tiisg];
-                        if ((iq1*Q + qq) < args.ne01 && i11 >= 0) {
+                        if (SLOT_ROW(qq) < args.ne01 && i11 >= 0) {
                             sm[qq*C + tiisg] = pm[qq][i11];
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
@@ -265,7 +291,7 @@ kernel void kernel_flash_attn_ext_vec(
                 } else if (FC_flash_attn_ext_vec_has_rows) {
                     // the mask is compact: column ic maps to cache row spidx[tiisg]
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                        if ((iq1*Q + qq) < args.ne01) {
+                        if (SLOT_ROW(qq) < args.ne01) {
                             sm[qq*C + tiisg] = pm[qq][ic + tiisg];
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
@@ -273,7 +299,7 @@ kernel void kernel_flash_attn_ext_vec(
                     }
                 } else {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                        if ((iq1*Q + qq) < args.ne01) {
+                        if (SLOT_ROW(qq) < args.ne01) {
                             sm[qq*C + tiisg] = pm[qq][ic + tiisg];
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
@@ -282,7 +308,7 @@ kernel void kernel_flash_attn_ext_vec(
                 }
             } else {
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    if ((iq1*Q + qq) >= args.ne01) {
+                    if (SLOT_ROW(qq) >= args.ne01) {
                         sm[qq*C + tiisg] = -MAXHALF;
                     }
                 }
@@ -301,12 +327,16 @@ kernel void kernel_flash_attn_ext_vec(
                 }
             }
 
+            // this tile's rows of K and V, where they lie (a listed row is resolved on its own below)
+            device const char * kt = paged_at(k, pg.k_view_offs, k_head + (uint64_t) ic*args.nb11, pages_k, k_page_bytes);
+            device const char * vt = paged_at(v, pg.v_view_offs, v_head + (uint64_t) ic*args.nb21, pages_v, v_page_bytes);
+
             // Q*K^T
             {
                 device      const k4_t * pk4 = nullptr;
 
                 if (!FC_flash_attn_ext_vec_has_sparse && !FC_flash_attn_ext_vec_has_rows) {
-                    pk4 = (device const k4_t *) (k + ic*args.nb11);
+                    pk4 = (device const k4_t *) kt;
 
                     pk4 += ty*NS10/4 + tx;
                 }
@@ -322,10 +352,13 @@ kernel void kernel_flash_attn_ext_vec(
                 FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                     if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
                         // the KV rows are gathered from the index list; -1 entries are padding
-                        const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+                        int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+                        if (FC_flash_attn_ext_vec_has_sparse && FC_flash_attn_ext_vec_has_rows && i11 >= 0) {
+                            i11 = rows_list[i11]; // a finite mask column to the cache row it names
+                        }
                         if (i11 >= 0) {
                             if (is_same<kd4_t, k4_t>::value) {
-                                device const k4_t * pk4s = (device const k4_t *) (k + i11*args.nb11) + tx;
+                                device const k4_t * pk4s = (device const k4_t *) paged_at(k, pg.k_view_offs, k_head + (uint64_t) i11*args.nb11, pages_k, k_page_bytes) + tx;
                                 FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                                     const k4_t k_elem = pk4s[ii*NL];
                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
@@ -333,7 +366,7 @@ kernel void kernel_flash_attn_ext_vec(
                                     }
                                 }
                             } else {
-                                device const kd4_t * pk = (device const kd4_t *) (k + i11*args.nb11);
+                                device const kd4_t * pk = (device const kd4_t *) paged_at(k, pg.k_view_offs, k_head + (uint64_t) i11*args.nb11, pages_k, k_page_bytes);
 
                                 k4_t mk;
 
@@ -356,7 +389,7 @@ kernel void kernel_flash_attn_ext_vec(
                             }
                         }
                     } else {
-                        device const kd4_t * pk = (device const kd4_t *) (k + ((ic + NE*cc + ty)*args.nb11));
+                        device const kd4_t * pk = (device const kd4_t *) (kt + (NE*cc + ty)*args.nb11);
 
                         k4_t mk;
 
@@ -466,10 +499,13 @@ kernel void kernel_flash_attn_ext_vec(
                 if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
                         // the KV rows are gathered from the index list; -1 entries are padding
-                        const int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+                        int i11 = (FC_flash_attn_ext_vec_has_rows && use_pad) ? (ic + NE*cc + ty) : spidx[NE*cc + ty];
+                        if (FC_flash_attn_ext_vec_has_sparse && FC_flash_attn_ext_vec_has_rows && i11 >= 0) {
+                            i11 = rows_list[i11]; // a finite mask column to the cache row it names
+                        }
                         if (i11 >= 0) {
                             if (is_same<vd4_t, v4_t>::value) {
-                                device const v4_t * pv4 = (device const v4_t *) (v + i11*args.nb21);
+                                device const v4_t * pv4 = (device const v4_t *) paged_at(v, pg.v_view_offs, v_head + (uint64_t) i11*args.nb21, pages_v, v_page_bytes);
 
                                 pv4 += tx;
 
@@ -480,7 +516,7 @@ kernel void kernel_flash_attn_ext_vec(
                                     }
                                 }
                             } else {
-                                device const vd4_t * pv4 = (device const vd4_t *) (v + i11*args.nb21);
+                                device const vd4_t * pv4 = (device const vd4_t *) paged_at(v, pg.v_view_offs, v_head + (uint64_t) i11*args.nb21, pages_v, v_page_bytes);
 
                                 FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
                                     const short i = ii*NL + tx;
@@ -497,7 +533,7 @@ kernel void kernel_flash_attn_ext_vec(
                         }
                     }
                 } else if (is_same<vd4_t, v4_t>::value) {
-                    device const v4_t * pv4 = (device const v4_t *) (v + ic*args.nb21);
+                    device const v4_t * pv4 = (device const v4_t *) vt;
 
                     pv4 += ty*NS20/4 + tx;
 
@@ -511,7 +547,7 @@ kernel void kernel_flash_attn_ext_vec(
                     }
                 } else {
                     FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
-                        device const vd4_t * pv4 = (device const vd4_t *) (v + ((ic + NE*cc + ty)*args.nb21));
+                        device const vd4_t * pv4 = (device const vd4_t *) (vt + (NE*cc + ty)*args.nb21);
 
                         FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
                             const short i = ii*NL + tx;
@@ -580,7 +616,7 @@ kernel void kernel_flash_attn_ext_vec(
         if (FC_flash_attn_ext_vec_has_sinks && iwg == 0) {
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                 const float m = M[qq];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+                const float s = tiisg == 0 ? ((device const float *) sinks)[SLOT_HEAD(qq)] : -FLT_MAX/2;
 
                 const float m_new = vsimd_max(tiisg, max(M[qq], s));
 
@@ -657,12 +693,12 @@ kernel void kernel_flash_attn_ext_vec(
         device float  * dst1 = (device float  *) dst + nrows*DV*NWG; // the S and M are stored after the results
 
         FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-            const int iq1_q = iq1*Q + qq;
+            const int iq1_q = SLOT_ROW(qq);
             if (iq1_q >= args.ne01) {
                 continue;
             }
 
-            const int64_t rid = iq3*args.ne2*args.ne1 + iq2 + iq1_q*args.ne1;
+            const int64_t rid = iq3*args.ne2*args.ne1 + SLOT_HEAD(qq) + iq1_q*args.ne1;
 
             const float Sval = NWG == 1 ? (ss[2*qq + 0] == 0.0f ? 0.0f : 1.0f/ss[2*qq + 0]) : 1.0f;
 
@@ -681,6 +717,8 @@ kernel void kernel_flash_attn_ext_vec(
         }
     }
 
+#undef SLOT_ROW
+#undef SLOT_HEAD
 #undef NWG
 #undef NSG
 #undef NS10

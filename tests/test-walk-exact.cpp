@@ -22,8 +22,14 @@
 #include "llama.h"
 #include "../src/llama-adapter.h"
 #include "../src/llama-context.h"
+#include "../src/llama-graph.h"
+#include "../src/llama-io.h"
+#include "../src/llama-context-learn-tiles.h"
+#include "../src/llama-model.h"
 #include "../src/llama-memory-hybrid.h"
+#include "../src/llama-memory-hybrid-idx.h"
 #include "../src/llama-memory-recurrent.h"
+#include "../src/llama-persona.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,12 +40,71 @@
 #include <string>
 #include <chrono>
 #include <vector>
+#include <memory>
 #include <functional>
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <new>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
+#include <windows.h>
+#endif
+
+// Whole anonymous pages a test attaches a mind's storage to, given back when it goes: at least `want` bytes, none for 0.
+struct test_pages {
+    void * base = nullptr;
+    size_t bytes = 0;
+
+    explicit test_pages(size_t want) {
+        if (want == 0) {
+            return;
+        }
+#if defined(_WIN32)
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        const size_t page = (size_t) info.dwPageSize;
+        bytes = (want + page - 1) / page * page;
+        base = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        const size_t page = (size_t) getpagesize();
+        bytes = (want + page - 1) / page * page;
+        void * mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : mapped;
+#endif
+    }
+    ~test_pages() {
+        if (base == nullptr) {
+            return;
+        }
+#if defined(_WIN32)
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, bytes);
+#endif
+    }
+    test_pages(const test_pages &) = delete;
+    test_pages & operator=(const test_pages &) = delete;
+};
+
+// WALK_LIVE_NO_HOST_MEMORY: this process refuses one allocation of exactly this many bytes, after letting some through
+// A vector may ask operator new for more than its payload (alignment).
+// Measure that request on this thread with the same empty vector and resize.
+static thread_local size_t * observed_request = nullptr;
+static thread_local size_t refuse_bytes = 0;
+static thread_local int refuse_after = 0;
+void * operator new(size_t bytes) {
+    if (observed_request) { *observed_request = bytes; }
+    if (refuse_bytes != 0 && bytes == refuse_bytes && refuse_after-- == 0) { refuse_bytes = 0; throw std::bad_alloc(); }
+    if (void * at = malloc(bytes ? bytes : 1)) { return at; }
+    throw std::bad_alloc();
+}
+void operator delete(void * at) noexcept { free(at); }
+void operator delete(void * at, size_t) noexcept { free(at); }
 
 // The test drives the labelled public llama_batch (llama_opt_batch_init, decoded by walk_decode below); upstream removed
 // common_batch_clear/common_batch_add with the move to llama_batch_ext, so the test keeps its own two.
@@ -66,6 +131,9 @@ static int32_t walk_decode(llama_context * ctx, const llama_batch & batch) {
 }
 
 static const float    LR     = 1e-3f; // an SGD step is linear in the gradient at any lr
+// what a step is read off as is the weights' own difference: weights that are not zero to start with round a small step
+// away, and with it every error in it (2026-12-27: 1e-3 read a walk as 0 apart), so those take a step of their own size
+static float          g_lr   = LR;
 static const uint32_t WINDOW = 512;
 // the window a step trains: WINDOW for every case but the device refusal (6), whose horizon must
 // change the chunk graph's size, which a window this short does not
@@ -74,7 +142,7 @@ static uint32_t g_window = WINDOW;
 
 static ggml_opt_optimizer_params sgd_pars(void *) {
     ggml_opt_optimizer_params p = ggml_opt_get_default_optimizer_params(nullptr);
-    p.sgd.alpha = LR;
+    p.sgd.alpha = g_lr;
     p.sgd.wd    = 0.0f;
     return p;
 }
@@ -569,6 +637,77 @@ static void adapter_switch_bench(const common_params & params, llama_model * mod
     llama_adapter_lora_free(b);
 }
 // one SGD step from the fresh adapter: the step itself, -lr * the gradient it took
+// WALK_LIVE_FROZEN=<its scale>,<the shadow's scale>: she wears another gene through the whole lesson, as a mind who has
+// learned before does. It is read by her context, her reply and the restore, and only the shadow is trained.
+// WALK_LIVE_FROZEN_ON_SEQ: her own sequence names it, as serving names a mind's genes; else the context's set holds it.
+static llama_adapter_lora * g_frozen       = nullptr;
+static float                g_frozen_scale = 0.0f;
+static float                g_shadow_scale = 1.0f;
+// WALK_LIVE_PARENT (with WALK_LIVE_FROZEN and WALK_LIVE_FROZEN_ON_SEQ): the shadow is a gene she wears, further on. Her
+// sequence names that parent at the shadow's scale; her labelled rows wear the shadow in its place, and no row wears both.
+static llama_adapter_lora * g_parent       = nullptr;
+
+// her own genes, named on the sequence she is bound to
+static bool names_hers(llama_context * ctx, llama_seq_id seq) {
+    std::vector<llama_adapter_lora *> named;
+    std::vector<float> scaled;
+    if (g_frozen) { named.push_back(g_frozen); scaled.push_back(g_frozen_scale); }
+    if (g_parent) { named.push_back(g_parent); scaled.push_back(g_shadow_scale); }
+    return llama_set_seq_adapters_lora(ctx, seq, named.data(), named.size(), scaled.data()) == 0;
+}
+
+// She was moved from sequence `from` to `to`: a bind moves her cache, and her genes are named where she is now (Codex on
+// CUDA, 2026-12-27: left behind, the mind that took her sequence wore them)
+static void genes_follow(llama_context * ctx, llama_seq_id from, llama_seq_id to) {
+    if (!getenv("WALK_LIVE_FROZEN_ON_SEQ") || from == to) { return; }
+    llama_clear_seq_adapters_lora(ctx, from);
+    GGML_ASSERT(names_hers(ctx, to));
+}
+
+// what she wears in a lesson: the shadow, and the frozen gene beside it. No shadow: her stable set.
+static bool wears(llama_context * ctx, llama_adapter_lora * shadow) {
+    std::vector<llama_adapter_lora *> set;
+    std::vector<float> scales;
+    if (shadow) { set.push_back(shadow); scales.push_back(g_shadow_scale); }
+    if (getenv("WALK_LIVE_FROZEN_ON_SEQ")) {
+        if (!names_hers(ctx, 0)) { return false; }
+    } else if (g_frozen) { set.push_back(g_frozen); scales.push_back(g_frozen_scale); }
+    return llama_set_adapters_lora(ctx, set.data(), set.size(), scales.data()) == 0;
+}
+
+// `from` moved by up to `by` in every B, saved at `path`: what a gene is some lessons on
+static void write_moved(llama_model * model, const std::string & from, const std::string & path, float by, uint32_t seed) {
+    llama_adapter_lora * adapter = llama_adapter_lora_init(model, from.c_str());
+    GGML_ASSERT(adapter != nullptr);
+    std::map<std::string, ggml_tensor *> sorted;
+    for (const auto & [name, w] : adapter->ab_map) { sorted[name] = w.b; }
+    uint32_t lcg = seed;
+    for (const auto & [name, b] : sorted) {
+        std::vector<float> values(ggml_nelements(b));
+        ggml_backend_tensor_get(b, values.data(), 0, ggml_nbytes(b));
+        for (float & v : values) {
+            lcg = lcg * 1664525u + 1013904223u;
+            v += ((float) (lcg >> 16) / 65536.0f - 0.5f) * 2.0f * by;
+        }
+        ggml_backend_tensor_set(b, values.data(), 0, ggml_nbytes(b));
+    }
+    GGML_ASSERT(llama_adapter_lora_save(adapter, path.c_str()) == 0);
+    llama_adapter_lora_free(adapter);
+}
+
+// a gene that says something: a fresh one's B is zero, so its scale and its loss would show in nothing
+static void write_spoken(llama_model * model, const std::string & path, const std::vector<std::string> & targets, uint32_t seed) {
+    GGML_ASSERT(common_lora_write_fresh(model, path, 8, 16, targets, seed));
+    write_moved(model, path, path, 0.25f, seed);
+}
+
+// how far `a` is from `ref`, of its length
+static double apart_of(const std::vector<float> & a, const std::vector<float> & ref) {
+    double off = 0.0, all = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) { off += std::pow((double) a[i] - ref[i], 2); all += std::pow((double) ref[i], 2); }
+    return std::sqrt(off/all);
+}
+
 static std::vector<float> step_delta(const common_params & params, llama_model * model, const std::string & init,
                                      const std::vector<llama_token> & tokens, const std::vector<uint8_t> & labelled,
                                      uint32_t chunk, bool exact, size_t host_budget = 0, size_t * host_bytes = nullptr,
@@ -582,14 +721,14 @@ static std::vector<float> step_delta(const common_params & params, llama_model *
     if (g_pinned) { // the lesson's routing as it was lived, replayed by every graph that trains its rows
         GGML_ASSERT(llama_set_pinned_experts(ctx, 0, g_pinned->n_layer, g_pinned->n_used, 0, g_pinned->n_pos, g_pinned->ids.data()));
     }
-    float scale = 1.0f;
-    GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+    GGML_ASSERT(wears(ctx, adapter));
     llama_opt_params lopt{};
     lopt.n_ctx_train     = 0;
     lopt.param_filter    = llama_opt_param_filter_all;
     lopt.get_opt_pars    = sgd_pars;
     lopt.optimizer_type  = GGML_OPT_OPTIMIZER_TYPE_SGD;
     lopt.adapter         = adapter;
+    lopt.replaces        = g_parent;
     lopt.walk_exact      = exact;
     lopt.walk_horizon    = g_walk_horizon;
     lopt.recompute       = g_recompute;
@@ -992,6 +1131,153 @@ static void lesson_rows_decode(const common_params & params, llama_model * model
     GGML_ASSERT(same_step(compare("three shares, the last refused then retried, vs three shares", run(retried), shares)));
 }
 
+// portable: the training-cost checks read them on every host, the block tests only where a file maps
+// a cost's rows summed: device compute required and held, the walk's host memory
+struct cost_rows {
+    size_t device = 0, held = 0, walk_host = 0;
+};
+
+static void sum_cost_row(const llama_adapter_lora *, const char *, const char *, const char * kind, size_t bytes, bool host, void * ud) {
+    auto * rows = static_cast<cost_rows *>(ud);
+    if (!host && strcmp(kind, "shared_compute_required") == 0) { rows->device += bytes; }
+    if (!host && strcmp(kind, "shared_compute_held") == 0) { rows->held += bytes; }
+    if (strcmp(kind, "walk_host_required") == 0) { rows->walk_host += bytes; }
+}
+
+// what this catches (Cormac, sinks on the in-place step, llama-graph-lesson.cpp): a lesson's K/V gradient is sunk into its
+// own rows, which is right only while they are the last rows its view reads (llama-kv-cache-lesson.cpp places them
+// there). Against explicit attention, whose backward reads K/V whole and has no sinks, her step agrees when her cells
+// sit alone, interleave with a neighbour's, fill the holes a rewind left below a neighbour, and come from a restored
+// resident. Placing and trimming leave the forward unchanged: the lesson decode's logits equal the same decode's
+// unlabelled, which places its rows as serving always has.
+static void lesson_sunk_matches_explicit(const common_params & params, llama_model * model, const std::string & init,
+                                         const std::vector<llama_token> & tokens) {
+    const int32_t context = 64, reply = 32, neighbour = 48;
+    enum class cells { alone, scattered, holes, restored };
+    static const char * names[] = { "alone", "beside a neighbour", "in a rewind's holes", "restored" };
+    struct outcome { std::vector<float> delta, logits, beside; };
+    std::vector<uint8_t> resident[2]; // her served context, saved by each attention's `alone` run for its restored one
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    auto run = [&](bool flash, cells layout, bool labelled) {
+        auto cp = common_context_params_to_llama(params);
+        cp.n_ctx = 512;
+        cp.n_batch = cp.n_ubatch = 128;
+        cp.n_seq_max = 2;
+        cp.kv_unified = true;
+        cp.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cp.type_k = cp.type_v = GGML_TYPE_F32;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        llama_adapter_lora * adapter = llama_adapter_lora_init(model, init.c_str());
+        float scale = 1.0f;
+        GGML_ASSERT(ctx && adapter && llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+        llama_opt_params op{};
+        op.param_filter = llama_opt_param_filter_all;
+        op.get_opt_pars = sgd_pars;
+        op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+        op.adapter = adapter;
+        GGML_ASSERT(llama_opt_init(ctx, model, op));
+        const auto before = adapter_params(adapter);
+        llama_batch batch = llama_opt_batch_init(128);
+        auto serve = [&](llama_seq_id seq, int32_t from, int32_t n, int32_t tok0) {
+            walk_batch_clear(batch);
+            for (int32_t i = 0; i < n; ++i) {
+                walk_batch_add(batch, tokens[tok0 + from + i], from + i, {seq}, false);
+            }
+            GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        };
+        switch (layout) {
+            case cells::alone:
+                serve(0, 0, context, 0);
+                resident[flash] = sequence_state(ctx, 0);
+                break;
+            case cells::scattered:
+                for (int32_t c = 0; c < context; c += 16) {
+                    serve(0, c, 16, 0);
+                    serve(1, c, 16, 1000);
+                }
+                break;
+            case cells::holes:
+                // her context and more, a neighbour's above it, her sequence rewound whole (a recurrent part cannot be cut
+                // back) and her context served again: it fills the lowest holes, and a reply's worth stays open below the
+                // neighbour's cells, where a search from her head would put the lesson; it lands above both
+                serve(0, 0, context + reply, 0);
+                serve(1, 0, neighbour, 1000);
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+                serve(0, 0, context, 0);
+                break;
+            case cells::restored:
+                serve(1, 0, neighbour, 1000);
+                GGML_ASSERT(!resident[flash].empty());
+                GGML_ASSERT(llama_state_seq_set_data(ctx, resident[flash].data(), resident[flash].size(), 0) == resident[flash].size());
+                break;
+        }
+        if (labelled) {
+            GGML_ASSERT(llama_opt_lesson(ctx, reply));
+        }
+        // where a neighbour holds cells, his own reply rides the lesson's decode: a run of his beside a run of hers, two
+        // query slices where serving gathers each mind's cells (kv_rows)
+        const int32_t his_at = layout == cells::scattered ? context : layout == cells::alone ? -1 : neighbour;
+        walk_batch_clear(batch);
+        for (int32_t i = 0; i < reply; ++i) {
+            const int32_t at = context + i;
+            // every row outputs, labelled or not: the logits' matmul then has one shape on both sides (a backend picks a
+            // quantized head's kernel by its row count: CUDA's 1-row and 32-row paths differ by ~0.06 on the 0.5B)
+            walk_batch_add(batch, tokens[at], at, {0}, true);
+            if (labelled) {
+                batch.label[batch.n_tokens - 1] = tokens[at + 1];
+            }
+        }
+        for (int32_t i = 0; his_at >= 0 && i < reply; ++i) {
+            walk_batch_add(batch, tokens[1000 + his_at + i], his_at + i, {1}, true);
+        }
+        GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        std::fill(batch.label, batch.label + batch.n_tokens, -1);
+        const float * l = llama_get_logits_ith(ctx, reply - 1);
+        outcome out;
+        out.logits.assign(l, l + n_vocab);
+        if (his_at >= 0) {
+            const float * b = llama_get_logits_ith(ctx, 2*reply - 1);
+            out.beside.assign(b, b + n_vocab);
+        }
+        out.delta = adapter_params(adapter);
+        for (size_t i = 0; i < out.delta.size(); ++i) {
+            out.delta[i] -= before[i];
+        }
+        llama_opt_batch_free(batch);
+        llama_free(ctx);
+        llama_adapter_lora_free(adapter);
+        return out;
+    };
+    printf("a lesson sunk into its own rows vs explicit attention (no sinks), f32 cache:\n");
+    for (cells layout : { cells::alone, cells::scattered, cells::holes, cells::restored }) {
+        const auto served   = run(true, layout, false);
+        const auto sunk     = run(true, layout, true);
+        const auto explicit_ = run(false, layout, true);
+        char what[160];
+        snprintf(what, sizeof(what), "her cells %s: flash attention sunk vs explicit attention", names[(int) layout]);
+        GGML_ASSERT(same_step(compare(what, sunk.delta, explicit_.delta)));
+        double worst = 0.0;
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            worst = std::max(worst, (double) std::fabs(sunk.logits[i] - served.logits[i]));
+        }
+        double vs_explicit = 0.0;
+        for (int32_t i = 0; i < n_vocab; ++i) {
+            vs_explicit = std::max(vs_explicit, (double) std::fabs(sunk.logits[i] - explicit_.logits[i]));
+        }
+        double his = 0.0;
+        for (size_t i = 0; i < sunk.beside.size(); ++i) {
+            his = std::max(his, (double) std::fabs(sunk.beside[i] - served.beside[i]));
+        }
+        printf("    the lesson decode's logits vs the same decode unlabelled: max |diff| %.3g (vs explicit attention %.3g)%s\n",
+               worst, vs_explicit, sunk.beside.empty() ? "" : "; her neighbour's reply in the same decode:");
+        if (!sunk.beside.empty()) {
+            printf("      max |diff| %.3g\n", his);
+        }
+        GGML_ASSERT(worst < 1e-3 && his < 1e-3);
+    }
+    printf("  a lesson's K/V gradient sunk into its own rows steps as explicit attention, wherever her cells are: OK\n");
+}
+
 #if defined(__unix__) || defined(__APPLE__)
 // Her optimizer state in her gene's block (MIND-PARTS §8c point 3): a file-backed mapping, its first page the header
 // holding the committed step count, the optimizer's tensors after it. Mapped for the whole test, never unmapped.
@@ -1000,9 +1286,11 @@ struct lesson_block {
     void *      base     = nullptr;
     size_t      cap      = 0;
     bool        restored = false;
+    int         given    = 0; // how many optimizers were placed in this block
     static const size_t header = 16384; // one page on every host this runs on, so the tensors start page-aligned
     static bool give(size_t bytes, uint64_t layout, size_t alignment, llama_opt_block * out, void * ud) {
         auto * b = static_cast<lesson_block *>(ud);
+        ++b->given;
         if (header % alignment != 0 || header + bytes > b->cap) { return false; }
         auto * words = static_cast<uint64_t *>(b->base);
         if (b->restored && words[1] != layout) { return false; } // written for another layout: refused
@@ -1012,6 +1300,18 @@ struct lesson_block {
         out->steps    = static_cast<int64_t *>(b->base); // word 0: the steps; word 1: the layout
         out->restored = b->restored;
         return true;
+    }
+    // a fresh file of `cap` bytes past the header, mapped shared for the whole test
+    static lesson_block mapped(const std::string & path, size_t cap) {
+        lesson_block b;
+        b.path = path;
+        b.cap  = header + cap;
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        GGML_ASSERT(fd >= 0 && ftruncate(fd, (off_t) b.cap) == 0);
+        b.base = mmap(nullptr, b.cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        GGML_ASSERT(b.base != MAP_FAILED);
+        close(fd);
+        return b;
     }
     // demote: everything written back to its file, its resident pages given up; the next read faults them in
     void demote() const {
@@ -1031,16 +1331,7 @@ struct lesson_block {
 static void lesson_block_decode(const common_params & params, llama_model * model, const std::string & init,
                                 const std::vector<llama_token> & tokens) {
     const int32_t context = 64, reply = 96;
-    lesson_block block;
-    block.path = init + ".optimizer.block";
-    block.cap  = lesson_block::header + (64u << 20);
-    {
-        const int fd = open(block.path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
-        GGML_ASSERT(fd >= 0 && ftruncate(fd, (off_t) block.cap) == 0);
-        block.base = mmap(nullptr, block.cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        GGML_ASSERT(block.base != MAP_FAILED);
-        close(fd);
-    }
+    lesson_block block = lesson_block::mapped(init + ".optimizer.block", 64u << 20);
     auto adam = [](void *) {
         auto p = ggml_opt_get_default_optimizer_params(nullptr);
         p.adamw.alpha = LR;
@@ -1147,6 +1438,13 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
         llama_synchronize(ctx); // the device's writes land before her block is read, as before any demotion
         GGML_ASSERT(llama_opt_shadow_steps(ctx, adapter) == 2 && block.steps() == 2);
         GGML_ASSERT(block.moments() != kept); // the step wrote into her block: it is the optimizer's live storage
+        // what this catches: her block reported as a buffer the optimizer owns. Nobody is asked to admit a block the
+        // caller gave, so an owner reconciling the visit against its admissions finds bytes never admitted
+        size_t owned_static = 0;
+        llama_opt_visit_memory(ctx, [](const llama_adapter_lora *, const char *, const char *, const char * kind, size_t bytes, bool, void * data) {
+            if (std::string(kind) == "optimizer_static") { *static_cast<size_t *>(data) += bytes; }
+        }, &owned_static);
+        GGML_ASSERT(owned_static == 0);
         llama_opt_batch_free(batch);
         llama_free(ctx);
         llama_adapter_lora_free(adapter);
@@ -1154,6 +1452,147 @@ static void lesson_block_decode(const common_params & params, llama_model * mode
     printf("  her optimizer block: demoted between steps equals the owned buffer, restored it keeps its moments and its count: OK\n");
     munmap(block.base, block.cap);
     std::remove(block.path.c_str());
+}
+
+// what this catches: a shadow on a device that cannot map her block (CUDA) is placed in host memory with her block
+// (llama_adapter_lora_init_placed HOST, what SHADOW does there): her step must equal the same lesson's step with her
+// on the device, the optimizer's update landing in her host tensors and block, never on a device copy of them
+static void host_shadow_same_step(const common_params & params, llama_model * model, const std::string & init,
+                                  const std::vector<llama_token> & tokens) {
+    const int32_t context = 64, reply = 96;
+    auto run = [&](llama_adapter_placement placement, int64_t * steps) {
+        lesson_block block = lesson_block::mapped(init + ".placed.block", 64u << 20);
+        auto cp = common_context_params_to_llama(params);
+        cp.n_ctx = 512;
+        cp.n_batch = cp.n_ubatch = 128;
+        cp.kv_unified = true;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        llama_adapter_lora * adapter = llama_adapter_lora_init_placed(model, init.c_str(), placement);
+        float scale = 1.0f;
+        GGML_ASSERT(ctx && adapter && llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+        llama_opt_params op{};
+        op.param_filter = llama_opt_param_filter_all;
+        op.get_opt_pars = [](void *) {
+            auto p = ggml_opt_get_default_optimizer_params(nullptr);
+            p.adamw.alpha = LR;
+            p.adamw.wd = 0.0f;
+            return p;
+        };
+        op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+        op.adapter = adapter;
+        op.static_storage = lesson_block::give;
+        op.static_storage_data = &block;
+        GGML_ASSERT(llama_opt_init(ctx, model, op));
+        const auto before = adapter_params(adapter);
+        llama_batch batch = llama_opt_batch_init(128);
+        walk_batch_clear(batch);
+        for (int32_t i = 0; i < context; ++i) {
+            walk_batch_add(batch, tokens[i], i, {0}, false);
+        }
+        GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        for (int32_t lesson = 0; lesson < 2; ++lesson) {
+            // what this catches: an in-place step priced below what it allocates would grow the arena serving holds
+            cost_rows priced, walked;
+            const uint32_t end = (uint32_t) (context + (lesson + 1) * reply);
+            GGML_ASSERT(llama_opt_in_place_cost(ctx, op, 0, reply, end, sum_cost_row, &priced));
+            GGML_ASSERT(llama_opt_learn_cost(ctx, op, 0, reply, reply, end, sum_cost_row, &walked));
+            GGML_ASSERT(llama_opt_lesson(ctx, reply));
+            walk_batch_clear(batch);
+            for (int32_t i = 0; i < reply; ++i) {
+                const int32_t at = context + lesson * reply + i;
+                walk_batch_add(batch, tokens[at], at, {0}, false);
+                batch.label[batch.n_tokens - 1] = tokens[at + 1];
+            }
+            GGML_ASSERT(walk_decode(ctx, batch) == 0);
+            std::fill(batch.label, batch.label + batch.n_tokens, -1);
+            const size_t used = llama_opt_graph_bytes(ctx);
+            printf("    in-place step %d (%s): priced %.2f MiB, the walk's tile %.2f MiB, used %.2f MiB\n", lesson,
+                   placement == LLAMA_ADAPTER_PLACEMENT_HOST ? "host" : "device", priced.device / 1048576.0, walked.device / 1048576.0, used / 1048576.0);
+            GGML_ASSERT(used <= priced.device);
+        }
+        llama_synchronize(ctx);
+        *steps = block.steps();
+        GGML_ASSERT(block.given == 1);
+        auto delta = adapter_params(adapter);
+        for (size_t i = 0; i < delta.size(); ++i) {
+            delta[i] -= before[i];
+        }
+        llama_opt_batch_free(batch);
+        llama_free(ctx);
+        llama_adapter_lora_free(adapter);
+        munmap(block.base, block.cap);
+        std::remove(block.path.c_str());
+        return delta;
+    };
+    int64_t device_steps = 0, host_steps = 0;
+    const auto device = run(LLAMA_ADAPTER_PLACEMENT_DEVICE, &device_steps);
+    const auto host   = run(LLAMA_ADAPTER_PLACEMENT_HOST, &host_steps);
+    GGML_ASSERT(device_steps == 2 && host_steps == 2);
+    GGML_ASSERT(same_step(compare("two AdamW lessons, her shadow and block in host memory, vs on the device", host, device)));
+    printf("  her shadow in host memory steps as on the device, her optimizer in her block: OK\n");
+}
+
+// what this catches (Codex, 2026-12-07, llama-context-opt.cpp opt_select): two minds' shadows on one serving context,
+// each with her own block, learning A, B, A. Only the first optimizer on a context was placed in its block; every later
+// mind's moments went to a buffer of the backend's own, counted by no one and restored by no restart. Each block is
+// given exactly once and holds exactly its own mind's committed steps.
+static void two_shadows_two_blocks(const common_params & params, llama_model * model, const std::string & init,
+                                   const std::vector<llama_token> & tokens) {
+    const int32_t context = 64, reply = 32;
+    lesson_block blocks[2] = { lesson_block::mapped(init + ".a.block", 64u << 20), lesson_block::mapped(init + ".b.block", 64u << 20) };
+    auto cp = common_context_params_to_llama(params);
+    cp.n_ctx = 512;
+    cp.n_batch = cp.n_ubatch = 128;
+    cp.kv_unified = true;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    GGML_ASSERT(ctx);
+    llama_adapter_lora * adapters[2] = { llama_adapter_lora_init(model, init.c_str()), llama_adapter_lora_init(model, init.c_str()) };
+    float scales[2] = { 1.0f, 1.0f };
+    GGML_ASSERT(adapters[0] && adapters[1] && llama_set_adapters_lora(ctx, adapters, 2, scales) == 0);
+    auto adam = [](void *) {
+        auto p = ggml_opt_get_default_optimizer_params(nullptr);
+        p.adamw.alpha = LR;
+        return p;
+    };
+    llama_batch batch = llama_opt_batch_init(128);
+    walk_batch_clear(batch);
+    for (int32_t i = 0; i < context; ++i) {
+        walk_batch_add(batch, tokens[i], i, {0}, false);
+    }
+    GGML_ASSERT(walk_decode(ctx, batch) == 0);
+    int32_t at = context;
+    for (const int mind : { 0, 1, 0 }) {
+        llama_opt_params op{};
+        op.param_filter = llama_opt_param_filter_all;
+        op.get_opt_pars = adam;
+        op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_ADAMW;
+        op.adapter = adapters[mind];
+        op.static_storage = lesson_block::give;
+        op.static_storage_data = &blocks[mind];
+        GGML_ASSERT(llama_opt_init(ctx, model, op));
+        GGML_ASSERT(llama_opt_lesson(ctx, reply));
+        walk_batch_clear(batch);
+        for (int32_t i = 0; i < reply; ++i, ++at) {
+            walk_batch_add(batch, tokens[at], at, {0}, false);
+            batch.label[batch.n_tokens - 1] = tokens[at + 1];
+        }
+        GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        std::fill(batch.label, batch.label + batch.n_tokens, -1);
+        llama_synchronize(ctx);
+    }
+    printf("  two shadows: A given %d, %lld steps; B given %d, %lld steps\n", blocks[0].given, (long long) blocks[0].steps(),
+           blocks[1].given, (long long) blocks[1].steps());
+    GGML_ASSERT(blocks[0].given == 1 && blocks[0].steps() == 2);
+    GGML_ASSERT(blocks[1].given == 1 && blocks[1].steps() == 1);
+    GGML_ASSERT(llama_opt_shadow_steps(ctx, adapters[0]) == 2 && llama_opt_shadow_steps(ctx, adapters[1]) == 1);
+    llama_opt_batch_free(batch);
+    llama_free(ctx);
+    for (auto * adapter : adapters) { llama_adapter_lora_free(adapter); }
+    for (auto & block : blocks) {
+        munmap(block.base, block.cap);
+        std::remove(block.path.c_str());
+    }
+    printf("  two shadows on one context, A B A: each optimizer in its own mind's block, each block her own steps: OK\n");
 }
 #endif
 
@@ -1265,6 +1704,246 @@ static void lesson_row_cost(const common_params & params, llama_model * model, c
     std::remove(init.c_str());
 }
 
+// WALK_TILE_COST="16,64,256" (IN-PROCESS-LEARNING.md slice 2's gate): llama_opt_learn_cost's device price of one tile at
+// each size, against the device graph the exact walk actually prepared training a fully labelled window in tiles of
+// that size (its last tiles read the whole window, as the cost assumes), and its host accumulator against the walk's
+// own. Fails when a cost is below what a tile used.
+
+static int tile_cost_gate(const common_params & params, llama_model * model, const std::string & init,
+                          const std::vector<llama_token> & tokens, const char * tiles) {
+    int failed = 0;
+    bool measured = false;
+    // a mixture-of-experts lesson replays the routing she served (llama_opt_learn refuses rows serving never routed), so
+    // the window is served once with capture on, as she lived it, and every tile size learns from that one record
+    char arch[64], used[32];
+    GGML_ASSERT(llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0);
+    const bool moe = llama_model_meta_val_str(model, (std::string(arch) + ".expert_used_count").c_str(), used, sizeof(used)) > 0;
+    lived_routing served;
+    if (moe) {
+        GGML_ASSERT(tokens.size() > g_window);
+        llama_context * ctx = make_ctx(params, model, g_window);
+        GGML_ASSERT(ctx && llama_set_routing_capture(ctx, true) == LLAMA_ROUTING_CAPTURE_RECORDING);
+        llama_batch batch = llama_opt_batch_init((int32_t) g_window);
+        walk_batch_clear(batch);
+        for (uint32_t i = 0; i < g_window; ++i) {
+            walk_batch_add(batch, tokens[i], (llama_pos) i, { 0 }, i + 1 == g_window);
+        }
+        GGML_ASSERT(walk_decode(ctx, batch) == 0);
+        llama_opt_batch_free(batch);
+        served.n_layer = llama_model_n_layer(model);
+        served.n_used  = model_n_expert_used(model);
+        served.n_pos   = (int32_t) g_window;
+        served.ids.resize((size_t) served.n_layer * g_window * served.n_used);
+        GGML_ASSERT(llama_get_lived_routing(ctx, 0, 0, (int32_t) g_window, served.ids.data()));
+        llama_free(ctx);
+    }
+    printf("  window  tile  cost MiB  actual MiB  cost/actual  walk host cost MiB  walk host actual MiB\n");
+    for (const char * p = tiles; *p; ) {
+        char * end = nullptr;
+        const uint32_t tile = (uint32_t) strtoul(p, &end, 10);
+        p = *end == ',' ? end + 1 : end;
+        if (tile == 0 || tile > g_window) {
+            fprintf(stderr, "FAILED: a tile of %u rows in a window of %u: each tile must be within the window\n", tile, g_window);
+            return 1;
+        }
+        // a fresh context per side: the cost on one, and on the other the live path it prices (llama_opt_learn_begin and
+        // llama_opt_learn_tile, as the core's walk runs a lesson), a final partial tile included
+        struct learner {
+            llama_adapter_lora * adapter;
+            llama_context * ctx;
+            llama_opt_params lopt;
+            ~learner() { llama_free(ctx); llama_adapter_lora_free(adapter); }
+        };
+        // owned once: its destructor frees what it holds, so it is never copied
+        auto make = [&]() {
+            auto l = std::unique_ptr<learner>(new learner{ llama_adapter_lora_init(model, init.c_str()), make_ctx(params, model, tile), {} });
+            float scale = 1.0f;
+            GGML_ASSERT(l->adapter && l->ctx && llama_set_adapters_lora(l->ctx, &l->adapter, 1, &scale) == 0);
+            l->lopt.param_filter   = llama_opt_param_filter_all;
+            l->lopt.get_opt_pars   = sgd_pars;
+            l->lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+            l->lopt.adapter        = l->adapter;
+            l->lopt.walk_exact     = true;
+            GGML_ASSERT(llama_opt_init(l->ctx, model, l->lopt));
+            return l;
+        };
+        cost_rows rows;
+        {
+            auto l = make();
+            if (!llama_opt_learn_cost(l->ctx, l->lopt, 0, tile, g_window, g_window, sum_cost_row, &rows)) {
+                fprintf(stderr, "FAILED: no cost for a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(l->ctx));
+                return 1;
+            }
+        }
+        size_t actual = 0, walk_host = 0;
+        {
+            auto l = make();
+            GGML_ASSERT(tokens.size() > g_window);
+            const std::vector<llama_token> lesson(tokens.begin(), tokens.begin() + g_window);
+            const std::vector<llama_token> labels(tokens.begin() + 1, tokens.begin() + g_window + 1);
+            if (moe) { // the live walk learns only what she served: her window's routing, carried in as a page-in carries it
+                GGML_ASSERT(llama_set_routing_capture(l->ctx, true) == LLAMA_ROUTING_CAPTURE_RECORDING);
+                GGML_ASSERT(llama_set_pinned_experts(l->ctx, 0, served.n_layer, served.n_used, 0, (int32_t) g_window, served.ids.data()));
+                GGML_ASSERT(llama_set_pinned_experts(l->ctx, 0, served.n_layer, served.n_used, 0, 0, nullptr));
+            }
+            ggml_opt_result_t result = ggml_opt_result_init();
+            if (!llama_opt_learn_begin(l->ctx, 0, 0, lesson.data(), labels.data(), (int32_t) g_window, nullptr, 0, result) ||
+                    !llama_opt_learn_tile(l->ctx, tile)) {
+                fprintf(stderr, "FAILED: the live walk did not begin a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(l->ctx));
+                return 1;
+            }
+            llama_opt_learn_status status;
+            while ((status = llama_opt_learn_step(l->ctx)) == LLAMA_OPT_LEARN_MORE) {}
+            if (status != LLAMA_OPT_LEARN_DONE || llama_opt_failed(l->ctx)) {
+                fprintf(stderr, "FAILED: the live walk of a tile of %u at %u: %s\n", tile, g_window, llama_opt_failure(l->ctx));
+                return 1;
+            }
+            actual = llama_opt_graph_bytes(l->ctx);
+            walk_host = llama_opt_walk_host_bytes(l->ctx);
+            ggml_opt_result_free(result);
+        }
+        // nothing measured is no evidence: a walk that prepared no device graph or host memory fails the gate
+        const bool under = actual == 0 || walk_host == 0 || rows.device < actual || rows.walk_host < walk_host;
+        failed |= under;
+        printf("  %6u  %4u  %8.1f  %10.1f  %11.3f  %18.1f  %20.1f%s\n", g_window, tile, rows.device / 1048576.0, actual / 1048576.0,
+                actual ? (double) rows.device / (double) actual : 0.0, rows.walk_host / 1048576.0, walk_host / 1048576.0, under ? "  BELOW" : "");
+        fflush(stdout);
+        measured = true;
+    }
+    if (!measured) {
+        fprintf(stderr, "FAILED: no tile was measured\n");
+        return 1;
+    }
+    return failed;
+}
+
+// One lesson as it is served: a context far longer than the reply, already in the cache (n_cached), on one of several
+// minds' own streams, flash attention on, the cache at a served type. What it was quoted, what its step asked for, and
+// the update it made. The admission refuses growth past `ceiling`: a wrong quote costs this machine nothing.
+struct served_lesson {
+    struct { uint32_t context, reply, tile; } rows = {};
+    ggml_type cache     = GGML_TYPE_F16;
+    bool      recompute = true;
+
+    std::map<std::string, size_t> quoted; // compute bytes by buffer type: what a node leases for the lesson
+    std::map<std::string, size_t> asked;  // the most any of its steps needed of each
+    std::string        failure; // "" when it learned
+    std::vector<float> update;
+
+    void run(const common_params & params, llama_model * model, const std::string & init, const std::vector<llama_token> & tokens) {
+        std::vector<llama_token> text(rows.context + rows.reply + 1); // the fixed text, repeated to the length asked
+        for (size_t i = 0; i < text.size(); ++i) { text[i] = tokens[i % tokens.size()]; }
+        const uint32_t minds = 3;
+        const llama_seq_id her = 1;
+        auto cp = common_context_params_to_llama(params);
+        cp.n_ctx = minds*GGML_PAD(rows.context + rows.reply + 256, 256);
+        cp.n_batch = cp.n_ubatch = 512;
+        cp.n_seq_max = minds;
+        cp.kv_unified = false;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k = cp.type_v = cache;
+        llama_context * ctx = llama_init_from_model(model, cp);
+        llama_adapter_lora * adapter = llama_adapter_lora_init(model, init.c_str());
+        float scale = 1.0f;
+        GGML_ASSERT(ctx && adapter && llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+        const std::vector<float> before = adapter_params(adapter);
+        g_layout = adapter_layout(adapter);
+        char arch[64], experts[32];
+        GGML_ASSERT(llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0);
+        if (llama_model_meta_val_str(model, (std::string(arch) + ".expert_used_count").c_str(), experts, sizeof(experts)) > 0 && atoi(experts) > 0) {
+            GGML_ASSERT(llama_set_routing_capture(ctx, true) == LLAMA_ROUTING_CAPTURE_RECORDING); // as serving runs a mixture
+        }
+
+        llama_opt_params op{};
+        op.param_filter = llama_opt_param_filter_all;
+        op.get_opt_pars = sgd_pars;
+        op.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+        op.adapter = adapter;
+        op.recompute = recompute;
+        op.walk_exact = true;
+        op.workspace_admission = [](ggml_backend_buffer_type_t buft, size_t required, size_t, void * data) {
+            // Recomputed, as a node serves it, no step may ask one byte past its quote, of any buffer type. Kept whole it
+            // is only the comparison: the allocator packs its earlier tiles up to 3.9% past the widest one priced (M5,
+            // 2026-12-25, 6 of 56 readings).
+            auto & lesson = *static_cast<served_lesson *>(data);
+            size_t & most = lesson.asked[ggml_backend_buft_name(buft)];
+            most = std::max(most, required);
+            const size_t quoted = lesson.quoted[ggml_backend_buft_name(buft)];
+            return !lesson.recompute || required <= quoted;
+        };
+        op.workspace_admission_data = this;
+        GGML_ASSERT(llama_opt_learn_cost(ctx, op, 0, rows.tile, rows.reply, rows.context + rows.reply,
+            [](const llama_adapter_lora *, const char *, const char * buft, const char * kind, size_t bytes, bool, void * data) {
+                if (strcmp(kind, "shared_compute_required") == 0) { static_cast<served_lesson *>(data)->quoted[buft] += bytes; }
+            }, this));
+        GGML_ASSERT(llama_opt_init(ctx, model, op));
+
+        for (uint32_t at = 0; at < rows.context; at += cp.n_batch) {
+            llama_batch batch = llama_opt_batch_init((int32_t) cp.n_batch);
+            walk_batch_clear(batch);
+            for (uint32_t i = at; i < std::min(rows.context, at + cp.n_batch); ++i) {
+                walk_batch_add(batch, text[i], (llama_pos) i, { her }, false);
+            }
+            GGML_ASSERT(walk_decode(ctx, batch) == 0);
+            llama_opt_batch_free(batch);
+        }
+        ggml_opt_result_t result = ggml_opt_result_init();
+        const llama_token * reply = text.data() + rows.context;
+        llama_opt_learn_status status = LLAMA_OPT_LEARN_MORE;
+        if (llama_opt_learn_begin(ctx, her, (int32_t) rows.context, reply, reply + 1, (int32_t) rows.reply, nullptr, 0, result) && llama_opt_learn_tile(ctx, rows.tile)) {
+            while ((status = llama_opt_learn_step(ctx)) == LLAMA_OPT_LEARN_MORE) {}
+        }
+        if (status != LLAMA_OPT_LEARN_DONE) { failure = llama_opt_failure(ctx); }
+        ggml_opt_result_free(result);
+        llama_free(ctx);
+        update = adapter_params(adapter);
+        for (size_t i = 0; i < update.size(); ++i) { update[i] -= before[i]; }
+        llama_adapter_lora_free(adapter);
+    }
+};
+
+// what this catches (the M5, 2026-12-25 16:31Z): a lesson whose step asked the device for 82.4 GB, refused after eight
+// minutes of reading its context: Qwen4's layers were unknown to the recompute, so every layer's intermediates were
+// alive at once. A served lesson asks no more than its quote, holds less recomputed than kept, and learns the same
+// update either way. A model with one attention layer cannot tell, so ctest runs an eight-layer Qwen4.
+//   WALK_SERVED_COST="context,reply,tile[/...]" (a semicolon would split ctest's own list)
+static int served_cost_gate(const common_params & params, llama_model * model, const std::string & init,
+                            const std::vector<llama_token> & tokens, const char * cases) {
+    int failed = 0, measured = 0;
+    for (const char * p = cases; *p; ) {
+        served_lesson lesson;
+        int used = 0;
+        GGML_ASSERT(sscanf(p, "%u,%u,%u%n", &lesson.rows.context, &lesson.rows.reply, &lesson.rows.tile, &used) == 3);
+        GGML_ASSERT(lesson.rows.context > 0 && lesson.rows.tile > 0 && lesson.rows.tile <= lesson.rows.reply);
+        p += used;
+        if (*p == '/') { ++p; }
+        for (ggml_type cache : { GGML_TYPE_F16, GGML_TYPE_Q4_0 }) {
+            served_lesson recomputed = lesson, kept = lesson;
+            recomputed.cache = kept.cache = cache;
+            kept.recompute = false;
+            recomputed.run(params, model, init, tokens);
+            kept.run(params, model, init, tokens);
+            const bool learned = recomputed.failure.empty() && kept.failure.empty();
+            printf("  %s cache, context %u, reply %u, tile %u:%s%s%s\n", ggml_type_name(cache), lesson.rows.context, lesson.rows.reply,
+                    lesson.rows.tile, learned ? "" : "  FAILED: ", recomputed.failure.c_str(), kept.failure.c_str());
+            size_t recomputed_bytes = 0, kept_bytes = 0;
+            for (const auto & [buft, asked] : recomputed.asked) {
+                printf("    %-12s recomputed asked %zu of %zu bytes quoted, kept %zu of %zu\n", buft.c_str(), asked, recomputed.quoted[buft],
+                        kept.asked[buft], kept.quoted[buft]);
+                recomputed_bytes += asked;
+                kept_bytes       += kept.asked[buft];
+            }
+            const bool smaller = recomputed_bytes > 0 && recomputed_bytes < kept_bytes;
+            if (!smaller) { printf("    FAILED: recompute saved nothing\n"); }
+            const bool same = learned && same_step(compare("the served lesson, recomputed vs kept", recomputed.update, kept.update));
+            fflush(stdout);
+            failed |= !(learned && smaller && same);
+            ++measured;
+        }
+    }
+    return measured == 0 ? 1 : failed;
+}
+
 static void sparse_head_decode(const common_params & params, llama_model * model, const std::string & init,
                                const std::vector<llama_token> & tokens) {
     struct result {
@@ -1339,6 +2018,66 @@ static void sparse_head_decode(const common_params & params, llama_model * model
     printf("sparse head: label-only rows, public logits, neighbour bytes and row reordering OK\n");
 }
 
+// the lineage the file at `path` names once it is loaded; empty for none
+static std::string lineage_of(llama_model * model, const std::string & path) {
+    llama_adapter_lora * adapter = llama_adapter_lora_init(model, path.c_str());
+    GGML_ASSERT(adapter != nullptr);
+    char named[64] = {0};
+    const bool names = llama_adapter_meta_val_str(adapter, LLAMA_ADAPTER_LINEAGE, named, sizeof(named)) >= 0;
+    llama_adapter_lora_free(adapter);
+    return names ? named : "";
+}
+
+// What this catches: a later version of a gene read as a stranger, so a mind who wears an earlier one wears it twice while
+// she learns; and two genes written from one seed read as one. A moved adapter saved is of the lineage it was loaded as.
+static void a_lineage_begins_fresh_and_lasts(llama_model * model, const std::string & path, const std::vector<std::string> & targets) {
+    const std::string other = path + ".other";
+    GGML_ASSERT(common_lora_write_fresh(model, other, 8, 16, targets, 42));
+    const std::string first = lineage_of(model, other);
+    GGML_ASSERT(first.size() == 32);
+    write_moved(model, other, other, 0.05f, 7);
+    write_moved(model, other, other, 0.05f, 8);
+    GGML_ASSERT(lineage_of(model, other) == first && "two saves on, it is still a version of the same adapter");
+    GGML_ASSERT(common_lora_write_fresh(model, other, 8, 16, targets, 42));
+    GGML_ASSERT(lineage_of(model, other) != first && "the same seed written again is another adapter");
+    std::remove(other.c_str());
+    printf("  lineage: begins with a fresh write, outlives its saves, never a seed's\n");
+}
+
+// A normal placement refusal must not enter the exception path. On Windows
+// unwinding the refusal crashed the serving process. The previous loader
+// returned null too, but also reported a loader error on every refusal.
+static void refusal_is_not_a_load_failure(llama_model * model, const std::string & path) {
+    struct admission {
+        bool allow;
+        size_t calls;
+        size_t errors;
+    };
+    const auto admit = [](const char *, const char *, size_t, bool, void * data) {
+        auto & state = *static_cast<admission *>(data);
+        ++state.calls;
+        return state.allow;
+    };
+    ggml_log_callback previous;
+    void * user_data;
+    llama_log_get(&previous, &user_data);
+    admission state = {};
+    llama_log_set([](ggml_log_level level, const char *, void * data) {
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            ++static_cast<admission *>(data)->errors;
+        }
+    }, &state);
+    auto * refused = llama_adapter_lora_init_admitted(model, path.c_str(), admit, &state);
+    llama_log_set(previous, user_data);
+    GGML_ASSERT(!refused && state.calls > 0 && state.errors == 0);
+
+    state.allow = true;
+    state.calls = 0;
+    auto * accepted = llama_adapter_lora_init_admitted(model, path.c_str(), admit, &state);
+    GGML_ASSERT(accepted && state.calls > 0);
+    llama_adapter_lora_free(accepted);
+}
+
 int main(int argc, char ** argv) {
     common_params params;
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
@@ -1353,7 +2092,27 @@ int main(int argc, char ** argv) {
     // one file per run: two runs in one directory (a measurement beside an exactness check)
     // overwrote each other's adapter and failed to load it (the M5, 2026-10-11)
     const std::string init = "test-walk-exact." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".init.gguf";
-    GGML_ASSERT(common_lora_write_fresh(model, init, 8, 16, { "attn_q", "attn_v" }, 42));
+    // The adapter is in the recurrent layers too (attn_qkv). In attention alone it can sit past every recurrent layer, as it
+    // does in the generated models, where no gradient goes through a recurrent state and a wrong one shows in nothing.
+    const std::vector<std::string> targets = { "attn_q", "attn_v", "attn_qkv" };
+    GGML_ASSERT(common_lora_write_fresh(model, init, 8, 16, targets, 42));
+    refusal_is_not_a_load_failure(model, init);
+    a_lineage_begins_fresh_and_lasts(model, init, targets);
+    if (const char * env = getenv("WALK_LIVE_FROZEN")) {
+        GGML_ASSERT(sscanf(env, "%f,%f", &g_frozen_scale, &g_shadow_scale) == 2 && g_frozen_scale != 0.0f && g_shadow_scale != 0.0f);
+        write_spoken(model, init, targets, 42);
+        const std::string frozen = init + ".frozen";
+        write_spoken(model, frozen, targets, 43);
+        g_frozen = llama_adapter_lora_init(model, frozen.c_str());
+        GGML_ASSERT(g_frozen != nullptr);
+        std::remove(frozen.c_str());
+        if (getenv("WALK_LIVE_PARENT")) {
+            GGML_ASSERT(getenv("WALK_LIVE_FROZEN_ON_SEQ") && "her own sequence names the parent");
+            g_parent = llama_adapter_lora_init(model, init.c_str()); // as served; the file is then the shadow's start
+            GGML_ASSERT(g_parent != nullptr);
+            write_moved(model, init, init, 0.05f, 44);
+        }
+    }
 
     // Fixture provisioning for the real server protocol tests, using the same adapter owner.
     if (const char * shadow = getenv("WALK_WRITE_SHADOW")) {
@@ -1379,6 +2138,31 @@ int main(int argc, char ** argv) {
     llama_free(tok_ctx);
     GGML_ASSERT(tokens.size() > REFUSAL_WINDOW + 1);
 
+    // WALK_LIVE_LATE_LABELS=K: her reply's first K rows unlabelled, so a run starts K rows past the served prefix
+    // and the walk decodes that context before it (Codex: a long unlabelled prefix must still be one tile per unit)
+    const uint32_t late = getenv("WALK_LIVE_LATE_LABELS") ? (uint32_t) atoi(getenv("WALK_LIVE_LATE_LABELS")) : 0;
+    std::vector<uint8_t> live_reply(WINDOW + 1, 0);
+    for (uint32_t i = WINDOW / 2 + 37 + late; i <= WINDOW; ++i) {
+        live_reply[i] = 1;
+    }
+    if (g_frozen) {
+        // Read a resolvable weight difference without making the next step overflow. A fixed
+        // 1e4 amplified a 27B step to weights above 9000 on both streams and a pool. Calibrate
+        // once from the independent F32 reference, before either layout or the no-gene control.
+        g_lr = 1.0f;
+        const auto unit = step_delta(params, model, init, tokens, live_reply, WINDOW, true);
+        float peak = 0.0f;
+        for (const float value : unit) {
+            GGML_ASSERT(std::isfinite(value));
+            peak = std::max(peak, std::abs(value));
+        }
+        GGML_ASSERT(peak > 0.0f);
+        // Keep the largest update within 1/16 of the seeded B scale. Never amplify
+        // further than the original small-fixture probe.
+        g_lr = std::min(1e4f, (0.25f / 16.0f) / peak);
+        printf("  frozen step calibration: unit peak %.9g, SGD rate %.9g\n", peak, g_lr);
+    }
+
     if (getenv("WALK_HEAD_ONLY")) {
         sparse_head_decode(params, model, init, tokens);
         if (llama_model_get_tensor(model, "output.weight")) {
@@ -1395,6 +2179,23 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    if (const char * env = getenv("WALK_TILE_COST")) {
+        if (const char * w = getenv("WALK_TILE_COST_WINDOW")) { g_window = (uint32_t) atoi(w); }
+        const int failed = tile_cost_gate(params, model, init, tokens, env);
+        std::remove(init.c_str());
+        llama_model_free(model);
+        llama_backend_free();
+        return failed;
+    }
+
+    if (const char * env = getenv("WALK_SERVED_COST")) {
+        const int failed = served_cost_gate(params, model, init, tokens, env);
+        std::remove(init.c_str());
+        llama_model_free(model);
+        llama_backend_free();
+        return failed;
+    }
+
     if (const char * env = getenv("WALK_LESSON_COST")) {
         const int32_t context = atoi(env);
         for (int32_t top : { 0, 4, 1 }) {
@@ -1409,8 +2210,11 @@ int main(int argc, char ** argv) {
     if (getenv("WALK_LESSON_ONLY")) {
         lesson_rows_decode(params, model, init, tokens, false, GGML_TYPE_F32);
         lesson_rows_decode(params, model, init, tokens, true, GGML_TYPE_Q8_0);
+        lesson_sunk_matches_explicit(params, model, init, tokens);
 #if defined(__unix__) || defined(__APPLE__)
         lesson_block_decode(params, model, init, tokens);
+        two_shadows_two_blocks(params, model, init, tokens);
+        host_shadow_same_step(params, model, init, tokens);
 #endif
         std::remove(init.c_str());
         llama_model_free(model);
@@ -1463,8 +2267,16 @@ int main(int argc, char ** argv) {
             double mib[3] = { 0, 0, 0 };
             // explicit attention at an F32 cache; flash at an f16 cache; flash at q8_0 (her lane's cache)
             const ggml_type types[3] = { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 };
+            // WALK_MEASURE_CACHE=q4_0|q8_0|f16: that one flash arm alone (q4_0 is what the M5 serves, and no arm above)
+            const char * only = getenv("WALK_MEASURE_CACHE");
+            const ggml_type one = only == nullptr ? GGML_TYPE_COUNT : strcmp(only, "q4_0") == 0 ? GGML_TYPE_Q4_0 : strcmp(only, "q8_0") == 0 ? GGML_TYPE_Q8_0 : strcmp(only, "f16") == 0 ? GGML_TYPE_F16 : GGML_TYPE_COUNT;
+            if (only != nullptr && one == GGML_TYPE_COUNT) {
+                fprintf(stderr, "WALK_MEASURE_CACHE=%s: q4_0, q8_0 or f16\n", only);
+                return 1;
+            }
             for (int a = 0; a < 3; ++a) {
-                g_cache_type = types[a];
+                if (only != nullptr && a != 2) { continue; }
+                g_cache_type = only != nullptr ? one : types[a];
                 step_delta(params, model, init, long_tokens, reply, chunk, true);
                 mib[a] = g_last_graph_bytes / 1048576.0;
             }
@@ -1617,33 +2429,55 @@ int main(int argc, char ** argv) {
         // the step must be the walk's exact step for the same window (one chunk per run), her
         // sequence must end as a stable decode of the reply would leave it, and the neighbour's
         // state must not change by a byte.
-        // WALK_LIVE_LATE_LABELS=K: her reply's first K rows unlabelled, so a run starts K rows past the served prefix
-        // and the walk decodes that context before it (Codex: a long unlabelled prefix must still be one tile per unit)
-        const uint32_t late = getenv("WALK_LIVE_LATE_LABELS") ? (uint32_t) atoi(getenv("WALK_LIVE_LATE_LABELS")) : 0;
-        std::vector<uint8_t> reply(WINDOW + 1, 0);
-        for (uint32_t i = WINDOW / 2 + 37 + late; i <= WINDOW; ++i) {
-            reply[i] = 1;
-        }
+        const auto & reply = live_reply;
         const llama_pos r0 = WINDOW / 2 + 36; // the first labelled position
         const auto want_f32 = step_delta(params, model, init, tokens, reply, WINDOW, true);
-        g_cache_type = GGML_TYPE_F16;
+        // WALK_LIVE_KV_TYPE=q4_0|q8_0: the flash layouts keep a quantized cache, as serving does (the M5: Q4_0); the
+        // exact step they are held to is the walk's on the same cache type
+        const char * kv_env = getenv("WALK_LIVE_KV_TYPE");
+        const ggml_type live_kv = kv_env == nullptr ? GGML_TYPE_F16 : strcmp(kv_env, "q4_0") == 0 ? GGML_TYPE_Q4_0 : strcmp(kv_env, "q8_0") == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_COUNT;
+        GGML_ASSERT(live_kv != GGML_TYPE_COUNT && "WALK_LIVE_KV_TYPE is q4_0 or q8_0");
+        g_cache_type = live_kv;
         const auto want_f16 = step_delta(params, model, init, tokens, reply, WINDOW, true);
         g_cache_type = GGML_TYPE_F32;
+        const std::vector<float> frozen_before = g_frozen ? adapter_params(g_frozen) : std::vector<float>();
+        if (g_frozen) {
+            // What this catches: a lesson trained without a gene her context was read with. The same window's step with
+            // that gene lost must be far from the one she is held to, or nothing below could tell.
+            llama_adapter_lora * kept = g_frozen;
+            g_frozen = nullptr;
+            const auto lost = step_delta(params, model, init, tokens, reply, WINDOW, true);
+            g_frozen = kept;
+            const double apart = apart_of(lost, want_f32);
+            printf("  a frozen gene at %.2f, the shadow at %.2f: her step without the gene is %.3e of the step apart\n", g_frozen_scale, g_shadow_scale, apart);
+            if (apart < 1e-2) { // the walk is held to WALK_LIVE_CLOSE, a hundredth of it or less
+                fprintf(stderr, "FAILED: the frozen gene changes too little of the step to show its loss\n");
+                ++failures;
+            }
+        }
 
-      for (const bool streams : { false, true }) {
-        if (getenv("WALK_LIVE_STREAMS_ONLY") && !streams) { continue; } // the Core's layout alone: each mind's KV its own stream
+      // layout 2 (sage 84822e51): a POOL, one unified cache the minds share with flash attention through per-mind row
+      // lists. Her cells lie among the neighbour's, and everything asserted of a stream per mind holds of it: tiles are
+      // accepted, the step is the walk's exact step, her cache a stable decode, the neighbour untouched.
+      for (const int layout : { 0, 1, 2 }) {
+        const bool pool    = layout == 2;
+        const bool streams = layout != 0; // her KV read as her own: a stream, or her list in a pool
+        if (getenv("WALK_LIVE_STREAMS_ONLY") && layout != 1) { continue; } // the Core's layout alone: each mind's KV its own stream
+        if (getenv("WALK_LIVE_POOL_ONLY") && !pool) { continue; }
         // unified F32 cache with explicit attention, then a stream per slot with an f16 cache and
         // flash attention: how a serving lane runs (each slot attends over its own stream)
-        printf("  live sequence, %s:\n", streams ? "a stream per slot, f16 cache, flash attention" : "one unified F32 cache, explicit attention");
+        printf("  live sequence, %s:\n", pool ? "a pool: one unified f16 cache, flash attention through row lists" : streams ? "a stream per slot, f16 cache, flash attention" : "one unified F32 cache, explicit attention");
         size_t graph_segments = 0;
         auto two_seq_ctx = [&]() {
             auto cp = common_context_params_to_llama(params);
-            cp.n_ctx = 2*WINDOW; cp.n_batch = WINDOW; cp.n_ubatch = WINDOW; cp.n_seq_max = 2; cp.kv_unified = !streams;
+            cp.n_ctx = 2*WINDOW; cp.n_batch = WINDOW; cp.n_ubatch = WINDOW; cp.n_seq_max = 2; cp.kv_unified = !streams || pool;
             if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS")) { cp.n_ctx = 3*WINDOW; cp.n_seq_max = 3; }
+            // the donor is a third sequence; a stream per mind divides the context by three, so its streams get whole pages
+            if (getenv("WALK_LIVE_SHARED")) { cp.n_ctx = (streams && !pool ? 6 : 4)*WINDOW; cp.n_seq_max = 3; }
             if (getenv("WALK_LIVE_GRAPH_SMALL_UBATCH")) { cp.n_ubatch = WINDOW / 8; }
             if (getenv("WALK_LIVE_SMALL_RESTORE_BATCH")) { cp.n_batch = cp.n_ubatch = WINDOW / 8; }
             cp.flash_attn_type = streams ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
-            cp.type_k = streams ? GGML_TYPE_F16 : GGML_TYPE_F32; cp.type_v = cp.type_k;
+            cp.type_k = streams ? live_kv : GGML_TYPE_F32; cp.type_v = cp.type_k;
             // Graph segmentation preserves the full token graph and its gradient.
             // This tests existing scheduler views only, NOT resumable serving yields.
             if (getenv("WALK_LIVE_GRAPH_SEGMENTS")) {
@@ -1653,7 +2487,25 @@ int main(int argc, char ** argv) {
                 };
                 cp.cb_eval_user_data = &graph_segments;
             }
+            // WALK_LIVE_SHARED_PAGE_ROWS=n: pages of at most n rows, so a head lies past whole pages of the donor's and
+            // the lesson's stream reads them where they lie (llama-kv-cache-fork.cpp); 0 or unset: pages as measured
+            llama_kv_cache::persona_page_rows_at_most(getenv("WALK_LIVE_SHARED_PAGE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_SHARED_PAGE_ROWS")) : 0);
             llama_context * c = llama_init_from_model(model, cp);
+            // small pages: the paged reserve starts at one page (llama_kv_cache::persona_reserve_n_kv), which the lesson's
+            // worst-case graph (a whole stream here) does not fit, so the reserve is told the stream before one is built
+            if (getenv("WALK_LIVE_SHARED_PAGE_ROWS")) {
+                auto * memory = llama_get_memory(c);
+                auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory);
+                if (auto * attention = hybrid != nullptr ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory)) {
+                    attention->persona_reserve_meets(attention->get_size());
+                    if (auto * indexed = dynamic_cast<llama_memory_hybrid_idx *>(memory)) { // its keys track attention cell for cell
+                        indexed->get_mem_idx()->persona_reserve_meets(indexed->get_mem_idx()->get_size());
+                    }
+                    c->persona_reserve_grow();
+                }
+            }
+            // her rows, said as a pool's owner says them: the lists a graph reads are sized by a mind, not the pool
+            if (pool) { GGML_ASSERT(llama_persona_pool_set_rows(c, cp.n_ctx)); } // a mind may fill the context, as serving says it
             if (getenv("WALK_LIVE_PINNED")) { // serving records her routing; her lesson replays it
                 GGML_ASSERT(llama_set_routing_capture(c, true) == LLAMA_ROUTING_CAPTURE_RECORDING);
             }
@@ -1672,17 +2524,126 @@ int main(int argc, char ** argv) {
             }
             llama_opt_batch_free(b);
         };
+        // The indexer caches one pooled key per complete block, in the row of the block's last cell. The other rows' slots
+        // are spare: a step pads its list of blocks by writing there (kpool_pad_cells), and whether it padded depends on
+        // how many blocks it had to pool, so a restored sequence (which re-pools every block) and one that never left hold
+        // different spare bytes and the same cache. Poisoned in the state just read they are equal, and a sequence restored
+        // from that state answers NaN the day a step reads one. Only these bytes are written: the cache's own memory may be
+        // reserved address space whose pages no host write may touch.
+        auto poison_spare_slots = [&](llama_context * c, llama_seq_id sq, std::vector<uint8_t> & st) {
+            const auto * hyb = dynamic_cast<const llama_memory_hybrid_idx *>(llama_get_memory(c));
+            const auto * idx = hyb ? hyb->get_mem_idx() : nullptr;
+            const uint32_t kpool = idx ? hyb->get_kpool() : 0;
+            if (kpool == 0) { return; }
+            const auto & cells = idx->get_cells(sq);
+            std::vector<std::pair<llama_pos, uint32_t>> held;
+            for (uint32_t i = 0; i < idx->get_size(); ++i) {
+                if (cells.seq_has(i, sq)) { held.emplace_back(cells.pos_get(i), i); }
+            }
+            std::sort(held.begin(), held.end());
+            std::vector<bool> spare(idx->get_size(), false);
+            for (size_t r = 0; r < held.size(); ++r) { spare[held[r].second] = r % kpool != kpool - 1; }
+            // the indexer's section is the state's suffix ([TAG_HYBRID_IDX_STATE]): the same write, its rows' places kept
+            struct places : llama_io_write_i {
+                struct rows { size_t at, first, count, size; };
+                std::vector<rows> found;
+                size_t n = 0;
+                void write(const void *, size_t size) override { n += size; }
+                void write_tensor(ggml_tensor * t, size_t offset, size_t size) override {
+                    GGML_ASSERT(offset % t->nb[1] == 0 && size % t->nb[1] == 0);
+                    found.push_back({ n, offset / t->nb[1], size / t->nb[1], t->nb[1] });
+                    n += size;
+                }
+                size_t n_bytes() override { return n; }
+            } io;
+            idx->state_write(io, sq, 0);
+            GGML_ASSERT(io.n <= st.size() && (held.empty() || io.found.size() >= idx->get_layer_ids().size()));
+            const size_t base = st.size() - io.n;
+            for (const auto & rows : io.found) {
+                for (size_t i = 0; i < rows.count; ++i) {
+                    if (!spare[rows.first + i]) { continue; } // a complete block's pooled key
+                    memset(st.data() + base + rows.at + i * rows.size + rows.size / 2, 0x7e, rows.size / 2); // f16 0x7e7e is a NaN
+                }
+            }
+        };
         auto seq_state = [&](llama_context * c, llama_seq_id sq) {
             std::vector<uint8_t> st(llama_state_seq_get_size(c, sq));
             GGML_ASSERT(llama_state_seq_get_data(c, st.data(), st.size(), sq) == st.size());
+            poison_spare_slots(c, sq, st);
             return st;
         };
         const llama_token * neighbour = tokens.data() + WINDOW + 1; // other text, beyond her window
+        // her context as served: one batch, or the two a replayed head makes (WALK_LIVE_SHARED_REPLAY). A decode is
+        // not byte-identical across batch splits, so the control and her own prefill take the split the lesson takes.
+        const int32_t context_split = getenv("WALK_LIVE_SHARED_REPLAY") ? atoi(getenv("WALK_LIVE_SHARED_REPLAY")) : 0;
+        auto decode_context = [&](llama_context * c) {
+            if (getenv("WALK_LIVE_SHARED")) {
+                // the control prefills in the donor's own partitions (r0/2, then to the head): a device whose kernels
+                // depend on the batch (CUDA) computes 146+146 rows and 292 rows apart in the last bits, and a shared
+                // head is the donor's rows, so only the same partitions are byte-comparable (Codex, the 5090)
+                decode_span(c, 0, tokens.data(), 0, r0 / 2);
+                decode_span(c, 0, tokens.data() + r0 / 2, r0 / 2, r0 - context_split - r0 / 2);
+            } else {
+                decode_span(c, 0, tokens.data(), 0, r0 - context_split);
+            }
+            if (context_split > 0) {
+                decode_span(c, 0, tokens.data() + r0 - context_split, r0 - context_split, context_split);
+            }
+        };
+
+        // The step she must take when the shadow stands in for its parent, found without telling the engine so: her prefix
+        // is decoded under one set, her sequence is then told another, and every row left is labelled, so her reply is one
+        // graph and nothing of the prefix is decoded again before its step.
+        std::vector<float> want_parent;
+        if (g_parent) {
+            using set = std::vector<std::pair<llama_adapter_lora *, float>>;
+            const set both = { { g_frozen, g_frozen_scale }, { g_parent, g_shadow_scale } }, alone = { { g_frozen, g_frozen_scale } };
+            const auto step_over = [&](const set & prefix, const set & beside) {
+                llama_adapter_lora * shadow = llama_adapter_lora_init(model, init.c_str());
+                const std::vector<float> start = adapter_params(shadow);
+                llama_context * c = two_seq_ctx();
+                const auto names = [&](const set & worn) {
+                    std::vector<llama_adapter_lora *> genes;
+                    std::vector<float> scales;
+                    for (const auto & [gene, scale] : worn) { genes.push_back(gene); scales.push_back(scale); }
+                    GGML_ASSERT(llama_set_seq_adapters_lora(c, 0, genes.data(), genes.size(), scales.data()) == 0);
+                };
+                const int32_t r1 = r0 + (int32_t) late, n = WINDOW - r1;
+                names(prefix);
+                decode_span(c, 0, tokens.data(), 0, r1);
+                names(beside);
+                GGML_ASSERT(llama_set_adapters_lora(c, &shadow, 1, &g_shadow_scale) == 0);
+                llama_opt_params o{};
+                o.param_filter   = llama_opt_param_filter_all;
+                o.get_opt_pars   = sgd_pars;
+                o.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
+                o.adapter        = shadow;
+                llama_opt_init(c, model, o);
+                const std::vector<llama_token> reply_labels(tokens.begin() + r1 + 1, tokens.begin() + WINDOW + 1);
+                GGML_ASSERT(llama_opt_learn_begin(c, 0, r1, tokens.data() + r1, reply_labels.data(), n, tokens.data() + r1, n, nullptr));
+                llama_opt_learn_status status;
+                do { status = llama_opt_learn_step(c); } while (status == LLAMA_OPT_LEARN_MORE);
+                GGML_ASSERT(status == LLAMA_OPT_LEARN_DONE);
+                llama_free(c);
+                std::vector<float> step = adapter_params(shadow);
+                llama_adapter_lora_free(shadow);
+                for (size_t i = 0; i < step.size(); ++i) { step[i] -= start[i]; }
+                return step;
+            };
+            want_parent = step_over(both, alone);
+            const double twice = apart_of(step_over(both, both), want_parent), lost = apart_of(step_over(alone, alone), want_parent);
+            printf("  a shadow in its parent's place: her step with the parent worn too is %.3e of the step apart, with it lost from her prefix %.3e\n", twice, lost);
+            if (twice < 1e-2 || lost < 1e-2) {
+                fprintf(stderr, "FAILED: the parent changes too little of the step to show it twice or lost\n");
+                ++failures;
+            }
+        }
 
         // the control: her context, then her reply, decoded plainly beside the same neighbour
         llama_context * ctl = two_seq_ctx();
+        GGML_ASSERT(wears(ctl, nullptr));
         decode_span(ctl, 1, neighbour, 0, 200);
-        decode_span(ctl, 0, tokens.data(), 0, r0);
+        decode_context(ctl);
         if (getenv("WALK_LIVE_BRACKET_NEIGHBOURS")) { decode_span(ctl, 2, neighbour, 0, 200); }
         decode_span(ctl, 0, tokens.data() + r0, r0, WINDOW - r0);
         const std::vector<uint8_t> want_her = seq_state(ctl, 0);
@@ -1718,7 +2679,7 @@ int main(int argc, char ** argv) {
             served_routing.ids.resize((size_t) served_routing.n_layer * WINDOW * served_routing.n_used);
             GGML_ASSERT(llama_get_lived_routing(ctl, 0, 0, (int32_t) WINDOW, served_routing.ids.data()));
             const ggml_type kept = g_cache_type;
-            g_cache_type = streams ? GGML_TYPE_F16 : GGML_TYPE_F32; // the cache the live context keeps
+            g_cache_type = streams ? live_kv : GGML_TYPE_F32; // the cache the live context keeps
             g_pinned     = &served_routing;
             want_pinned  = step_delta(params, model, init, tokens, reply, WINDOW, true);
             g_pinned     = nullptr;
@@ -1730,9 +2691,9 @@ int main(int argc, char ** argv) {
         const std::vector<float> before = adapter_params(adapter);
         llama_context * ctx = two_seq_ctx();
         float scale = 1.0f;
-        GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+        GGML_ASSERT(wears(ctx, nullptr));
         decode_span(ctx, 1, neighbour, 0, 200);
-        decode_span(ctx, 0, tokens.data(), 0, r0); // her context, as served
+        decode_context(ctx); // her context, as served: the shadow goes on when the lesson begins
         if (getenv("WALK_LIVE_PINNED")) {
             // her reply was served in the control: carry its routing here, as a sequence paged in carries
             // it, then lift the pin so only her lesson replays it (the table keeps it)
@@ -1754,9 +2715,10 @@ int main(int argc, char ** argv) {
         lopt.get_opt_pars   = sgd_pars;
         lopt.optimizer_type = GGML_OPT_OPTIMIZER_TYPE_SGD;
         lopt.adapter        = adapter;
+        lopt.replaces       = g_parent;
         // a reply learning in tiles walks exactly (UNIFIED-PAGING.md, "A long reply learns in tiles")
         // a reply past one ubatch learns only through the exact walk (llama_opt_learn refuses it otherwise)
-        lopt.walk_exact     = getenv("WALK_LIVE_TILES") != nullptr || getenv("WALK_LIVE_EXACT_ONLY") != nullptr
+        lopt.walk_exact     = getenv("WALK_LIVE_TILES") != nullptr || getenv("WALK_LIVE_WINDOWS") != nullptr || getenv("WALK_LIVE_EXACT_ONLY") != nullptr
                            || getenv("WALK_LIVE_GRAPH_SMALL_UBATCH") != nullptr || getenv("WALK_LIVE_SMALL_RESTORE_BATCH") != nullptr;
         lopt.static_admission = [](ggml_backend_buffer_type_t, const char *, size_t, void * data) {
             ++static_cast<admission_counts *>(data)->statics;
@@ -1770,6 +2732,7 @@ int main(int argc, char ** argv) {
             const auto limit = admission.limits.find(ggml_backend_buft_name(buft));
             return limit != admission.limits.end() && required <= limit->second;
         };
+        GGML_ASSERT(wears(ctx, adapter));
         lopt.static_admission_data = lopt.workspace_admission_data = &stale_admission;
         llama_opt_init(ctx, model, lopt);
         // What this catches: renewing authority for the already selected mind must replace
@@ -1783,7 +2746,7 @@ int main(int argc, char ** argv) {
             const auto neighbour_preflight = seq_state(ctx, 1);
             size_t requirements = 0, allocated = 0;
             struct measured_plan { size_t * total; admission_counts * admission; } plan{&requirements, &current_admission};
-            const bool measured = llama_opt_measure_memory(ctx,
+            const bool measured = llama_opt_measure_memory(ctx, 0,
                 [](const llama_adapter_lora *, const char *, const char * buft, const char * kind,
                         size_t bytes, bool, void * data) {
                     auto & plan = *static_cast<measured_plan *>(data);
@@ -1895,7 +2858,352 @@ int main(int argc, char ** argv) {
             decode_span(ctx, 0, tokens.data(), 0, r0);
             decode_span(ctx, 2, neighbour, 0, 200);
         }
-        ggml_opt_result_t tile_result = (getenv("WALK_LIVE_TILES") || getenv("WALK_LIVE_LOSS")) ? ggml_opt_result_init() : nullptr; // diagnostic: the learned loss
+        // WALK_LIVE_SHARED. What this catches (IN-PROCESS-LEARNING, law 1: "her context comes from her cache ... never
+        // prefilled again for learning"): a lesson whose sequence takes her context by reference must learn the step a
+        // lesson that prefilled that context itself learns, leave her (the donor) untouched however far she has moved
+        // on, and survive either of them letting go first. The donor decodes her context on a third sequence, takes a
+        // checkpoint there, decodes 32 tokens more, and the lesson's emptied sequence takes the head with
+        // llama_persona_share: attention cells by reference, the checkpoint's recurrent rows in a cell of its own.
+        // WALK_LIVE_SHARED=donor_first: the donor lets go before the walk's first unit. A pool only.
+        // WALK_LIVE_SHARED=donor_cut (Codex: "donor truncation during an active borrow"): after the share the donor
+        // rewinds to a checkpoint of her own BELOW the head and decodes other text from there; the cells between stay
+        // the lesson's. Once the lesson lets go, the head is stale for anyone else and is refused by name.
+        // WALK_LIVE_SHARED=donor_rewound (Codex: a regroup pending on the donor): the donor rewinds to the head itself
+        // and decodes nothing before the share, so her indexer regroup from the head on is still pending.
+        // WALK_LIVE_SHARED_REPLAY=n: the head is taken n tokens before the lesson's first row and the lesson's
+        // sequence decodes those n itself, forward only (the production path when her nearest checkpoint lies below
+        // her prompt's end). n not a multiple of the indexer's pool puts the head inside a pool.
+        const llama_seq_id donor = 2;
+        std::vector<uint8_t> donor_moved_on;
+        llama_persona_checkpoint head;
+        llama_persona_checkpoint early; // one of the donor's own below the head
+        // WALK_LIVE_SHARED_FROM: the head is a KEPT point, its recurrent rows in the caller's memory (an extent of her slab
+        // in production) and none in the checkpoint: taken by take_into, shared by share_from, rewound by rewind_from.
+        const bool head_kept = getenv("WALK_LIVE_SHARED_FROM") != nullptr;
+        const size_t head_rows_len = head_kept ? llama_persona_checkpoint_rows_bytes(ctx) : 0;
+        std::vector<uint8_t> head_rows_held(head_rows_len > 0 ? head_rows_len + 63 : 0); // 64-byte aligned inside it, on every compiler
+        void * head_rows_at = head_rows_held.data();
+        size_t head_rows_room = head_rows_held.size();
+        uint8_t * const head_rows = head_rows_len > 0 ? (uint8_t *) std::align(64, head_rows_len, head_rows_at, head_rows_room) : nullptr;
+        GGML_ASSERT(head_rows_len == 0 || head_rows != nullptr);
+        size_t head_rows_written = 0;
+        const auto share_head = [&](llama_seq_id her) {
+            return head_kept ? llama_persona_share_from(ctx, donor, her, &head, head_rows, head_rows_written) : llama_persona_share(ctx, donor, her, &head);
+        };
+        const llama_persona_identity who { 0xD, 1 };
+        const char * shared = getenv("WALK_LIVE_SHARED");
+        bool donor_first         = shared != nullptr && strcmp(shared, "donor_first") == 0; // (cleared where her pages are lent: she cannot go first)
+        const bool donor_cut     = shared != nullptr && strcmp(shared, "donor_cut") == 0;
+        const bool donor_rewound = shared != nullptr && strcmp(shared, "donor_rewound") == 0;
+        if (shared != nullptr) {
+            // a pool shares the donor's cells by reference; a stream per mind takes her rows below the head by copy
+            // (llama-kv-cache-share-streams.cpp), so the same cases run on both layouts
+            const int32_t replay = getenv("WALK_LIVE_SHARED_REPLAY") ? atoi(getenv("WALK_LIVE_SHARED_REPLAY")) : 0;
+            GGML_ASSERT(replay >= 0 && replay < r0 / 4);
+            const llama_pos head_end = r0 - replay;
+            const llama_pos early_end = r0 / 2; // 146 at the default window: inside a pool of 4, below the head
+            // What this catches (Codex on the fork verb, 12-27): two streams reading one donor's pages, a short head and a
+            // long one. The donor guards the LONGEST borrow, so cancelling the shorter sibling must not let her cut inside
+            // the longer one; a cut above the shorter borrow is hers once the longer is gone, and what she then decodes over
+            // those rows (pages the longer one read) leaves the shorter sibling byte for byte; a borrower's own cut inside
+            // its borrow is refused; nobody's refusal changes anybody. Both release orders, each on a context of its own.
+            // And (Codex on sage #228): a share refused while a sibling already borrows registers nothing; a clear, which
+            // no one can refuse, leaving a borrower's entries at the donor's pages (the rows decoded into it next would
+            // land in hers); a borrower parked through that clear read again though its rows are gone.
+            if (getenv("WALK_LIVE_SHARED_SIBLINGS")) {
+                GGML_ASSERT(streams && !pool && getenv("WALK_LIVE_SHARED_PAGE_ROWS") && "siblings borrow pages between streams");
+                for (const int order : { 0, 1, 2, 3 }) {
+                    const bool shorter_first = order == 0;
+                    const char * const said = order == 0 ? "the shorter cancelled first" : order == 1 ? "the longer cancelled first" : order == 2 ? "cleared, the longer parked" : "the donor parked";
+                    llama_context * sib = two_seq_ctx();
+                    // (the donor is a mind on storage of her own where she will park: a lender leaves a stream only whole)
+                    // (declared before the minds on them, so each is given back after its mind is freed)
+                    const test_pages home_store(order == 3 ? llama_persona_storage_bytes(sib) : 0);
+                    const test_pages away_store(order == 2 ? llama_persona_storage_bytes(sib) : 0);
+                    llama_persona * home = order == 3 ? llama_persona_init(sib, who.persona, who.epoch) : nullptr;
+                    if (order == 3) {
+                        GGML_ASSERT(home != nullptr && home_store.base != nullptr && llama_persona_storage_viewable(sib));
+                        GGML_ASSERT(llama_persona_storage_attach(sib, home, home_store.base, home_store.bytes) == 0 && llama_persona_bind(sib, donor, home) == 0);
+                    }
+                    auto * mem = llama_get_memory(sib);
+                    auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem);
+                    auto * attn = hyb != nullptr ? hyb->get_mem_attn() : dynamic_cast<llama_kv_cache *>(mem);
+                    GGML_ASSERT(attn != nullptr);
+                    llama_persona_checkpoint low, high;
+                    decode_span(sib, donor, tokens.data(), 0, early_end);
+                    GGML_ASSERT(sib->persona_checkpoint(donor, low.blocks, who) == llama_persona_move::done);
+                    decode_span(sib, donor, tokens.data() + early_end, early_end, head_end - early_end);
+                    GGML_ASSERT(sib->persona_checkpoint(donor, high.blocks, who) == llama_persona_move::done);
+                    decode_span(sib, donor, neighbour, head_end, 32);
+                    GGML_ASSERT((llama_persona_move) llama_persona_share(sib, donor, 0, &low) == llama_persona_move::done);
+                    // the longer sibling is a mind of its own where it will park (her storage hers, as a lesson stream's
+                    // is): pages in a borrow leave a stream only with the storage that borrows them
+                    llama_persona * away = order == 2 ? llama_persona_init(sib, 0x51B, 1) : nullptr;
+                    if (order == 2) {
+                        GGML_ASSERT(away != nullptr && away_store.base != nullptr && llama_persona_storage_viewable(sib));
+                        GGML_ASSERT(llama_persona_storage_attach(sib, away, away_store.base, away_store.bytes) == 0 && llama_persona_bind(sib, 1, away) == 0);
+                    }
+                    // the second share is refused once at its first step (the wrappers): nothing of it is registered
+                    const std::vector<uint8_t> before_parent = seq_state(sib, donor), before_shorter = seq_state(sib, 0);
+                    llama_kv_cache::persona_share_refuse_copy(1);
+                    const llama_persona_move refused = (llama_persona_move) llama_persona_share(sib, donor, 1, &high);
+                    llama_kv_cache::persona_share_refuse_copy(0);
+                    const bool refused_clean = refused == llama_persona_move::copy_refused && attn->persona_borrowed_pages(1) == 0
+                        && llama_memory_seq_pos_max(mem, 1) < 0 && seq_state(sib, donor) == before_parent && seq_state(sib, 0) == before_shorter;
+                    GGML_ASSERT((llama_persona_move) llama_persona_share(sib, donor, 1, &high) == llama_persona_move::done);
+                    const uint32_t rows = attn->persona_page_rows();
+                    const uint32_t short_pages = attn->persona_borrowed_pages(0), long_pages = attn->persona_borrowed_pages(1);
+                    bool ok = refused_clean && short_pages == (uint32_t) early_end / rows && long_pages == (uint32_t) head_end / rows && short_pages > 0 && long_pages > short_pages;
+                    const std::vector<uint8_t> parent = seq_state(sib, donor), shorter = seq_state(sib, 0), longer = seq_state(sib, 1);
+                    // a borrower's own cut inside its borrow, and the lender's letting go, are refused; nothing moved
+                    ok = ok && !llama_memory_seq_rm(mem, 1, early_end, -1) && !llama_memory_seq_rm(mem, donor, -1, -1);
+                    ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
+                    ok = ok && seq_state(sib, donor) == parent && seq_state(sib, 0) == shorter && seq_state(sib, 1) == longer;
+                    if (order == 3) {
+                        // What this catches (Codex on sage #228 at 002e0e76d8): a record read into a parked LENDER while
+                        // streams still read her pages (her rows would change under them). She parks whole with her
+                        // borrowers, is written (a lender holds all of her rows), is refused the read by name while either
+                        // borrows, and takes it once both let go; bound again she is byte for byte.
+                        const std::string record = "test-walk-exact." + std::to_string(ggml_time_us()) + ".lender.kv";
+                        const llama_persona_move out = (llama_persona_move) llama_persona_save(sib, donor, home);
+                        const llama_persona_move wrote = (llama_persona_move) llama_persona_write_file(home, record.c_str(), 1);
+                        const llama_persona_move read_lent = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1);
+                        ok = ok && out == llama_persona_move::done && wrote == llama_persona_move::done && read_lent == llama_persona_move::lent;
+                        // What this catches: the pager ending the residency of a parked lender's pages while a bound
+                        // stream's steps read them. Her lent pages stay resident through a let-go of all of hers, the
+                        // rest go, and once nobody reads her the same call lets them go too.
+                        bool resident_at[64] = {};
+                        const int32_t home_pages = llama_persona_pages(home, 0, nullptr, nullptr);
+                        GGML_ASSERT(home_pages > 0 && home_pages <= 64);
+                        std::vector<uint64_t> page_bytes((size_t) std::max(home_pages, 0));
+                        const int32_t gone = llama_persona_set_pages_resident(home, 0, home_pages, false);
+                        llama_persona_pages(home, std::min(home_pages, 64), page_bytes.data(), resident_at);
+                        bool lent_stay = home_pages >= (int32_t) long_pages && gone >= 0;
+                        for (uint32_t p = 0; p < long_pages && lent_stay; ++p) {
+                            lent_stay = resident_at[p];
+                        }
+                        ok = ok && lent_stay;
+                        ok = ok && seq_state(sib, 0) == shorter && seq_state(sib, 1) == longer;
+                        ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
+                        const llama_persona_move still = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1); // one sibling still reads her
+                        ok = ok && still == llama_persona_move::lent && llama_memory_seq_rm(mem, 1, -1, -1);
+                        const int32_t gone_free = llama_persona_set_pages_resident(home, 0, home_pages, false); // nobody reads her now
+                        llama_persona_pages(home, std::min(home_pages, 64), page_bytes.data(), resident_at);
+                        ok = ok && gone_free >= (int32_t) long_pages && !resident_at[0];
+                        ok = ok && llama_persona_set_pages_resident(home, 0, home_pages, true) >= gone_free;
+                        const llama_persona_move read_free = (llama_persona_move) llama_persona_read_file(home, record.c_str(), 1);
+                        const llama_persona_move back = (llama_persona_move) llama_persona_bind(sib, donor, home);
+                        ok = ok && read_free == llama_persona_move::done && back == llama_persona_move::done && seq_state(sib, donor) == parent;
+                        std::remove(record.c_str());
+                        printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n", said, short_pages, long_pages, rows,
+                                ok ? "her record is refused and her lent pages stay resident while she is read; both are given once she is not" : "FAILED");
+                        if (!ok) {
+                            fprintf(stderr, "FAILED: a parked lender: %d pages, %d let go while lent (lent stay resident: %d), %d let go after\n", (int) home_pages, (int) gone, (int) lent_stay, (int) gone_free);
+                            fprintf(stderr, "FAILED: a parked lender (saved: %s, written: %s, read while lent: %s, with one left: %s, read after: %s, bound: %s)\n", llama_persona_move_name(out),
+                                    llama_persona_move_name(wrote), llama_persona_move_name(read_lent), llama_persona_move_name(still), llama_persona_move_name(read_free), llama_persona_move_name(back));
+                            ++failures;
+                        }
+                        llama_free(sib);
+                        llama_persona_free(home);
+                        continue;
+                    }
+                    if (order == 2) {
+                        // the longer sibling parks: it still guards the donor's rows, and bound again it is byte for byte
+                        // (the shorter one, decoded into a stream no mind is bound to, cannot be saved out: its rows would be copied from a storage that holds only some of them)
+                        llama_persona * unbound = llama_persona_init(sib, 0x51C, 1);
+                        ok = ok && unbound != nullptr && (llama_persona_move) llama_persona_save(sib, 0, unbound) == llama_persona_move::lent && seq_state(sib, 0) == shorter;
+                        llama_persona_free(unbound);
+                        ok = ok && llama_persona_save(sib, 1, away) == 0;
+                        ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
+                        ok = ok && llama_persona_bind(sib, 1, away) == 0 && seq_state(sib, 1) == longer && attn->persona_borrowed_pages(1) == long_pages;
+                        ok = ok && llama_persona_save(sib, 1, away) == 0;
+                        const llama_persona_move parked_wrote = (llama_persona_move) llama_persona_write_file(away, "test-walk-exact.borrower.kv", 1); // a parked borrower is no record
+                        if (parked_wrote != llama_persona_move::lent) { fprintf(stderr, "FAILED: a parked borrower was written: %s\n", llama_persona_move_name(parked_wrote)); ok = false; }
+                        llama_memory_clear(mem, true);
+                        ok = ok && attn->persona_borrowed_pages(0) == 0;
+                        // the streams are used again from cell 0: the donor's rows, then others into the stream that borrowed
+                        decode_span(sib, donor, tokens.data(), 0, head_end);
+                        const std::vector<uint8_t> again = seq_state(sib, donor);
+                        decode_span(sib, 0, tokens.data() + 100, 0, 100);
+                        ok = ok && seq_state(sib, donor) == again;
+                        // the parked one's rows are gone: it is refused by name wherever it would be read on its own (a
+                        // record written before any file is made, a record read into it, a save into it) and bound again
+                        const std::string record = "test-walk-exact." + std::to_string(ggml_time_us()) + ".revoked.kv";
+                        const llama_persona_move wrote = (llama_persona_move) llama_persona_write_file(away, record.c_str(), 1);
+                        std::FILE * made = std::fopen(record.c_str(), "rb");
+                        ok = ok && wrote == llama_persona_move::lent && made == nullptr;
+                        if (made != nullptr) { std::fclose(made); std::remove(record.c_str()); }
+                        const llama_persona_move read = (llama_persona_move) llama_persona_read_file(away, record.c_str(), 1);
+                        const llama_persona_move saved = (llama_persona_move) llama_persona_save(sib, 0, away);
+                        const llama_persona_move back = (llama_persona_move) llama_persona_bind(sib, 1, away);
+                        ok = ok && read == llama_persona_move::lent && saved == llama_persona_move::lent && back == llama_persona_move::lent;
+                        llama_persona_free(away);
+                        printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n", said, short_pages, long_pages, rows,
+                                ok ? "the cleared borrower writes its own pages, the parked one is refused by name" : "FAILED");
+                        if (!ok) {
+                            fprintf(stderr, "FAILED: a clear under borrowed pages (written: %s, read: %s, saved into: %s, bound again: %s)\n",
+                                    llama_persona_move_name(wrote), llama_persona_move_name(read), llama_persona_move_name(saved), llama_persona_move_name(back));
+                            ++failures;
+                        }
+                        llama_free(sib);
+                        continue;
+                    }
+                    if (shorter_first) {
+                        // the shorter sibling is cancelled: the donor's cut inside the longer borrow is still refused
+                        ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
+                        ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::lent;
+                        ok = ok && seq_state(sib, donor) == parent && seq_state(sib, 1) == longer;
+                        // the longer one decodes on above its head, on pages of its own, and the donor is as she was
+                        decode_span(sib, 1, neighbour + 80, head_end, 8);
+                        ok = ok && seq_state(sib, donor) == parent;
+                        ok = ok && llama_memory_seq_rm(mem, 1, -1, -1);
+                    } else {
+                        // the longer sibling is cancelled: the donor's cut above the shorter borrow is hers again, and
+                        // what she decodes over the rows the longer one read leaves the shorter sibling byte for byte
+                        ok = ok && llama_memory_seq_rm(mem, 1, -1, -1);
+                        ok = ok && (llama_persona_move) llama_persona_checkpoint_rewind(sib, donor, who.persona, who.epoch, &low) == llama_persona_move::done;
+                        decode_span(sib, donor, neighbour + 40, early_end, 40);
+                        ok = ok && seq_state(sib, 0) == shorter;
+                        ok = ok && !llama_memory_seq_rm(mem, donor, -1, -1); // still lent below
+                        ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
+                    }
+                    // every borrower gone: she is whole, lets go, and the streams are taken again
+                    ok = ok && attn->persona_borrowed_pages(0) == 0 && attn->persona_borrowed_pages(1) == 0;
+                    ok = ok && llama_memory_seq_rm(mem, donor, -1, -1);
+                    printf("  shared head, siblings (%s): %u and %u pages of %u rows read in place; %s\n",
+                            said, short_pages, long_pages, rows, ok ? "every refusal by name, nobody changed" : "FAILED");
+                    if (!ok) {
+                        fprintf(stderr, "FAILED: siblings reading one donor's pages (%s)\n", said);
+                        ++failures;
+                    }
+                    llama_free(sib);
+                }
+            }
+            // her own cells are let go first, so the donor's head takes the low cells she held and her reply lands
+            // above them: a sequence's state is written in cell order, and the control's is position order
+            const std::vector<uint8_t> prefilled = seq_state(ctx, 0);
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+            decode_span(ctx, donor, tokens.data(), 0, early_end);
+            GGML_ASSERT(ctx->persona_checkpoint(donor, early.blocks, who) == llama_persona_move::done);
+            decode_span(ctx, donor, tokens.data() + early_end, early_end, head_end - early_end);
+            if (head_kept) {
+                GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_take_into(ctx, donor, who.persona, who.epoch, &head, head_rows, head_rows_len, &head_rows_written) == llama_persona_move::done);
+            } else {
+                GGML_ASSERT(ctx->persona_checkpoint(donor, head.blocks, who) == llama_persona_move::done);
+            }
+            decode_span(ctx, donor, neighbour, head_end, 32);
+            if (head_kept) {
+                // What this catches: a kept point shared by the ordinary share (its rows are not in it), a point that
+                // holds its own rows shared from outside bytes, and short bytes: each layout_mismatch, nothing taken.
+                const llama_persona_move plain = (llama_persona_move) llama_persona_share(ctx, donor, 0, &head);
+                const llama_persona_move own   = (llama_persona_move) llama_persona_share_from(ctx, donor, 0, &early, head_rows, head_rows_written);
+                const llama_persona_move brief = head_rows_written > 0 ? (llama_persona_move) llama_persona_share_from(ctx, donor, 0, &head, head_rows, head_rows_written - 64) : llama_persona_move::layout_mismatch;
+                const bool empty = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) < 0;
+                const bool named = (head_rows_written == 0 || plain == llama_persona_move::layout_mismatch) && own == llama_persona_move::layout_mismatch && brief == llama_persona_move::layout_mismatch;
+                printf("  shared head: a kept point (%zu bytes of rows outside it) %s\n", head_rows_written, named && empty ? "is refused the ordinary share, short bytes and a point with rows of its own, each by name" : "FAILED");
+                if (!named || !empty) {
+                    fprintf(stderr, "FAILED: a kept head (ordinary share: %s, own rows: %s, short: %s)\n", llama_persona_move_name(plain), llama_persona_move_name(own), llama_persona_move_name(brief));
+                    return 1;
+                }
+            }
+            if (donor_rewound) {
+                GGML_ASSERT((llama_persona_move) (head_kept ? llama_persona_checkpoint_rewind_from(ctx, donor, who.persona, who.epoch, &head, head_rows, head_rows_written)
+                                                              : llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &head)) == llama_persona_move::done);
+            }
+            // What this catches (Codex on bc2f58ec8d): a row copy the device refuses part way through a head between
+            // streams leaving one cache of hers published (her indexer, or some layers) so the retry is refused as
+            // "holds state". WALK_LIVE_SHARED_REFUSE: every copy of the share is refused in turn; each time the share
+            // answers copy_refused and her sequence holds nothing in any cache, and the share then succeeds on the same
+            // sequence.
+            if (getenv("WALK_LIVE_SHARED_REFUSE")) {
+                GGML_ASSERT(streams && !pool && "copies move a head only between streams");
+                int refused = 0;
+                for (int nth = 1;; ++nth) {
+                    llama_kv_cache::persona_share_refuse_copy(nth);
+                    const llama_persona_move got = (llama_persona_move) share_head(0);
+                    llama_kv_cache::persona_share_refuse_copy(0);
+                    if (got == llama_persona_move::done) {
+                        GGML_ASSERT(refused > 0 && "no copy was reached: the fault never fired");
+                        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1)); // the share below takes it again
+                        break;
+                    }
+                    GGML_ASSERT(got == llama_persona_move::copy_refused);
+                    GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) < 0 && "a refused share left her holding rows");
+                    ++refused;
+                }
+                printf("  shared head: %d copies refused in turn, each leaving her sequence empty, then taken\n", refused);
+            }
+            const int32_t took_head = share_head(0);
+            if ((llama_persona_move) took_head != llama_persona_move::done) {
+                fprintf(stderr, "FAILED: the lesson's sequence was refused the donor's head: status %d\n", (int) took_head);
+                return 1;
+            }
+            // What this catches (the fork verb, pages by reference): a head past whole pages copied all the same; a donor
+            // cut that reaches rows the lesson reads in place going through (the lesson then reads what the donor decodes
+            // over them); a donor let go whole while lent. Each is refused by name and changes nothing.
+            auto * attention = [&]() -> llama_kv_cache * {
+                auto * memory = llama_get_memory(ctx);
+                if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory)) { return hybrid->get_mem_attn(); }
+                return dynamic_cast<llama_kv_cache *>(memory);
+            }();
+            const uint32_t page_rows = getenv("WALK_LIVE_SHARED_PAGE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_SHARED_PAGE_ROWS")) : 0;
+            const uint32_t borrowed = attention != nullptr && streams && !pool ? attention->persona_borrowed_pages(0) : 0;
+            if (page_rows > 0 && streams && !pool && attention != nullptr && attention->persona_page_rows() == page_rows) {
+                printf("  shared head: %u pages of %u rows read where the donor holds them, %d rows copied\n", borrowed, page_rows, (int) head_end - (int) (borrowed * page_rows));
+                if (borrowed != (uint32_t) head_end / page_rows) {
+                    fprintf(stderr, "FAILED: a head at %d borrowed %u pages of %u rows\n", (int) head_end, borrowed, page_rows);
+                    ++failures;
+                }
+            }
+            if (donor_cut && borrowed > 0) {
+                const llama_persona_move cut = (llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &early);
+                const bool let_go = llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1);
+                if (cut != llama_persona_move::lent || let_go) {
+                    fprintf(stderr, "FAILED: a donor whose pages are read cut below them: rewind %s, let go %d\n", llama_persona_move_name(cut), (int) let_go);
+                    ++failures;
+                }
+                printf("  shared head: the donor's cut below the lent pages and her letting go were both refused by name\n");
+            } else if (donor_cut) {
+                GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &early) == llama_persona_move::done);
+                decode_span(ctx, donor, neighbour + 40, early_end, 40);
+            }
+            // the donor lets go before the lesson decodes a row of its own (and so her replayed rows and her reply take
+            // the cells the donor frees in position order: state is compared in cell order)
+            if (donor_first && borrowed > 0) {
+                // her pages are read in place: she cannot let go before the lesson does, by name, and the case goes on as
+                // the one where the lesson lets go first
+                GGML_ASSERT(!llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1));
+                printf("  shared head: the donor's letting go first was refused, her pages being read in place\n");
+                donor_first = false;
+            } else if (donor_first) {
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), donor, -1, -1));
+            }
+            if (replay > 0) {
+                decode_span(ctx, 0, tokens.data() + head_end, head_end, replay);
+            }
+            if (!donor_first) {
+                donor_moved_on = seq_state(ctx, donor);
+            }
+            const std::vector<uint8_t> taken = seq_state(ctx, 0);
+            const bool as_prefilled = taken == prefilled;
+            if (!as_prefilled) {
+                size_t first = 0, differing = 0;
+                for (size_t i = 0; i < std::min(taken.size(), prefilled.size()); ++i) {
+                    if (taken[i] != prefilled[i]) { if (differing++ == 0) { first = i; } }
+                }
+                fprintf(stderr, "  shared head: %zu and %zu state bytes, %zu differ, the first at %zu\n", taken.size(), prefilled.size(), differing, first);
+            }
+            printf("  shared head: the lesson's sequence holds %d tokens by reference and replayed %d, %s what prefilling them left; the donor %s\n",
+                    (int) head_end, (int) replay, as_prefilled ? "byte-identical to" : "DIFFERENT from",
+                    donor_cut && borrowed > 0 ? "was refused her cut below the lent pages" : donor_cut ? "rewound below the head and decoded 40 others" : donor_rewound ? "stands at the head, her regroup pending" : "is 32 past");
+            if (!as_prefilled) {
+                fprintf(stderr, "FAILED: a shared head is not the context the lesson would have prefilled\n");
+                ++failures;
+            }
+        }
+        // WALK_LIVE_NO_RESULT: the reply asks for no loss sums, as a caller that reads none does (Cormac on sage #225:
+        // a null result crashed the kept walk's size)
+        ggml_opt_result_t tile_result = !getenv("WALK_LIVE_NO_RESULT") && (getenv("WALK_LIVE_TILES") || getenv("WALK_LIVE_WINDOWS") || getenv("WALK_LIVE_LOSS")) ? ggml_opt_result_init() : nullptr; // diagnostic: the learned loss
         GGML_ASSERT(llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, tile_result));
         // What this catches (Codex on the join): tiles that lose the gradient a later token carries into the
         // earlier ones, a walk that disturbs her neighbour between its steps, or a restore that is not her served
@@ -1906,7 +3214,40 @@ int main(int argc, char ** argv) {
         // WALK_LIVE_HOST_BUDGET=bytes: a host budget that forces a checkpoint stride above 1, so the reverse replays
         // from a stride checkpoint to each tile (Codex: that replay must still be one tile per unit)
         if (getenv("WALK_LIVE_HOST_BUDGET")) { llama_opt_set_walk_host_budget(ctx, (size_t) atoll(getenv("WALK_LIVE_HOST_BUDGET"))); }
-        if (getenv("WALK_LIVE_TILES")) { GGML_ASSERT(llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8) == streams); }
+        if (getenv("WALK_LIVE_TILES")) {
+            const bool tiled = llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8);
+            // What this catches (Codex on sage #229, the 5090): a pool walks only where flash attention reads a row
+            // list, forward and back, on every device of the context, and CUDA has no indexed backward. There the
+            // contract is the refusal by that name and nothing else: the capability is asked first, so no other
+            // failure passes for it, and the pool is reported unsupported (exit 77), never passed. The stream layout
+            // has its own run (WALK_LIVE_STREAMS_ONLY).
+            if (pool && !llm_graph_pool_walks(ctx->get_cparams())) {
+                const char * why = llama_opt_failure(ctx);
+                if (tiled || why == nullptr || strstr(why, "no flash attention through row lists") == nullptr) {
+                    fprintf(stderr, "FAILED: a pool with no row-list attention %s tiles: %s\n", tiled ? "accepted" : "refused", why ? why : "(no reason)");
+                    return 1;
+                }
+                printf("    UNSUPPORTED on this backend, pool not run: %s\n", why);
+                fflush(stdout);
+                std::exit(77);
+            }
+            GGML_ASSERT(tiled == streams);
+        }
+        // What this catches (MIND-PARTS 8c, "the lesson plans its windows by logic"): uneven windows ending where the
+        // lesson's structure ends lose the exact step. WALK_LIVE_WINDOWS="e1,e2,...": reply rows, ascending, where each
+        // window ends (the last = the reply's rows); the step, her cache and the neighbour must match as for tiles.
+        std::vector<uint32_t> ends; // the lesson's own windows, told again when a stopped walk begins again
+        if (const char * env = getenv("WALK_LIVE_WINDOWS")) {
+            for (const char * p = env; *p; ) {
+                ends.push_back((uint32_t) strtoul(p, const_cast<char **>(&p), 10));
+                if (*p == ',') { ++p; }
+            }
+            const bool windowed = llama_opt_learn_windows(ctx, ends.data(), (uint32_t) ends.size());
+            if (windowed != streams) {
+                fprintf(stderr, "FAILED: windows %s: %s\n", windowed ? "accepted" : "refused", llama_opt_failure(ctx));
+            }
+            GGML_ASSERT(windowed == streams);
+        }
         // Diagnostic: change only scheduling boundaries, not the served graph/window
         // or the independent whole-reply gradient oracle. No production chunk policy.
         if (getenv("WALK_LIVE_SMALL_CHUNKS")) {
@@ -1921,12 +3262,54 @@ int main(int argc, char ** argv) {
         GGML_ASSERT(!llama_opt_state_write(ctx, partial_state, "active-live-reply"));
         fclose(partial_state);
         llama_opt_learn_status progress;
+        size_t snaps_most = 0, walk_most = 0; // the walk's checkpoints, and its host bytes with its gradient
         uint32_t tiled_units = 0, tiled_decoded = 0, tiled_most = 0; // every tiled step's work, for the receipt
         int yielded = 0;
+        int parks = 0;
+        llama_persona * parked = nullptr; // her lesson's sequence between two units (WALK_LIVE_PARK)
+        llama_seq_id parked_on = 0;       // the sequence she is bound to (WALK_LIVE_PARK_RESEAT moves her)
+        llama_persona * beside_her = nullptr; // the neighbour as a mind, once she trades streams with it (WALK_LIVE_PARK_RESEAT)
+        bool cancelled_away = false;      // WALK_LIVE_PARK_CANCEL: the walk was drained while she was saved out
+        int stops = 0;                    // WALK_LIVE_STOP: how many times the walk was kept, cancelled and resumed
+        uint32_t trained_tiles = 0, replayed_rows = 0, units_since_resume = 0;
+        std::vector<uint8_t> kept_walk;
         int graph_neighbour_turns = 0;
         bool shifted_neighbour_pending = false;
         bool injected_graph_failure = false;
+        // What this catches (the 5090, 2026-12-26 04:47Z): a checkpoint the machine has no memory for ends the process, and
+        // every mind on the node with it. The lesson ends by name, nothing is applied, she is as served, and the next learns.
+        const bool no_host_memory = streams && getenv("WALK_LIVE_NO_HOST_MEMORY") != nullptr;
+        const std::vector<float> untaught = no_host_memory ? adapter_params(adapter) : std::vector<float>();
+        if (no_host_memory) {
+            const size_t payload = llama_walk_acc::state_bytes(ctx->opt_reply->tiles->walk.recr);
+            size_t request = 0;
+            {
+                std::vector<uint8_t> sample;
+                observed_request = &request;
+                sample.resize(payload);
+                observed_request = nullptr;
+                GGML_ASSERT(request >= payload && payload > 0);
+            }
+            fprintf(stderr, "checkpoint fault fixture: %zu bytes requested for %zu bytes of state\n", request, payload);
+            refuse_bytes = request;
+            refuse_after = atoi(getenv("WALK_LIVE_NO_HOST_MEMORY"));
+        }
         std::vector<float> uncertain_weights;
+        // WALK_LIVE_WIDEST="w1,w2,...". What this catches (the M5, 2026-12-26 23:38Z: every reverse tile of 128 rows held
+        // the Core 25.9 s, for the length of a lesson): a unit that cannot be narrowed once its walk began, one that trains
+        // more than it was told, or a tile trained in parts that loses what its later rows carry into its earlier ones (their
+        // K/V gradient, their recurrent state's, or the update made before the tile's first rows). The n-th reverse unit
+        // trains at most the n-th width, round and round; the step, her cache and the neighbour are held to the assertions of
+        // the walk in whole tiles.
+        std::vector<uint32_t> widths;
+        if (const char * env = getenv("WALK_LIVE_WIDEST")) {
+            for (const char * at = env; *at; ) {
+                widths.push_back((uint32_t) strtoul(at, const_cast<char **>(&at), 10));
+                if (*at == ',') { ++at; }
+            }
+            GGML_ASSERT(!widths.empty() && !llama_opt_learn_widest(ctx, 0));
+        }
+        uint32_t reversed = 0, reversed_rows = 0; // reverse units so far, and the rows they trained
         do {
             if (getenv("WALK_LIVE_SMALL_CHUNKS") && !llama_opt_learn_needs_gradient(ctx)) {
                 ctx->opt_reply->chunk_tokens = WINDOW; // retain the control's restoration segmentation
@@ -1937,7 +3320,55 @@ int main(int argc, char ** argv) {
             // (llama_opt_learn_last_unit), and no step decodes more than one tile. Counted at the decode, since a
             // reverse pops her cache back to its checkpoint before it replays: the position she ends at hides a replay.
             const bool tiled = ctx->opt_reply != nullptr && ctx->opt_reply->tiles != nullptr;
+            const uint32_t widest = widths.empty() ? 0 : widths[reversed % widths.size()];
+            if (tiled && widest > 0) { GGML_ASSERT(llama_opt_learn_widest(ctx, widest)); }
             progress = llama_opt_learn_step(ctx);
+            if (tiled) {
+                const uint32_t trained = llama_opt_learn_last_unit(ctx).trained;
+                reversed += trained > 0;
+                reversed_rows += trained;
+                if (widest > 0 && ctx->opt_reply && ctx->opt_reply->tiles && adapter_params(adapter) != before) {
+                    fprintf(stderr, "FAILED: the adapter moved before the walk's last unit\n");
+                    ++failures;
+                }
+                if (widest > 0 && trained > widest) {
+                    fprintf(stderr, "FAILED: a reverse unit trained %u rows, told at most %u\n", trained, widest);
+                    ++failures;
+                }
+            }
+            // what this catches: a tile's step that returns with its decode only submitted. The wait then lands on whoever
+            // is served next, a turn or her own bind, and the lesson's measured time reads low. The context counts tokens
+            // as evaluated when they land, so a synchronize that finds none left to land moves no count.
+            if (tiled) {
+                const auto evaluated = [&] { const auto perf = llama_perf_context(ctx); return perf.n_p_eval + perf.n_eval; };
+                const int32_t landed = evaluated();
+                llama_synchronize(ctx);
+                if (evaluated() != landed) {
+                    fprintf(stderr, "FAILED: a tiled step returned with %d tokens submitted and not landed\n", evaluated() - landed);
+                    ++failures;
+                }
+            }
+            // what this catches (the 5090, 2026-12-26: one checkpoint a tile over 87,608 one-row tiles, until the process
+            // ended): checkpoints that take more host memory than the walk said it would, or than it was given. Read from
+            // the bytes held, after every unit.
+            if (tiled && ctx->opt_reply && ctx->opt_reply->tiles) {
+                const auto & walk = ctx->opt_reply->tiles->walk;
+                size_t held = 0, count = 0;
+                for (const auto & snap : ctx->opt_reply->tiles->snaps) { held += snap.capacity(); count += !snap.empty(); }
+                const size_t gradient = llama_walk_acc::acc_bytes(ctx->get_model().hparams, walk.recr, walk.plan.longest_run());
+                snaps_most = std::max(snaps_most, count);
+                walk_most  = std::max(walk_most, gradient + held);
+                const size_t given = getenv("WALK_LIVE_HOST_BUDGET") ? (size_t) atoll(getenv("WALK_LIVE_HOST_BUDGET")) : 0;
+                if (held != count*llama_walk_acc::state_bytes(walk.recr)) {
+                    fprintf(stderr, "FAILED: %zu checkpoints hold %zu bytes, each was priced at %zu\n", count, held, llama_walk_acc::state_bytes(walk.recr));
+                    ++failures;
+                }
+                if (gradient + held > llama_opt_walk_host_bytes(ctx) || (given > 0 && gradient + held > given)) {
+                    fprintf(stderr, "FAILED: the walk holds %zu bytes (%zu checkpoints), it said %zu and was given %zu\n",
+                        gradient + held, count, llama_opt_walk_host_bytes(ctx), given);
+                    ++failures;
+                }
+            }
             if (tiled && getenv("WALK_LIVE_TILE_ROWS")) {
                 const llama_opt_learn_unit unit = llama_opt_learn_last_unit(ctx);
                 ++tiled_units;
@@ -1946,6 +3377,124 @@ int main(int argc, char ** argv) {
                 if (unit.decoded > (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS"))) {
                     fprintf(stderr, "FAILED: one tiled unit decoded %u rows, past its tile of %s\n", unit.decoded, getenv("WALK_LIVE_TILE_ROWS"));
                     ++failures;
+                }
+            }
+            // WALK_LIVE_PARK. What this catches: a walk that must hold the Core from its first tile to its update. On
+            // a Core of one cell another mind's step needs her sequence out, so between two units her lesson is parked
+            // (saved to her blocks, her stream left empty), another mind decodes in the stream she left and leaves it,
+            // and she is bound back before her next unit. The step, her cache and the neighbour are held to the same
+            // assertions as the walk that never left (the M5, 2026-12-25: one walk held the Core 241.7 s and three
+            // turns waited 216-285 s behind it).
+            if (progress == LLAMA_OPT_LEARN_MORE && tiled && getenv("WALK_LIVE_PARK")) {
+                if (parked == nullptr) { parked = llama_persona_init(ctx, 0xA11CE, 1); }
+                GGML_ASSERT(parked != nullptr);
+                // WALK_LIVE_PARK_RESEAT. What this catches (the M5, 2026-12-25 19:22Z: a lesson's stream bound back with
+                // rebind=OtherSequence, its reply still naming the first; "inconsistent sequence positions", the seat
+                // quarantined): a reply that cannot follow its mind. She returns on the other sequence each time, and
+                // the mind that took the one she left stays there until she needs it again.
+                const llama_seq_id from = parked_on;
+                if (getenv("WALK_LIVE_PARK_RESEAT")) { parked_on = 1 - parked_on; }
+                const int32_t out = llama_persona_save(ctx, from, parked);
+                if (out != 0) { fprintf(stderr, "FAILED: her lesson could not be parked between tiles: %s\n", llama_persona_status_name(out)); }
+                GGML_ASSERT(out == 0);
+                GGML_ASSERT(llama_opt_learn_step(ctx) == LLAMA_OPT_LEARN_AWAY && ctx->opt_reply && "a step while she is away says so and the reply stays open");
+                // WALK_LIVE_PARK_CANCEL. What this catches (Cormac on 5f29b54f4): a walk cancelled while its mind is
+                // saved out (a Release, a stop, a shrink) whose reply never ends, so every later lesson on the context
+                // is refused. The drain ends it there, nothing applied; she never returns; a second lesson learns.
+                if (getenv("WALK_LIVE_PARK_CANCEL")) {
+                    const std::vector<float> before_cancel = adapter_params(adapter);
+                    GGML_ASSERT(llama_opt_learn_open(ctx) && "the reply is open while she is away");
+                    GGML_ASSERT(llama_opt_learn_drain(ctx) && !llama_opt_learn_open(ctx) && "a drain while she is away ends the reply, and says so");
+                    GGML_ASSERT(adapter_params(adapter) == before_cancel && "a cancelled walk applied nothing");
+                    cancelled_away = true;
+                    break;
+                }
+                decode_span(ctx, from, neighbour, 0, 24); // another mind's step in the stream she left
+                if (parked_on != from) {
+                    // they trade streams, each moved as a mind is: the neighbour's save and bind pass the same hooks
+                    // with another identity, and must not claim her reply
+                    if (beside_her == nullptr) { beside_her = llama_persona_init(ctx, 0xB0B, 1); }
+                    GGML_ASSERT(beside_her != nullptr && llama_persona_save(ctx, parked_on, beside_her) == 0);
+                    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), from, -1, -1));
+                    GGML_ASSERT(llama_persona_bind(ctx, from, beside_her) == 0);
+                    llama_persona_settle(beside_her);
+                    GGML_ASSERT(ctx->opt_reply && ctx->opt_reply->away.gone && "another mind's bind does not claim her reply");
+                }
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), parked_on, -1, -1));
+                const int32_t back = llama_persona_bind(ctx, parked_on, parked);
+                if (back != 0) { fprintf(stderr, "FAILED: her lesson could not return between tiles: %s\n", llama_persona_status_name(back)); }
+                GGML_ASSERT(back == 0);
+                llama_persona_settle(parked);
+                genes_follow(ctx, from, parked_on);
+                ++parks;
+            }
+            // WALK_LIVE_STOP=K. What this catches (the M5, 2026-12-25: one lesson retold from zero after each of seven
+            // restarts, 2,130 of its 4,178 rows trained at the stop that ended it): a walk a stop throws away. After
+            // its K-th trained tile the walk's gradient is kept, the reply is cancelled as a stop cancels it (drained,
+            // her sequence restored, nothing applied, no gradient left in the optimizer), and the same reply is begun
+            // again and resumed from the kept bytes: the step, her cache and the neighbour are held to the assertions
+            // of the walk that was never stopped, and the adapter's digest printed below is that walk's to the bit.
+            // WALK_LIVE_STOP_TWICE (Codex): a second stop lands while the resumed walk is still replaying its forward,
+            // before any tile past the frontier: what was kept still stands, and it resumes from the same bytes again.
+            // A resume under another tile is refused (Cormac), and the walk it was refused for is cancelled clean.
+            if (progress == LLAMA_OPT_LEARN_MORE && tiled && getenv("WALK_LIVE_STOP")) {
+                const llama_opt_learn_unit unit = llama_opt_learn_last_unit(ctx);
+                trained_tiles += unit.trained > 0;
+                if (stops > 0) {
+                    ++units_since_resume;
+                    if (unit.trained == 0 && llama_opt_learn_keepable(ctx, nullptr) == LLAMA_OPT_LEARN_KEEP_STANDS) { replayed_rows += unit.decoded; }
+                }
+                const bool first = stops == 0 && trained_tiles == (uint32_t) atoi(getenv("WALK_LIVE_STOP"));
+                const bool again = stops == 1 && getenv("WALK_LIVE_STOP_TWICE") && units_since_resume == 1;
+                if (first || again) {
+                    size_t bytes = 0;
+                    const llama_opt_learn_keeps keepable = llama_opt_learn_keepable(ctx, &bytes);
+                    if (first) {
+                        GGML_ASSERT(keepable == LLAMA_OPT_LEARN_KEEP_NEW && bytes > 0 && "a walk with a trained tile has something to keep");
+                        kept_walk.resize(bytes);
+                        const bool kept = llama_opt_learn_keep(ctx, kept_walk.data(), bytes);
+                        if (!kept) { fprintf(stderr, "FAILED: the walk was not kept: %s\n", llama_opt_failure(ctx)); }
+                        GGML_ASSERT(kept);
+                    } else {
+                        GGML_ASSERT(keepable == LLAMA_OPT_LEARN_KEEP_STANDS && "a resumed walk that trained no tile yet leaves the kept walk standing");
+                    }
+                    const uint32_t tile_rows = getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8;
+                    const auto cancel = [&] {
+                        const std::vector<float> before_cancel = adapter_params(adapter);
+                        GGML_ASSERT(llama_opt_learn_drain(ctx));
+                        while (llama_opt_learn_open(ctx)) { llama_opt_learn_step(ctx); }
+                        GGML_ASSERT(adapter_params(adapter) == before_cancel && "a stopped walk applied nothing");
+                        // (a gradient the cancel left in the optimizer would be counted twice by the resumed walk: the
+                        // digest below would not be the unstopped walk's)
+                        GGML_ASSERT(llama_opt_learn_keepable(ctx, nullptr) == LLAMA_OPT_LEARN_KEEP_NOTHING && "a cancelled walk has nothing open to keep");
+                        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+                        GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+                        if (tile_result) { ggml_opt_result_reset(tile_result); }
+                    };
+                    const auto begin = [&](uint32_t rows) {
+                        const bool begun = llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, tile_result);
+                        if (!begun) { fprintf(stderr, "FAILED: the stopped reply did not begin again: %s\n", llama_opt_failure(ctx)); }
+                        // the plan the kept walk was made under: her windows when the lesson planned them, else the tile
+                        const bool planned = rows == tile_rows && !ends.empty()
+                            ? llama_opt_learn_windows(ctx, ends.data(), (uint32_t) ends.size())
+                            : llama_opt_learn_tile(ctx, rows);
+                        GGML_ASSERT(begun && planned);
+                    };
+                    cancel();
+                    if (first) {
+                        begin(tile_rows / 2);
+                        GGML_ASSERT(!llama_opt_learn_resume(ctx, kept_walk.data(), kept_walk.size()) && "a walk kept at one tile does not resume at another");
+                        GGML_ASSERT(std::string(llama_opt_failure(ctx)).find("another reply, tile plan") != std::string::npos);
+                        cancel();
+                    }
+                    begin(tile_rows);
+                    const bool resumed = llama_opt_learn_resume(ctx, kept_walk.data(), kept_walk.size());
+                    if (!resumed) { fprintf(stderr, "FAILED: the kept walk did not resume: %s\n", llama_opt_failure(ctx)); }
+                    GGML_ASSERT(resumed);
+                    GGML_ASSERT(llama_opt_learn_keepable(ctx, nullptr) == LLAMA_OPT_LEARN_KEEP_STANDS);
+                    ++stops;
+                    units_since_resume = 0;
+                    continue;
                 }
             }
             if (progress == LLAMA_OPT_LEARN_MORE) {
@@ -1980,7 +3529,22 @@ int main(int argc, char ** argv) {
                     GGML_ASSERT(ctx->opt_reply->drain_graph);
                 }
                 if (!getenv("WALK_LIVE_NO_NEIGHBOUR") && !shifted_neighbour_pending && (!getenv("WALK_LIVE_GRAPH_CONTINUATION") || (getenv("WALK_LIVE_GRAPH_NEIGHBOUR") && yielded % 128 == 0))) {
-                    GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), 1) == neighbour_before.size());
+                    // the neighbour serves on whichever sequence she is not on (Cormac on 5f29b54f4: written into
+                    // sequence 1 while she was bound to it, it overwrote her lesson)
+                    const llama_seq_id beside = 1 - parked_on;
+                    // a sequence's state names its sequence, once in its header and once per cell: on sequence 0 the
+                    // neighbour's turn is the control's with exactly those bytes naming 0, and no other byte
+                    auto turn_as_wanted = [&](const std::vector<uint8_t> & got) {
+                        if (beside == 1) { return got == want_neighbour_turn; }
+                        size_t named = 0;
+                        for (size_t b = 0; b < got.size() && got.size() == want_neighbour_turn.size(); ++b) {
+                            if (got[b] == want_neighbour_turn[b]) { continue; }
+                            if (got[b] != 0 || want_neighbour_turn[b] != 1) { return false; }
+                            ++named;
+                        }
+                        return got.size() == want_neighbour_turn.size() && named >= 202; // 201 cells and a header, per memory
+                    };
+                    GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), beside) == neighbour_before.size());
                     if (getenv("WALK_LIVE_GRAPH_SHIFT") && graph_neighbour_turns == 0 && llama_memory_can_shift(llama_get_memory(ctx))) {
                         // A queued K shift must not be consumed or silently skipped beside a retained graph.
                         llama_memory_seq_add(llama_get_memory(ctx), 1, 0, -1, 1);
@@ -2011,17 +3575,85 @@ int main(int argc, char ** argv) {
                         }
                         GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), 1) == neighbour_before.size());
                     }
-                    decode_span(ctx, 1, neighbour + 200, 200, 1);
+                    decode_span(ctx, beside, neighbour + 200, 200, 1);
                     ++graph_neighbour_turns;
-                    if (getenv("WALK_LIVE_TILES") && seq_state(ctx, 1) != want_neighbour_turn) { const auto got_n = seq_state(ctx, 1); size_t diff = 0, first = SIZE_MAX; for (size_t b = 0; b < std::min(got_n.size(), want_neighbour_turn.size()); ++b) { if (got_n[b] != want_neighbour_turn[b]) { ++diff; first = std::min(first, b); } } fprintf(stderr, "DEBUG neighbour differs at yield %d: size %zu vs %zu, %zu bytes differ, first at %zu\n", yielded, got_n.size(), want_neighbour_turn.size(), diff, first); }
-                    GGML_ASSERT(seq_state(ctx, 1) == want_neighbour_turn);
+                    if (getenv("WALK_LIVE_TILES") && !turn_as_wanted(seq_state(ctx, beside))) { const auto got_n = seq_state(ctx, beside); size_t diff = 0, first = SIZE_MAX; for (size_t b = 0; b < std::min(got_n.size(), want_neighbour_turn.size()); ++b) { if (got_n[b] != want_neighbour_turn[b]) { ++diff; first = std::min(first, b); } } fprintf(stderr, "DEBUG neighbour differs at yield %d: size %zu vs %zu, %zu bytes differ, first at %zu\n", yielded, got_n.size(), want_neighbour_turn.size(), diff, first); }
+                    GGML_ASSERT(turn_as_wanted(seq_state(ctx, beside)));
                 }
                 ++yielded;
             }
         } while (progress == LLAMA_OPT_LEARN_MORE);
         if (tiled_units > 0) { printf("  tiled units: %u, %u rows decoded, at most %u in one\n", tiled_units, tiled_decoded, tiled_most); }
-        if (tile_result) { double loss = 0, unc = 0; ggml_opt_result_loss(tile_result, &loss, &unc); printf("  DEBUG tiled walk: training loss %f\n", loss); ggml_opt_result_free(tile_result); }
+        if (tiled_units > 0) { printf("  the walk's host memory: %zu bytes at most with %zu checkpoints, said %zu\n", walk_most, snaps_most, llama_opt_walk_host_bytes(ctx)); }
+        if (cancelled_away) {
+            // she never returns: her blocks are freed, and the context learns its next lesson
+            llama_persona_free(parked);
+            if (beside_her != nullptr) { llama_persona_free(beside_her); }
+            if (tile_result) { ggml_opt_result_free(tile_result); }
+            const std::vector<float> before_next = adapter_params(adapter);
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+            GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+            const bool begun = llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, nullptr);
+            if (!begun) { fprintf(stderr, "FAILED: the next lesson after a walk cancelled away: %s\n", llama_opt_failure(ctx)); }
+            GGML_ASSERT(begun);
+            GGML_ASSERT(llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8));
+            llama_opt_learn_status next = LLAMA_OPT_LEARN_MORE;
+            while (next == LLAMA_OPT_LEARN_MORE) { next = llama_opt_learn_step(ctx); }
+            GGML_ASSERT(next == LLAMA_OPT_LEARN_DONE);
+            GGML_ASSERT(adapter_params(adapter) != before_next && "the next lesson learned");
+            llama_free(ctx);
+            llama_adapter_lora_free(adapter);
+            printf("  cancelled while she was away: the reply ended, nothing applied; the next lesson on the context learned\n");
+            continue;
+        }
+        if (parked_on != 0) { // the checks below read her on sequence 0: she moves home, as any mind does
+            GGML_ASSERT(llama_persona_save(ctx, parked_on, parked) == 0);
+            GGML_ASSERT(llama_persona_save(ctx, 0, beside_her) == 0);
+            GGML_ASSERT(llama_persona_bind(ctx, 0, parked) == 0);
+            llama_persona_settle(parked);
+            GGML_ASSERT(llama_persona_bind(ctx, 1, beside_her) == 0);
+            llama_persona_settle(beside_her);
+            genes_follow(ctx, 1, 0);
+            parked_on = 0;
+        }
+        if (getenv("WALK_LIVE_PARK")) {
+            printf("  parked between units: %d times\n", parks);
+            GGML_ASSERT(parks > 1 && "WALK_LIVE_PARK asks for a tiled walk (WALK_LIVE_TILES)");
+        }
+        if (tile_result) { double loss = 0, unc = 0; ggml_opt_result_loss(tile_result, &loss, &unc); printf("  DEBUG tiled walk: training loss %.9f\n", loss); ggml_opt_result_free(tile_result); }
+        if (getenv("WALK_LIVE_STOP") && (tiled_units > 0 || stops > 0)) { // a layout that refuses the walk has none to stop
+            printf("  stopped and resumed: %d times, %zu bytes kept, %u rows replayed before the frontier\n", stops, kept_walk.size(), replayed_rows);
+            GGML_ASSERT(stops == (getenv("WALK_LIVE_STOP_TWICE") ? 2 : 1) && "WALK_LIVE_STOP asks for a tiled walk with that many trained tiles");
+        }
+        if (getenv("WALK_LIVE_STOP") || getenv("WALK_LIVE_DIGEST")) {
+            // the adapter after the lesson, to the bit: the same line from a run that was never stopped is the proof
+            const std::vector<float> learned = adapter_params(adapter);
+            uint64_t digest = 14695981039346656037ull;
+            double norm = 0;
+            for (const float w : learned) {
+                uint32_t bits; memcpy(&bits, &w, sizeof(bits));
+                for (int b = 0; b < 4; ++b) { digest = (digest ^ ((bits >> (8*b)) & 0xff)) * 1099511628211ull; }
+                norm += (double) w * w;
+            }
+            printf("  adapter after the lesson: digest %016llx, norm %.9f, %zu weights\n", (unsigned long long) digest, sqrt(norm), learned.size());
+        }
         GGML_ASSERT(yielded >= 1);
+        if (no_host_memory) {
+            GGML_ASSERT(refuse_bytes == 0 && "the allocation was asked for and refused");
+            GGML_ASSERT(progress == LLAMA_OPT_LEARN_FAILED && !ctx->opt_reply);
+            GGML_ASSERT(std::string(llama_opt_failure(ctx)).find("no host memory for a recurrent checkpoint") != std::string::npos);
+            GGML_ASSERT(adapter_params(adapter) == untaught && seq_state(ctx, 0) == want_her);
+            GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), 1) == neighbour_before.size());
+            decode_span(ctx, 1, neighbour + 200, 200, 1);
+            GGML_ASSERT(seq_state(ctx, 1) == want_neighbour_turn);
+            GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+            GGML_ASSERT(llama_opt_learn(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, nullptr));
+            GGML_ASSERT(adapter_params(adapter) != untaught);
+            llama_free(ctx);
+            llama_adapter_lora_free(adapter);
+            printf("  no memory for a checkpoint: the lesson ended by name, nothing applied, her neighbour serves, the next lesson learns\n");
+            continue;
+        }
         if (injected_graph_failure) {
             GGML_ASSERT(progress == LLAMA_OPT_LEARN_FAILED && !ctx->opt_reply);
             GGML_ASSERT(adapter->restore_quarantined && adapter_params(adapter) == uncertain_weights);
@@ -2037,7 +3669,7 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(seq_state(ctx, 1) == want_neighbour_turn);
             GGML_ASSERT(ctx->opt_release(adapter));
             auto * replacement = llama_adapter_lora_init(model, init.c_str());
-            GGML_ASSERT(replacement && llama_set_adapters_lora(ctx, &replacement, 1, &scale) == 0);
+            GGML_ASSERT(replacement && wears(ctx, replacement));
             lopt.adapter = replacement;
             llama_opt_init(ctx, model, lopt);
             GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
@@ -2068,6 +3700,109 @@ int main(int argc, char ** argv) {
         // Restore the fixture's original neighbour for its unchanged-custody assertions below.
         GGML_ASSERT(llama_state_seq_set_data(ctx, neighbour_before.data(), neighbour_before.size(), 1) == neighbour_before.size());
         const bool learned = progress == LLAMA_OPT_LEARN_DONE;
+        // What this catches (the 5090, 2026-12-10 22:48Z: two seats refused their save after one learned step each): a
+        // learned reply that can no longer be saved once a LATER tiled reply accumulated a gradient and was revoked.
+        // Her state writes after the learned reply; a second tiled reply trains at least one tile, is drained, and
+        // restores her; her weights are what they were and her state must write again.
+        if (learned && streams && getenv("WALK_LIVE_TILES")) {
+            const std::vector<uint8_t> her_learned = seq_state(ctx, 0);
+            const std::vector<float> weights_learned = adapter_params(adapter);
+            FILE * after_learned = tmpfile();
+            GGML_ASSERT(after_learned && llama_opt_state_write(ctx, after_learned, "learned"));
+            fclose(after_learned);
+            GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+            // Revoke a separate fully labelled reply after one reverse row. Even when the
+            // measured reply fits a single tile or has one label, this one must still have
+            // a gradient pending. Draining after the last row cannot undo a committed step.
+            GGML_ASSERT(llama_opt_learn_begin(ctx, 0, r0, tokens.data() + r0, tokens.data() + r0 + 1, WINDOW - r0, tokens.data() + r0, WINDOW - r0, nullptr));
+            GGML_ASSERT(llama_opt_learn_tile(ctx, getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8));
+            GGML_ASSERT(llama_opt_learn_widest(ctx, 1));
+            uint32_t trained = 0;
+            llama_opt_learn_status revoked = LLAMA_OPT_LEARN_MORE;
+            while (revoked == LLAMA_OPT_LEARN_MORE && trained == 0) {
+                revoked = llama_opt_learn_step(ctx);
+                trained += llama_opt_learn_last_unit(ctx).trained;
+            }
+            GGML_ASSERT(revoked == LLAMA_OPT_LEARN_MORE && trained == 1); // a gradient is accumulated, the update not made
+            GGML_ASSERT(llama_opt_learn_drain(ctx));
+            do { revoked = llama_opt_learn_step(ctx); } while (revoked == LLAMA_OPT_LEARN_MORE);
+            GGML_ASSERT(revoked == LLAMA_OPT_LEARN_DONE);
+            const bool weights_kept = adapter_params(adapter) == weights_learned;
+            FILE * after_revoke = tmpfile();
+            GGML_ASSERT(after_revoke != nullptr);
+            const bool savable = llama_opt_state_write(ctx, after_revoke, "learned");
+            fclose(after_revoke);
+            printf("  learned, then a tiled reply revoked after %u trained rows: her weights %s, her state %s\n", trained,
+                    weights_kept ? "unchanged" : "CHANGED", savable ? "writes" : "REFUSED");
+            if (!weights_kept || !savable) {
+                fprintf(stderr, "FAILED: a revoked tiled reply changed her weights or left her learned step unsavable\n");
+                ++failures;
+            }
+            // What this catches (Astra, 2026-12-10): a state written after the revoke that is not her learned state. It
+            // is restored into a FRESH context, whose next tiled reply must take the step this context takes from
+            // her learned state (the control), and this context is then put back to her learned generation.
+            if (weights_kept && savable) {
+                const uint32_t tile = getenv("WALK_LIVE_TILE_ROWS") ? (uint32_t) atoi(getenv("WALK_LIVE_TILE_ROWS")) : WINDOW / 8;
+                const auto tiled_reply = [&](llama_context * c) {
+                    GGML_ASSERT(llama_opt_learn_begin(c, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, tokens.data() + r0, WINDOW - r0, nullptr));
+                    GGML_ASSERT(llama_opt_learn_tile(c, tile));
+                    llama_opt_learn_status status;
+                    do { status = llama_opt_learn_step(c); } while (status == LLAMA_OPT_LEARN_MORE);
+                    return status == LLAMA_OPT_LEARN_DONE;
+                };
+                GGML_ASSERT(llama_set_adapters_lora(ctx, nullptr, 0, nullptr) == 0);
+                const std::string kept = init + ".revoked";
+                GGML_ASSERT(llama_adapter_lora_save(adapter, kept.c_str()) == 0);
+                FILE * weights = fopen(kept.c_str(), "rb");
+                FILE * optimizer = tmpfile();
+                GGML_ASSERT(weights && optimizer && llama_opt_state_write(ctx, optimizer, "after-revoke"));
+                GGML_ASSERT(wears(ctx, adapter));
+                GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
+                GGML_ASSERT(tiled_reply(ctx));
+                const std::vector<float> control_next = adapter_params(adapter);
+                GGML_ASSERT(control_next != weights_learned);
+
+                llama_context * fresh = two_seq_ctx();
+                GGML_ASSERT(wears(fresh, adapter));
+                llama_opt_init(fresh, model, lopt);
+                llama_batch retained = llama_opt_batch_init(WINDOW - r0);
+                walk_batch_clear(retained);
+                for (uint32_t i = 0; i < WINDOW - r0; ++i) {
+                    walk_batch_add(retained, tokens[r0 + i], r0 + i, {0}, true);
+                    retained.label[i] = labels[i];
+                }
+                GGML_ASSERT(llama_opt_prepare_restore(fresh, retained));
+                llama_opt_batch_free(retained);
+                GGML_ASSERT(llama_set_adapters_lora(fresh, nullptr, 0, nullptr) == 0);
+                rewind(weights); rewind(optimizer);
+                GGML_ASSERT(llama_opt_state_restore(fresh, adapter, weights, optimizer, "after-revoke"));
+                GGML_ASSERT(adapter_params(adapter) == weights_learned);
+                GGML_ASSERT(wears(fresh, adapter));
+                decode_span(fresh, 0, tokens.data(), 0, r0);
+                GGML_ASSERT(tiled_reply(fresh));
+                const std::vector<float> fresh_next = adapter_params(adapter);
+                std::vector<float> fresh_step(weights_learned.size()), control_step(weights_learned.size());
+                for (size_t i = 0; i < weights_learned.size(); ++i) {
+                    fresh_step[i]   = fresh_next[i] - weights_learned[i];
+                    control_step[i] = control_next[i] - weights_learned[i];
+                }
+                if (!same_step(compare("restored after a revoke, fresh context, next step vs the learned control", fresh_step, control_step))) {
+                    fprintf(stderr, "FAILED: the state written after a revoke is not her learned state\n");
+                    ++failures;
+                }
+                GGML_ASSERT(llama_set_adapters_lora(fresh, nullptr, 0, nullptr) == 0);
+                llama_free(fresh);
+                // this context back to her learned generation, for the enclosing comparisons
+                GGML_ASSERT(llama_set_adapters_lora(ctx, nullptr, 0, nullptr) == 0);
+                rewind(weights); rewind(optimizer);
+                GGML_ASSERT(llama_opt_state_restore(ctx, adapter, weights, optimizer, "after-revoke"));
+                GGML_ASSERT(adapter_params(adapter) == weights_learned);
+                GGML_ASSERT(wears(ctx, adapter));
+                fclose(weights); fclose(optimizer);
+                std::remove(kept.c_str());
+            }
+            GGML_ASSERT(llama_state_seq_set_data(ctx, her_learned.data(), her_learned.size(), 0) == her_learned.size());
+        }
         if (getenv("WALK_LIVE_GRAPH_SEGMENTS")) {
             GGML_ASSERT(graph_segments > 0);
             printf("  synchronous graph-view segments observed: %zu (not serving yields)\n", graph_segments);
@@ -2093,7 +3828,7 @@ int main(int argc, char ** argv) {
             FILE * optimizer = tmpfile();
             GGML_ASSERT(weights && optimizer && llama_opt_state_write(ctx, optimizer, "fixture-generation"));
             adapter->alora_invocation_tokens.clear();
-            GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+            GGML_ASSERT(wears(ctx, adapter));
             GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
             GGML_ASSERT(llama_opt_learn(ctx, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, nullptr));
             const auto uninterrupted_next = adapter_params(adapter);
@@ -2140,7 +3875,7 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(!adapter->restore_quarantined && adapter_params(adapter) == saved);
             GGML_ASSERT(adapter->ab_map.begin()->second.a == old_a);
             adapter->alora_invocation_tokens.clear();
-            GGML_ASSERT(llama_set_adapters_lora(ctx, &adapter, 1, &scale) == 0);
+            GGML_ASSERT(wears(ctx, adapter));
             GGML_ASSERT(llama_state_seq_set_data(ctx, generation_prefix.data(), generation_prefix.size(), 0) == generation_prefix.size());
             llama_batch retained = llama_opt_batch_init(WINDOW - r0);
             walk_batch_clear(retained);
@@ -2174,7 +3909,7 @@ int main(int argc, char ** argv) {
             GGML_ASSERT(adapter_params(adapter) == saved && !adapter->restore_quarantined);
             // A genuinely fresh context must restore without a warmup update or cache insertion.
             llama_context * fresh = two_seq_ctx();
-            GGML_ASSERT(llama_set_adapters_lora(fresh, &adapter, 1, &scale) == 0);
+            GGML_ASSERT(wears(fresh, adapter));
             llama_opt_init(fresh, model, lopt);
             const auto fresh_seq = seq_state(fresh, 0);
             const auto fresh_neighbour = seq_state(fresh, 1);
@@ -2190,7 +3925,7 @@ int main(int argc, char ** argv) {
             rewind(weights); rewind(optimizer);
             GGML_ASSERT(llama_opt_state_restore(fresh, adapter, weights, optimizer, "fixture-generation"));
             adapter->alora_invocation_tokens.clear();
-            GGML_ASSERT(llama_set_adapters_lora(fresh, &adapter, 1, &scale) == 0);
+            GGML_ASSERT(wears(fresh, adapter));
             decode_span(fresh, 0, tokens.data(), 0, r0);
             GGML_ASSERT(llama_opt_learn(fresh, 0, r0, tokens.data() + r0, labels.data(), WINDOW - r0, nullptr));
             const auto cold_next = adapter_params(adapter);
@@ -2206,6 +3941,33 @@ int main(int argc, char ** argv) {
             std::remove(checkpoint.c_str());
             printf("  generation restore: prepare refusal unchanged, aLoRA exact, addresses stable, changed weights restored, next step equivalent, quarantine recovered\n");
         }
+        if (beside_her != nullptr) { llama_persona_free(beside_her); }
+        if (parked != nullptr) { llama_persona_free(parked); } // after every read of her sequence: her blocks are what the stream views
+        if (shared != nullptr && !donor_first) {
+            // the lesson lets go first: the donor is as she was through the whole walk and after it, and still decodes
+            const bool through = seq_state(ctx, donor) == donor_moved_on;
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, -1, -1));
+            const bool after_release = seq_state(ctx, donor) == donor_moved_on;
+            // a head the donor has cut below is no one's to take any more
+            // (a donor whose cut was refused while lent cuts now, the lesson gone: the same answer by the same road)
+            if (donor_cut && seq_state(ctx, donor) == donor_moved_on && llama_memory_seq_pos_max(llama_get_memory(ctx), donor) >= r0) {
+                GGML_ASSERT((llama_persona_move) llama_persona_checkpoint_rewind(ctx, donor, who.persona, who.epoch, &early) == llama_persona_move::done);
+                decode_span(ctx, donor, neighbour + 40, llama_memory_seq_pos_max(llama_get_memory(ctx), donor) + 1, 40);
+            }
+            const llama_persona_move again = donor_cut ? (llama_persona_move) share_head(0) : llama_persona_move::checkpoint_stale;
+            const bool stale_refused = again == llama_persona_move::checkpoint_stale || again == llama_persona_move::checkpoint_ahead;
+            if (!stale_refused) {
+                fprintf(stderr, "FAILED: a head the donor cut below was shared again: %s\n", llama_persona_move_name(again));
+                ++failures;
+            }
+            decode_span(ctx, donor, neighbour + 80, llama_memory_seq_pos_max(llama_get_memory(ctx), donor) + 1, 1);
+            printf("  shared head: the donor %s through the walk and %s after the lesson let go\n",
+                    through ? "byte-identical" : "CHANGED", after_release ? "byte-identical" : "CHANGED");
+            if (!through || !after_release) {
+                fprintf(stderr, "FAILED: a lesson on a shared head disturbed the donor\n");
+                ++failures;
+            }
+        }
         llama_free(ctx);
         const std::vector<float> after = adapter_params(adapter);
         llama_adapter_lora_free(adapter);
@@ -2213,8 +3975,23 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i < got.size(); ++i) {
             got[i] = after[i] - before[i];
         }
+        if (g_frozen && adapter_params(g_frozen) != frozen_before) {
+            fprintf(stderr, "FAILED: the lesson changed a gene it only read with\n");
+            ++failures;
+        }
         printf("  live sequence: learned=%d \"%s\"\n", (int) learned, learned ? "" : "see the log");
-        const auto & want_live = getenv("WALK_LIVE_PINNED") ? want_pinned : (streams ? want_f16 : want_f32);
+        const auto & want_live = g_parent ? want_parent : getenv("WALK_LIVE_PINNED") ? want_pinned : (streams ? want_f16 : want_f32);
+        double off = 0.0, all = 0.0;
+        for (size_t i = 0; i < got.size() && i < want_live.size(); ++i) { off += std::pow((double) got[i] - want_live[i], 2); all += std::pow((double) want_live[i], 2); }
+        const double apart = std::sqrt(off/all);
+        printf("  live sequence: %.3e of the step apart from the walk's exact one\n", apart);
+        // On the CPU, 2026-12-27, the two generated models: 3e-7 to 5e-7 in whole tiles and in any widths; 1e-2 and more with
+        // a tile's later rows' gradient lost, which the cosine below still passes. A device's kernels differ by batch
+        // width (see same_step), so the bound is the CPU's.
+        if (getenv("WALK_LIVE_CLOSE") && apart > atof(getenv("WALK_LIVE_CLOSE"))) {
+            fprintf(stderr, "FAILED: the step is %.3e apart from the walk's exact one\n", apart);
+            ++failures;
+        }
         if (!learned || !same_step(compare("live sequence: her reply learned in place vs the walk's exact step", got, want_live))) {
             fprintf(stderr, "FAILED: learning on a live sequence is not the walk's step\n");
             ++failures;

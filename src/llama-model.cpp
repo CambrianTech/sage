@@ -18,6 +18,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-weights-view.h"
 
 #include "llama.h"
 #include "models/models.h"
@@ -1859,6 +1860,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO && !llama_weights_viewed(devices, n_gpu_layers)) {
+        ml.use_mmap = false;
+    }
+
     // resolve AUTO on systems without mmap support (e.g. iGPUs): fall back to OFF unless mmap is in use; see #28160, #31943
     if (ml.lazy.mode == LLAMA_LAZY_MODE_AUTO && !ml.use_mmap) {
         for (const auto & dev : devices) {
@@ -2107,6 +2112,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
+        note_lazy_weights(ctx_key.lazy, ctx, buft); // Continuum: llama-model-api.cpp
 
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }

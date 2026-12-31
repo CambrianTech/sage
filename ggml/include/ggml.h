@@ -48,7 +48,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            12 // Continuum fork: FLASH_ATTN_EXT names twelve (GGML_FA_SRC_*)
+#define GGML_MAX_SRC            13 // Continuum fork: FLASH_ATTN_EXT names thirteen (GGML_FA_SRC_*)
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -550,7 +550,14 @@ extern "C" {
 
         void * extra; // extra things e.g. for ggml-cuda.cu
 
-        char padding[8];
+        // Continuum fork (paged tensors, docs/continuum/ENHANCEMENTS.md): when `pages` is set, this tensor's bytes are
+        // pages of `page_bytes`, page p at data + pages[p] (an I64 tensor of byte offsets on this tensor's backend).
+        // Ops that address it, or a view of it, read through the table; an identity table is the unpaged tensor.
+        struct ggml_tensor * pages;
+        uint64_t             page_bytes;
+
+        // Continuum fork: no padding; src's thirteenth entry (GGML_FA_SRC_BACK_MASK) takes its 8 bytes, the size stays a
+        // multiple of GGML_MEM_ALIGN (asserted in ggml.c)
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
@@ -1370,6 +1377,14 @@ extern "C" {
     // (and experts beyond as->ne[2] — open expert populations) are consumed
     // zero-copy. Backends that do not implement the gather MUST reject the op in
     // supports_op (design: docs/serving/MOE-GATHER-MULMATID.md, continuum #23).
+    // Continuum fork (paged tensors): `t`'s bytes become pages of `page_bytes`, page p at table->data + table[p], where
+    // `table` is an I64 tensor of n pages on t's backend (its entries are backend addresses: ggml_backend_page_offset),
+    // so ops read `t` through the table alone and never at t->data.
+    // A view of `t` reads through the same table. Backends that cannot read a paged source reject the op in supports_op.
+    GGML_API void ggml_set_pages(struct ggml_tensor * t, struct ggml_tensor * table, uint64_t page_bytes);
+    // the paged tensor a source resolves to (itself or its view source), or NULL when it is not paged
+    GGML_API const struct ggml_tensor * ggml_paged_root(const struct ggml_tensor * t);
+
     GGML_API struct ggml_tensor * ggml_mul_mat_id_gather(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,
@@ -2397,11 +2412,16 @@ extern "C" {
     // dK and dV cover the key rows [kv0, M) only (row j at j - kv0): keys before kv0 are constants
     // whose gradient nobody reads (a frozen served prefix), so it is neither computed nor stored.
     // dQ always sums over every key.
+    // kv_rows (I32 [M], or NULL): the keys are the M rows of k and v the list names, key j at row kv_rows[j], as the
+    // forward's ggml_flash_attn_ext_rows reads them. M, the mask's key axis, kv0 and dK/dV are then the LIST's: a mind
+    // whose cells lie among others' in one cache costs her own rows, never the cache's
+    // (ggml_flash_attn_back_n_keys). NULL: the keys are k's rows in order.
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
            struct ggml_context * ctx,
            struct ggml_tensor  * q,
            struct ggml_tensor  * k,
            struct ggml_tensor  * v,
+           struct ggml_tensor  * kv_rows,
            struct ggml_tensor  * mask,
            struct ggml_tensor  * d,
            float                 scale,
@@ -2413,6 +2433,9 @@ extern "C" {
     // (the Metal kernel computes the same rule, kernel_flash_attn_back_scale)
     GGML_API float ggml_flash_attn_back_scale(float max_abs_do);
     GGML_API size_t ggml_flash_attn_back_offset(const struct ggml_tensor * back, int part);
+    // the keys a ggml_flash_attn_back reads: its list's length, or k's rows without one
+    GGML_API int64_t ggml_flash_attn_back_n_keys(const struct ggml_tensor * back);
+    #define GGML_FA_BACK_SRC_KV_ROWS 5
 
     // FLASH_ATTN_EXT's sources past its own five (q, k, v, mask, sinks), each in its own slot, read by name and
     // never by number: two features once shared src[5], so the CPU and CUDA kernels read the exact walk's F32 K tap
@@ -2424,6 +2447,7 @@ extern "C" {
     #define GGML_FA_SRC_K_CUR     9 //   and the chunk's own K
     #define GGML_FA_SRC_V_TAP    10 //   the run's cached V rows
     #define GGML_FA_SRC_V_CUR    11 //   and the chunk's own V
+    #define GGML_FA_SRC_BACK_MASK 12 // ggml_flash_attn_ext_set_back_mask: the dense mask a backward through kv_rows reads
 
     // Where FLASH_ATTN_EXT's K/V gradient goes when only the last rows of its K/V can carry one:
     // k_tap / v_tap (or NULL) and k_cur / v_cur, each [D, Hkv, rows], hold the values of K/V's last
@@ -2436,6 +2460,20 @@ extern "C" {
             struct ggml_tensor * k_cur,
             struct ggml_tensor * v_tap,
             struct ggml_tensor * v_cur);
+
+    // Rows of K/V after the gradient sinks' rows that the attention still reads: empty cells, masked to every query,
+    // that pad its view to the length the backend's kernels are chosen by (a cache view padded as serving's is). The
+    // backward computes their dK/dV (zero) with the sinks' rows and gives them to no one. 0 unless set.
+    GGML_API void ggml_flash_attn_ext_set_grad_tail(
+            struct ggml_tensor * a,
+            int32_t              rows);
+
+    // An attention through kv_rows (ggml_flash_attn_ext_rows) reads K/V by each query slice's list; its backward reads K/V
+    // whole instead, all slices as one stream, through `mask` (F16 [M', N'], M' >= K's rows, N' >= every query row): the
+    // same scores where the lists hold a row and masked where they do not, so the forward stays the kernel serving runs.
+    GGML_API void ggml_flash_attn_ext_set_back_mask(
+            struct ggml_tensor * a,
+            struct ggml_tensor * mask);
 
     // the backward of FLASH_ATTN_EXT as the one op above (ggml_flash_attn_ext_set_back_tile)
     #define GGML_FA_BACK_NATIVE (-1)
@@ -2632,6 +2670,17 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * q,
             struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask);
+
+    // Continuum fork: the keys read in place at rows of k, no gather. k is a strided view of every cell
+    // [n_embd_idx, 1, n_cells, ne3] and rows (i32 [n_kv]) names the cells scored; mask and res are [n_kv, ...] as above.
+    // A backend without the rows variant refuses it in supports_op.
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * rows,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 

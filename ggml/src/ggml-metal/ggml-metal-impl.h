@@ -487,6 +487,15 @@ typedef struct {
     float    logit_softcap;
 } ggml_metal_kargs_flash_attn_ext;
 
+// Continuum fork (paged tensors, ggml_set_pages): K's and V's page tables for the attention kernels (0 page bytes: the
+// source is not paged); the dequant pass reads the k_ fields for the tensor it converts
+typedef struct {
+    uint64_t k_page_bytes;
+    uint64_t k_view_offs;
+    uint64_t v_page_bytes;
+    uint64_t v_view_offs;
+} ggml_metal_kargs_kv_pages;
+
 typedef struct {
     int32_t  ne01;
     int32_t  ne02;
@@ -521,6 +530,7 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  ne_rows; // entries in one slice's K/V row list (0 without row lists)
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -1011,7 +1021,7 @@ typedef struct {
     int32_t  has_weights; // a per-row F32 weight follows the labels (I32 targets only)
 } ggml_metal_kargs_cross_entropy_loss;
 
-// FLASH_ATTN_BACK (ggml_flash_attn_back): q [D, N, H], k [D, M, Hkv], v [Dv, M, Hkv], d [Dv, H, N],
+// FLASH_ATTN_BACK (ggml_flash_attn_back): q [D, N, H], k [D, M, Hkv], v [Dv, M, Hkv], d [Dv, H, N], rows I32 [M] or absent,
 // mask [M', N', ne32] F16; the result's parts at byte offsets offs_dk / offs_dv / offs_lse
 typedef struct {
     int32_t  D;
@@ -1037,6 +1047,17 @@ typedef struct {
     uint64_t offs_dv;
     uint64_t offs_lse;
     int32_t  kv0;     // dK/dV cover the key rows [kv0, M), row j at j - kv0
+    int32_t  has_rows; // key j is row rows[j] of k and v (ggml_flash_attn_back's kv_rows); M is the list's length
+    // Continuum fork (paged tensors): k and v read through their roots' page tables, a row at a time (0: not paged)
+    uint64_t k_page_bytes;
+    uint64_t k_view_offs;
+    uint64_t v_page_bytes;
+    uint64_t v_view_offs;
+    // the Q pass's keys in `nsplit` ranges of `split_keys` (ggml_metal_op_flash_attn_back_splits): with more than one,
+    // each range's partial stats and dQ go to the scratch at offs_part and are merged (stats_merge, dq_reduce)
+    int32_t  nsplit;
+    int32_t  split_keys;
+    uint64_t offs_part;
 } ggml_metal_kargs_flash_attn_back;
 
 // a per-row backward with one scalar parameter (eps for RMS_NORM_BACK, scale for SOFT_MAX_BACK)
@@ -1223,6 +1244,8 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
+    uint64_t page_bytes; // Continuum fork (paged tensors): 0 when src0 is not paged
+    uint64_t view_offs;  // src0's offset in its paged root
 } ggml_metal_kargs_get_rows;
 
 typedef struct {
@@ -1239,6 +1262,8 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
+    uint64_t page_bytes; // Continuum fork (paged tensors): 0 when the destination is not paged
+    uint64_t view_offs;  // the destination's offset in its paged root
 } ggml_metal_kargs_set_rows;
 
 typedef struct {
@@ -1468,6 +1493,8 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    uint64_t k_page_bytes; // Continuum fork (paged tensors): k read through its root's page table; 0 = not paged
+    uint64_t k_view_offs;
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {

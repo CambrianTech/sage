@@ -1,5 +1,6 @@
 #include "llama-memory.h"
 
+#include "llama-batch.h"
 #include "llama-ext.h"
 #include "llama-io.h"
 
@@ -49,6 +50,14 @@ llama_memory_status llama_memory_status_combine(llama_memory_status s0, llama_me
     return has_update ? LLAMA_MEMORY_STATUS_SUCCESS : LLAMA_MEMORY_STATUS_NO_UPDATE;
 }
 
+// Continuum: each of the ubatch's sequences is viewed at its own stream, unless the memory reads the step otherwise
+void llama_memory_i::graph_streams(const llama_ubatch & ubatch, std::vector<uint32_t> & out) const {
+    out.clear();
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        out.push_back(seq_stream(ubatch.seq_id_unq[s]));
+    }
+}
+
 bool llama_memory_status_is_fail(llama_memory_status status) {
     switch (status) {
         case LLAMA_MEMORY_STATUS_SUCCESS:
@@ -89,6 +98,9 @@ const char * llama_persona_move_name(llama_persona_move m) {
         case llama_persona_move::checkpoint_stale:   return "checkpoint_stale";
         case llama_persona_move::io_error:           return "io_error";
         case llama_persona_move::file_mismatch:      return "file_mismatch";
+        case llama_persona_move::rows_out:           return "rows_out";
+        case llama_persona_move::copy_refused:       return "copy_refused";
+        case llama_persona_move::lent:               return "lent";
     }
     return "unknown";
 }

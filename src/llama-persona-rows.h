@@ -29,12 +29,23 @@ public:
     uint8_t *       data()       { return base(); }
     const uint8_t * data() const { return base(); }
     size_t size()  const { return n; }
-    size_t capacity() const { return buf ? ggml_backend_buffer_get_size(buf.get()) : 0; } // the host bytes she holds
+    size_t capacity() const { return buf ? ggml_backend_buffer_get_size(buf.get()) : 0; } // the host bytes it owns
     bool   empty() const { return n == 0; }
+
+    // Borrowed rows (UNIFIED-PAGING.md, "A kept point is a block"): view `bytes` at `at`, memory the caller owns (an
+    // extent of her slab), in place of a buffer of its own; the buffer it owned is freed, so a checkpoint whose rows
+    // lie in her slab holds no second copy. The caller keeps `at` valid until `unbind`, and settles her pending
+    // copies before either, as before any CPU write to her rows.
+    void bind(uint8_t * at, size_t bytes);
+    // End the view: empty, owning nothing, holding no pointer into the caller's memory.
+    void unbind();
+    bool bound() const { return lent != nullptr; }
 
     // Hold `bytes`, the first min(size(), bytes) kept. Its memory is `type` when given (nullptr: whatever it holds,
     // or the CPU's for a first buffer); a buffer too small or of another type is replaced by one twice as large or
     // `bytes`, the kept bytes copied once. The CPU writes here: the owner settles her pending copies first.
+    // Borrowed rows of another size leave the caller's memory for a buffer of their own (the kept bytes copied once,
+    // while the view is still valid): a view never grows into memory it was not given.
     void resize(size_t bytes, ggml_backend_buffer_type_t type = nullptr);
     void swap(llama_persona_rows & other) noexcept;
 
@@ -42,6 +53,7 @@ private:
     uint8_t * base() const;
 
     ggml_backend_buffer_ptr buf;
+    uint8_t *               lent = nullptr; // borrowed rows: the caller's memory, never freed here
     size_t                  n = 0;
 };
 
@@ -70,6 +82,8 @@ public:
     void begin(uint64_t move, bool out);
     // A copy of hers is about to be queued on `backend` (`timing`: its timed events, or nullptr).
     void before_copy(ggml_backend_t backend, const struct ggml_backend_timed_events_i * timing);
+    // Count only accepted submissions, including a partial move whose next run was refused.
+    void submitted() { ++n_copies; }
     // The move's copies are all queued: one event after them on each backend they went to.
     void seal();
     // The CPU is about to read, grow or free her rows: waits for every move of hers still in flight, and for nothing
@@ -112,6 +126,10 @@ public:
     // From the context's backends: each one whose device offers pinned host memory copies on its own queue.
     void build(const std::vector<ggml_backend_ptr> & backends);
     bool built() const { return ready; }
+
+    // One physical run. Caller fences mapped memory first, and owns both
+    // streams through pending.seal() and completion, including after refusal.
+    bool copy_run(const ggml_tensor * src, ggml_tensor * dst, size_t src_first, size_t dst_first, size_t count, llama_persona_pending & pending) const;
 
     // The memory her rows are held in: the device's pinned host memory, or nullptr (plain host memory, synchronous copies).
     ggml_backend_buffer_type_t rows_type() const { return pinned; }

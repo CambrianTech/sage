@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mtmd-rows.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -132,6 +133,8 @@ struct mtmd_subctx_kokoro_io {
 };
 
 struct mtmd_subctx_encode_params {
+    const mtmd_frame * frame = nullptr; // Continuum: pixels already on the device
+    mtmd_rows_sink sink;                // Continuum: the output stays on the device, in place of out_embd
     int n_threads = 1;
     const mtmd_image_f32_batch * imgs = nullptr;
     std::vector<float> * out_embd = nullptr;
@@ -194,6 +197,7 @@ struct mtmd_subcontext {
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
 
+    bool frame_profile(int width, int height, struct mtmd_frame_profile & profile) const;
     bool encode(mtmd_subctx_encode_params * params);
 
     // reserve the compute buffers for the given batch

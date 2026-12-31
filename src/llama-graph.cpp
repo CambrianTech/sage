@@ -75,7 +75,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && !cparams.training ? mctx->get_n_kv_rows() : 0; // Continuum: a training graph attends without the rows, over the plain mask
+    const uint32_t n_kv_rows = llm_graph_n_kv_rows(cparams, mctx);
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -112,7 +112,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && !cparams.training ? mctx->get_n_kv_rows() : 0; // Continuum: a training graph attends without the rows, over the plain mask
+    const uint32_t n_kv_rows = llm_graph_n_kv_rows(cparams, mctx);
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -432,6 +432,20 @@ bool llm_graph_input_moe_ids::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+uint32_t llm_graph_n_kv_rows(const llama_cparams & cparams, const llama_kv_cache_context * mctx) {
+    // Continuum: in her own stream the walk attends over its window's plain mask; in a pool it attends through her rows,
+    // as a lesson riding a decode does (serving's rows)
+    return cparams.fused_kv_rows && (!(cparams.training && cparams.walk_active) || llm_graph_walk_listed(cparams)) ? mctx->get_n_kv_rows() : 0;
+}
+
+bool llm_graph_walk_listed(const llama_cparams & cparams) {
+    return cparams.training && cparams.walk_active && llm_graph_pool_walks(cparams);
+}
+
+bool llm_graph_pool_walks(const llama_cparams & cparams) {
+    return cparams.fused_kv_rows && cparams.fa_back_rows && cparams.kv_unified && cparams.n_seq_max > 1;
+}
+
 bool llm_graph_pools_spans(const llama_cparams & cparams) {
     return cparams.embeddings && (
         cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN ||
@@ -677,6 +691,19 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 
     const auto fill_mask = [&](auto * data, int64_t ne, int n_swa, llama_swa_type swa_type, bool causal, const int32_t * scope) {
         using T = std::remove_reference_t<decltype(*data)>;
+        bool triangle = causal && !scope && !hparams.use_alibi && swa_type == LLAMA_SWA_TYPE_NONE && ubatch->n_seqs_unq == 1;
+        for (int i = 1; triangle && i < n_tokens; ++i) {
+            triangle = ubatch->pos[i-1] < ubatch->pos[i];
+        }
+        if (triangle) {
+            const T zero = llama_cast<T>(0.0f), masked = llama_cast<T>(-INFINITY);
+            for (int i = 0; i < n_tokens; ++i) {
+                auto * row = data + i*n_kv;
+                std::fill(row, row + i + 1, zero);
+                std::fill(row + i + 1, row + n_kv, masked);
+            }
+            return;
+        }
         std::fill(data, data + ne, llama_cast<T>(-INFINITY));
 
         for (int i1 = 0; i1 < n_tokens; ++i1) {
@@ -752,10 +779,18 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
         mctx->set_input_v_idxs(self_v_idxs, ubatch);
     }
 
+    set_masks(mctx, ubatch);
+}
+
+void llm_graph_input_attn_kv::set_masks(const llama_kv_cache_context * mctx, const llama_ubatch * ubatch) const {
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. DFlash's KV-injection pass)
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    // (e.g. DFlash's KV-injection pass), or when all attention layers have their own (qwen4exp QSA, glm5-next DSA)
+    // Continuum fork (card 745d1ea3): or her kv_rows alone, when every attending layer brings its own mask (QSA)
+    if ((self_attn_mask.raw && self_attn_mask.raw->buffer) || (self_attn_mask.rows && self_attn_mask.rows->buffer)) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
+    if (self_attn_mask_back.raw && self_attn_mask_back.raw->buffer) { // Continuum: a lesson's backward through kv_rows
+        mctx->set_input_attn_mask(self_attn_mask_back, ubatch, cparams.causal_attn);
     }
 }
 
@@ -1313,8 +1348,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
     mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
     mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
 
-    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
-    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    inp_attn->set_masks(mctx->get_attn(), ubatch);
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
     inp_rs->set_write(mctx->get_recr()); // Continuum (llama-graph-train.cpp)
@@ -2948,7 +2982,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
         ggml_build_forward_order(gf, embd0);
 
-        embd1 = inp->embd;
+        embd1 = ubatch.embd_row ? build_inp_device_rows(*inp) : inp->embd; // Continuum (llama-device-rows.cpp)
 
         if (has_mixed) {
             embd2 = ggml_get_rows(ctx0, tok_embd, inp->mixed_tokens);
@@ -3509,8 +3543,10 @@ ggml_tensor * llm_graph_context::build_attn(
     // the KV values and the KQ bias are padded with zeros up to the KV dimension of the mask
     const int64_t n_kv_pad = kq_mask->ne[0] - k->ne[2];
 
-    k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
-    v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
+    if (n_kv_pad) {
+        k = ggml_pad(ctx0, k, 0, 0, n_kv_pad, 0);
+        v = ggml_pad(ctx0, v, 0, 0, n_kv_pad, 0);
+    }
 
     if (kq_b) {
         kq_b = ggml_pad(ctx0, kq_b, n_kv_pad, 0, 0, 0);
@@ -3550,6 +3586,15 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch, cparams.training && !cparams.walk_active);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        // Continuum: a lesson riding a decode attends through serving's kv_rows. Its backward reads the same list where
+        // every device has that op (cparams.fa_back_rows, one slice): no mask the size of the cache view exists.
+        // Elsewhere (CUDA until fa-back.cu reads a list; several slices in one ubatch) it reads the dense mask.
+        if (cparams.training && !cparams.walk_active && inp->self_attn_mask.rows != nullptr
+                && !(cparams.fa_back_rows && inp->self_attn_mask.rows->ne[1] == 1)) {
+            inp->self_attn_mask_back.n_kv = mctx_cur->get_n_kv();
+            inp->self_attn_mask_back.raw  = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
+            ggml_set_name(inp->self_attn_mask_back.raw, "attn_inp_kq_mask_back");
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -3647,8 +3692,9 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    // Continuum: a training graph attends through its trimmed mask, without upstream's per-sequence rows
-    ggml_tensor * cur = build_attn_mha(q, k, v, cparams.training ? kq_mask_train : kq_mask, cparams.training ? nullptr : kv_rows,
+    // Continuum: the walk attends through its trimmed window mask, without upstream's per-sequence rows; a lesson
+    // riding a decode attends through serving's rows and mask (its forward is serving's kernel)
+    ggml_tensor * cur = build_attn_mha(q, k, v, cparams.training ? kq_mask_train : kq_mask, walk_keeps_f32() && !llm_graph_walk_listed(cparams) ? nullptr : kv_rows,
             kq_b, nullptr, sinks, v_mla, 0, kq_scale, il, mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
@@ -4401,7 +4447,10 @@ ggml_tensor * llm_graph_context::build_rs(
     // the snapshot mode is fixed per context, so the graph shape is stable
     // Continuum: write rows keep a graph reusable across head moves (llama-graph-train.cpp), so its readers cannot view
     // the cache at this head: they read the gathered states
-    const bool from_cache = !gathered && !kv_state->get_rs_snapshots() && inp->s_write_main == nullptr;
+    // Continuum: nor does a graph that trains. Its backward reads the state it started from after the forward has stored the
+    // new one over it, so every gradient through a recurrent layer was taken at the wrong state (card 128a2332: 0.30 of the
+    // step apart with an adapter in the recurrent layer, 4e-7 with the gathered state)
+    const bool from_cache = !gathered && !cparams.training && !kv_state->get_rs_snapshots() && inp->s_write_main == nullptr;
     GGML_ASSERT(get_state_rows || !from_cache || s->type == GGML_TYPE_F32); // the states are read from the cache, the gather is F32
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first

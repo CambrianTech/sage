@@ -1,4 +1,6 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-timing.h"
+#import "ggml-metal-residency.h" // Continuum fork
 #include "ggml-metal-ops.h"
 #import "ggml-metal-fusion.h"
 #import "ggml-metal-replay.h"
@@ -11,6 +13,7 @@
 #include <Foundation/Foundation.h>
 
 #include <Metal/Metal.h>
+#include <sys/mman.h>
 
 #include <stdatomic.h>
 #include <unistd.h>
@@ -911,6 +914,7 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int 
     // the virtual-simdgroup scratch: on a pipeline narrower than 32 lanes, one float per thread through
     // which the lanes of a 32-lane virtual simdgroup exchange values (kernels/common.h, ggml_vsimd)
     const size_t n_threads = (size_t) tptg0*tptg1*tptg2;
+    ggml_metal_timing_note_dispatch((long long) tg0*tg1*tg2, (long long) n_threads); // Continuum fork
     const size_t vsimd_bytes = encoder->simd_width < 32 ? GGML_PAD(n_threads*sizeof(float), 16) : 16;
     [encoder->obj setThreadgroupMemoryLength:vsimd_bytes atIndex:GGML_METAL_VSIMD_TG];
 
@@ -1041,6 +1045,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                       for (int i = 0; i < (int) res->data.count; ++i) {
                           [res->data[i] requestResidency];
                       }
+                      ggml_metal_residency_counts_renewed(res->data.count); // Continuum fork: counted
 
                       atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 
@@ -1077,6 +1082,7 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
     if ([rsets->data count] != 0) {
         GGML_LOG_WARN("%s: releasing %lu residency handle(s) during Metal shutdown\n",
                 __func__, (unsigned long) [rsets->data count]);
+        ggml_metal_residency_counts_registered([rsets->data count], 0); // Continuum fork: counted
         [rsets->data removeAllObjects];
     }
 
@@ -1230,9 +1236,11 @@ ggml_metal_device_t ggml_metal_device_init(int device, int phys, int n_devices) 
                 dev->props.device_virt = phys == 0 ? device : 0;
 
 #if TARGET_OS_OSX
-                dev->props.is_integrated = dev->mtl_device.isLowPower;
+                dev->props.is_integrated  = dev->mtl_device.isLowPower;
+                dev->props.drives_display = !dev->mtl_device.isHeadless;
 #else
-                dev->props.is_integrated = false;
+                dev->props.is_integrated  = false;
+                dev->props.drives_display = true; // the device's own screen
 #endif
 
                 // SIMD-scoped reductions: Apple7+, and the Mac2 family (Intel and AMD GPUs in Macs) per Apple's
@@ -1531,7 +1539,9 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
 
     [dev->rsets->lock lock];
 
+    const NSUInteger before = [dev->rsets->data count];
     [dev->rsets->data addObject:rset];
+    ggml_metal_residency_counts_registered(before, [dev->rsets->data count]); // Continuum fork: counted
 
     [dev->rsets->lock unlock];
 }
@@ -1547,7 +1557,10 @@ void ggml_metal_device_rsets_rm(ggml_metal_device_t dev, ggml_metal_rset_t rset)
 
     [dev->rsets->lock lock];
 
+    // Continuum fork: counted by the list's own count, since removeObject takes every entry equal to `rset`, or none
+    const NSUInteger before = [dev->rsets->data count];
     [dev->rsets->data removeObject:rset];
+    ggml_metal_residency_counts_registered(before, [dev->rsets->data count]);
 
     [dev->rsets->lock unlock];
 }
@@ -1626,6 +1639,11 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
     }
 }
 
+// Continuum fork (UNIFIED-PAGING.md, "The pager"): every byte the device has allocated, resident or not, unclamped
+size_t ggml_metal_device_get_allocated(ggml_metal_device_t dev) {
+    return dev->mtl_device.currentAllocatedSize;
+}
+
 static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_bfloat) {
     GGML_ASSERT(op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID);
 
@@ -1688,6 +1706,19 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         }
     }
 
+    // Continuum fork (paged tensors): only the ops that read through a page table take a paged source (a view computes
+    // nothing: it carries the table to the op that reads it)
+    const bool is_view = op->op == GGML_OP_NONE || op->op == GGML_OP_VIEW || op->op == GGML_OP_RESHAPE ||
+                         op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE;
+    for (size_t i = 0; i < GGML_MAX_SRC && !is_view; ++i) {
+        if (op->src[i] != NULL && ggml_paged_root(op->src[i]) != NULL && !(op->op == GGML_OP_GET_ROWS && i == 0) && !(op->op == GGML_OP_SET_ROWS && i == 2) &&
+            !(op->op == GGML_OP_FLASH_ATTN_EXT && (i == 1 || i == 2) && op->src[GGML_FA_SRC_KV_ROWS] == NULL) &&
+            !(op->op == GGML_OP_FLASH_ATTN_BACK && (i == 1 || i == 2)) &&
+            !(op->op == GGML_OP_LIGHTNING_INDEXER && i == 1 && op->src[4] != NULL)) {
+            return false;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_SCALE:
             return ggml_is_contiguous_rows(op->src[0]) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
@@ -1742,7 +1773,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             // one simdgroup per row: head sizes a multiple of 32, at most 512 (FA_BACK_MAX_D)
             return op->src[0]->type == GGML_TYPE_F32 && op->src[4]->type == GGML_TYPE_F32 &&
                    op->src[1]->type == op->src[2]->type &&
-                   (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_Q8_0) &&
+                   (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_Q8_0 ||
+                    op->src[1]->type == GGML_TYPE_Q4_0) &&
                    op->src[0]->ne[0] % 32 == 0 && op->src[2]->ne[0] % 32 == 0 &&
                    op->src[0]->ne[0] <= 512 && op->src[2]->ne[0] <= 512 &&
                    op->src[0]->nb[0] == sizeof(float) && op->src[4]->nb[0] == sizeof(float) &&
@@ -2004,7 +2036,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 default:
                     return false;
             }
-            return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
+            // the vec kernels (fewer than 20 queries: every decode step) use no simdgroup matrices; declining them on a
+            // device without (Intel and AMD GPUs in Macs, pre-Apple7) put every decode step's attention on the CPU when a
+            // graph builds the FA op itself, its K/V copied off the card each layer (IntelMac Radeon Pro 560X, 2026-12-05:
+            // continuum's core decoded a 4B at 1.7 tok/s vs 8.2 in llama-bench). Larger batches need simdgroup matrices.
+            return has_simdgroup_mm || ggml_metal_op_flash_attn_ext_use_vec(op);
         case GGML_OP_LIGHTNING_INDEXER:
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
                 return false;
@@ -2017,7 +2053,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 !ggml_is_contiguous_rows(op->src[0]) ||
                 !ggml_is_contiguous_rows(op->src[1]) ||
                 !ggml_is_contiguous_rows(op->src[2]) ||
-                !ggml_is_contiguous_rows(op->src[3])) {
+                !ggml_is_contiguous_rows(op->src[3]) ||
+                (op->src[4] && op->src[4]->type != GGML_TYPE_I32)) {
                 return false;
             }
             switch (op->src[1]->type) {
@@ -2271,6 +2308,9 @@ struct ggml_metal_buffer {
     // optional MTLResidencySet
     // note: cannot use explicitly "id<MTLResidencySet>" here because it is not available on certain OSes
     id rset;
+    bool rset_ended; // Continuum fork: its residency ended while the buffer is kept (ggml_metal_buffer_set_resident)
+    bool addressed;  // Continuum fork: read by address through a table, so the queue holds it while resident (ggml_metal_buffer_addressed)
+    bool reserved;   // Continuum fork: address space only (ggml_metal_buffer_reserve)
 
     // pointers to global device
     ggml_metal_device_t dev;
@@ -2532,10 +2572,99 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     return res;
 }
 
+// Continuum fork (paged tensors): address space and no memory, for paged roots (the header says why)
+ggml_metal_buffer_t ggml_metal_buffer_reserve(ggml_metal_device_t dev, size_t size) {
+    void * at = mmap(NULL, size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (at == MAP_FAILED) {
+        GGML_LOG_ERROR("%s: could not reserve %zu bytes of address space\n", __func__, size);
+        return NULL;
+    }
+    ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
+    res->all_data   = at;
+    res->all_size   = size;
+    res->is_shared  = true;
+    res->owned      = false;
+    res->n_buffers  = 0;
+    res->rset       = nil;
+    res->rset_ended = true; // never in the device's residency sets
+    res->reserved   = true;
+    res->dev        = dev;
+    return res;
+}
+
+// Continuum fork (UNIFIED-PAGING.md, "The pager"): whether a buffer is resident is the memory owner's call
+// (ggml_metal_buffer_set_resident); resident means resident for execution. A command names the buffers it binds, and
+// those are resident while it runs. A buffer read by address through a table (a paged K/V page, a gathered expert
+// slot: ggml_backend_page_offset, ggml_backend_moe_gather_entry) is named by no command, so while it is resident the
+// queue holds it (ggml-metal-residency.h); otherwise the device faults its pages in on the first step that reads it.
+// Under the device's residency lock, so the owner's calls and a table's addressing never interleave.
+static void ggml_metal_buffer_queue_held(ggml_metal_buffer_t buf, bool resident) {
+    if (buf->dev->rsets == NULL) { // a device without residency sets (an Intel GPU): no queue holds anything of it
+        buf->rset_ended = !resident;
+        return;
+    }
+    [buf->dev->rsets->lock lock];
+    if (buf->addressed) {
+        ggml_metal_queue_hold(buf->dev->mtl_queue, buf->rset, resident);
+    }
+    buf->rset_ended = !resident;
+    [buf->dev->rsets->lock unlock];
+}
+
+void ggml_metal_buffer_addressed(ggml_metal_buffer_t buf) {
+#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+    if (buf->rset == nil) {
+        return;
+    }
+    [buf->dev->rsets->lock lock];
+    if (!buf->addressed) {
+        buf->addressed = true;
+        if (!buf->rset_ended) {
+            ggml_metal_queue_hold(buf->dev->mtl_queue, buf->rset, true);
+        }
+    }
+    [buf->dev->rsets->lock unlock];
+#else
+    GGML_UNUSED(buf);
+#endif
+}
+
+// Continuum fork (UNIFIED-PAGING.md): a kept buffer nothing reads now (a parked mind's pages) ends its residency, so the
+// OS may page its memory out (to her file, where it maps one); requesting it again makes it resident before it is read.
+// The caller has fenced every read of it before ending.
+void ggml_metal_buffer_set_resident(ggml_metal_buffer_t buf, bool resident) {
+#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+        if (buf->rset == nil || buf->rset_ended == !resident) {
+            return;
+        }
+        if (resident) {
+            struct ggml_metal_residency_request request;
+            ggml_metal_residency_request_began(&request);
+            [buf->rset requestResidency];
+            ggml_metal_residency_request_returned(&request, buf->all_size);
+            ggml_metal_device_rsets_add(buf->dev, buf->rset);
+            ggml_metal_buffer_queue_held(buf, true);
+        } else {
+            ggml_metal_buffer_queue_held(buf, false);
+            ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+            [buf->rset endResidency];
+            ggml_metal_residency_counts_ended();
+        }
+    }
+#else
+    GGML_UNUSED(buf);
+    GGML_UNUSED(resident);
+#endif
+}
+
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     ggml_metal_replay_buffers_changed(); // Continuum fork: a recorded stream may hold this buffer (ggml-metal-replay.h)
     @autoreleasepool {
-        ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+        if (!buf->rset_ended) {
+            ggml_metal_buffer_queue_held(buf, false);
+            ggml_metal_device_rsets_rm(buf->dev, buf->rset);
+        }
 
         for (int i = 0; i < buf->n_buffers; i++) {
             [buf->buffers[i].metal release];
@@ -2546,6 +2675,9 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
 
     if (buf->is_shared && buf->owned) {
         vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)buf->all_data, buf->all_size);
+    }
+    if (buf->reserved) {
+        munmap(buf->all_data, buf->all_size);
     }
 
     free(buf);
@@ -2852,6 +2984,12 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
             return false;
         }
 
+        // Continuum: a queue reaches its own device's buffers alone (a Mac has two GPUs, an Intel one and a Radeon).
+        // Across devices the caller goes through host memory; a blit here ended with nothing written and said true.
+        if (buf_src->dev != buf_dst->dev) {
+            return false;
+        }
+
         id<MTLCommandBuffer> cmd_buf = [(id<MTLCommandQueue>) ggml_metal_device_get_queue(buf_dst->dev) commandBufferWithUnretainedReferences];
 
         {
@@ -2868,9 +3006,9 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
 
         [cmd_buf commit];
         [cmd_buf waitUntilCompleted];
-    }
 
-    return true;
+        return [cmd_buf status] == MTLCommandBufferStatusCompleted;
+    }
 }
 
 bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {

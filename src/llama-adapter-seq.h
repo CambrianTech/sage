@@ -37,7 +37,9 @@ struct llama_adapter_set_entry {
         return adapter == other.adapter && serial == other.serial && scale == other.scale;
     }
     bool operator<(const llama_adapter_set_entry & other) const {
-        return std::tie(adapter, serial, scale) < std::tie(other.adapter, other.serial, other.scale);
+        // by load, never by address: a set's deltas are added in this order, and an address differs from run to run, so
+        // the same lesson took one of two steps a rounding apart (2026-12-27)
+        return std::tie(serial, adapter, scale) < std::tie(other.serial, other.adapter, other.scale);
     }
 };
 
@@ -84,6 +86,17 @@ struct llama_adapter_seq_groups {
     bool operator==(const llama_adapter_seq_groups & other) const { return named == other.named && groups == other.groups; }
 };
 
+// the lesson a context is in, as grouping and refusal read it: its shadow while the context's set applies it (else
+// null), the scale it is applied at, and the gene it stands in for on labelled rows (llama_opt_params::replaces)
+struct llama_adapter_lesson {
+    const llama_adapter_lora * shadow   = nullptr;
+    float                      scale    = 0.0f;
+    const llama_adapter_lora * replaces = nullptr;
+
+    // `set` as a labelled row wears it: without the gene the shadow stands in for
+    llama_adapter_set labelled(const llama_adapter_set & set) const;
+};
+
 // what a context holds: each sequence's own set, as its owner named it
 struct llama_adapter_seq_sets {
     std::unordered_map<llama_seq_id, llama_adapter_set> by_seq;
@@ -92,13 +105,17 @@ struct llama_adapter_seq_sets {
     // the set a row of `seq` wears: her own, or the context's (without the training shadow, which is added apart)
     const llama_adapter_set & wears(llama_seq_id seq, const llama_adapter_set & context_set) const;
 
-    // a ubatch's groups; empty when none of its sequences names a set
-    llama_adapter_seq_groups group(const llama_ubatch & ubatch, const llama_adapter_set & context_set) const;
+    // a ubatch's groups; empty when none of its sequences names a set. A labelled row of a lesson whose shadow replaces
+    // a gene wears its set without that gene, so it is another group than her unlabelled rows
+    llama_adapter_seq_groups group(const llama_ubatch & ubatch, const llama_adapter_set & context_set, const llama_adapter_lesson & lesson) const;
 
     // why a batch cannot be decoded, or nullptr: a named set whose adapter is no longer that load on `model`, or a
     // token shared by sequences that wear different sets (each set needs its own evaluation of the token, so the
     // caller submits it once per set)
-    const char * refuses(const llama_batch_ext & batch, const llama_adapter_set & context_set, const llama_model & model) const;
+    // The lesson's shadow is added to labelled rows whatever set they wear, so a labelled row whose sequence also
+    // names it would carry it twice; and a shadow that replaces a gene needs that gene named by the labelled row's
+    // sequence at the shadow's own scale, or the row would step off what she serves with
+    const char * refuses(const llama_batch_ext & batch, const llama_adapter_set & context_set, const llama_model & model, const llama_adapter_lesson & lesson) const;
 };
 
 // the context's set as a value, without the training shadow

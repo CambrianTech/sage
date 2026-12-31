@@ -354,6 +354,74 @@ MTMD_API int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
 DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens),
            "use mtmd_encode_chunk() instead");
 
+// A write owns one permit. Its target is accessible only inside submit,
+// once on the encoding thread. Release the permit even on refusal. The
+// target pointers are never kept by a device adapter. Enqueue on the
+// encoder stream or order the encoder after the write before returning.
+// Keep source, scratch and completion alive until landed (exactly once
+// for each write entered, after the graph joins or failure drains).
+struct ggml_tensor;
+struct ggml_backend;
+// Separable, antialiased Pillow sampling with 22-bit fixed point coefficients.
+// Zero is unspecified and must not select a kernel.
+enum mtmd_frame_filter {
+    MTMD_FRAME_PILLOW_BILINEAR = 1,
+    MTMD_FRAME_PILLOW_BICUBIC = 2,
+};
+// Exact shape after projector preprocessing. No graph, source bytes or
+// backend pointers are borrowed by a preparation worker.
+struct mtmd_frame_profile {
+    int32_t width, height;
+    float mean[3], stddev[3];
+    enum mtmd_frame_filter filter;
+};
+// Read only while installing the projector. Borrowed until mtmd_free.
+MTMD_API struct ggml_backend * mtmd_frame_backend(const mtmd_context * ctx);
+// What the image encoder's compute memory takes now, on every device it uses. It is made for the largest input encoded
+// so far (mtmd_context_params.warmup: for the largest the projector could take), so ask again after an encode.
+// Waits for an encode that is running.
+MTMD_API size_t mtmd_image_compute_bytes(mtmd_context * ctx);
+MTMD_API bool mtmd_describe_frame(const mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                  struct mtmd_frame_profile * profile);
+struct mtmd_frame_target {
+    struct ggml_backend * backend;
+    struct ggml_tensor *  input;
+    const float *         mean;
+    const float *         stddev;
+    enum mtmd_frame_filter filter;
+};
+struct mtmd_frame_permit;
+typedef bool (*mtmd_frame_enqueue)(void * user, const struct mtmd_frame_target * target);
+MTMD_API bool mtmd_frame_submit(struct mtmd_frame_permit * permit, mtmd_frame_enqueue enqueue, void * user);
+MTMD_API void mtmd_frame_release(struct mtmd_frame_permit * permit);
+// Inside submit, on ANY backend: `fitted` is the whole input, planar [3][height][width] normalized floats in host
+// memory, moved by the backend's own ordered upload ahead of the graph. This is how a frame reaches a device whose
+// kernels cannot read the camera's memory (a card with memory of its own, the CPU, any backend without a frame
+// writer). `bytes` must be exactly the input's. Keep `fitted` unchanged until landed. False only for a target or a
+// size that is not this input: a caller's mistake, never a device that cannot.
+MTMD_API bool mtmd_frame_upload(const struct mtmd_frame_target * target, const void * fitted, size_t bytes);
+
+struct mtmd_frame {
+    bool (*write)(void * user, struct mtmd_frame_permit * permit);
+    void (*landed)(void * user, bool success);
+    void * user;
+};
+
+enum mtmd_rows_status {
+    MTMD_ROWS_WRITTEN   = 0,
+    MTMD_ROWS_NO_IMAGE  = 1, // not an image chunk, or a chunk without pixels and no frame given for it
+    MTMD_ROWS_NO_FRAME  = 2, // this projector takes no frame of this shape
+    MTMD_ROWS_NO_ROOM   = 3, // the rows are another width, or [at, at + tokens) is not inside them
+    MTMD_ROWS_FAILED    = 5, // the encode failed or `write` refused; the rows it was given hold nothing
+};
+
+// Continuum: encode one image chunk into device rows [at, at + tokens) (llama-device-rows.h). `frame` null: the chunk's
+// own pixels; else the frame, and the chunk is its shape alone. Returns once the device has written them, so a caller
+// that hands the rows on after this returns hands on whole rows; nothing is read back and no output is kept in `ctx`.
+MTMD_API enum mtmd_rows_status mtmd_encode_rows(mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                                const struct mtmd_frame * frame,
+                                                struct llama_device_rows * rows, int64_t at);
+
 // text chunk will be ignored silently, only media chunk will be encoded
 // the output is stored in ctx: do not call it from several threads at once
 // returns 0 on success
@@ -421,6 +489,10 @@ struct mtmd_audio_stream_params {
     // with the prompt of its "asr" chat template, LFM3-Audio transcribes live
     const llama_token * prompt;
     size_t              n_prompt;
+
+    // leave the audio markers out of the rows (default: false): a caller that takes the rows of an open stream part by
+    // part puts them around each part itself, see mtmd_audio_stream_get_marker_embd()
+    bool no_markers;
 };
 MTMD_API struct mtmd_audio_stream_params mtmd_audio_stream_params_default(void);
 
@@ -431,6 +503,13 @@ MTMD_API void                mtmd_audio_stream_free(mtmd_audio_stream * stream);
 // samples are PCM F32 at mtmd_get_audio_sample_rate()
 // returns 0 on success, 1 if the stream has ended
 MTMD_API int32_t mtmd_audio_stream_push(mtmd_audio_stream * stream, const float * samples, size_t n_samples);
+
+// the same for PCM S16, read where it lies and converted once, into the stream's own buffer
+MTMD_API int32_t mtmd_audio_stream_push_s16(mtmd_audio_stream * stream, const int16_t * samples, size_t n_samples);
+
+// the rows of the marker that opens (end = false) or closes (end = true) audio in this model, 0 when it has none
+// valid for as long as the stream
+MTMD_API int32_t mtmd_audio_stream_get_marker_embd(const mtmd_audio_stream * stream, bool end, const float ** rows);
 
 // pad the stream so that all pending rows can be produced
 // end = false: the stream stays open (use it on a pause, to get a partial transcript)

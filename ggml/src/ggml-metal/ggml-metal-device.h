@@ -206,7 +206,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(
         ggml_metal_library_t lib,
-        const struct ggml_tensor * op);
+        const struct ggml_tensor * op,
+        bool rows);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_blk(
         ggml_metal_library_t lib,
@@ -255,6 +256,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         bool    has_kvpad,
         bool    has_sparse,
         bool    has_rows,
+        bool    has_heads,
         int32_t nqpsg,
         int32_t ne,
         int32_t nsg,
@@ -330,6 +332,7 @@ struct ggml_metal_device_props {
     bool use_residency_sets;
     bool use_shared_buffers;
     bool is_integrated;   // a low-power GPU beside a discrete one: used only when chosen, or when nothing else is there
+    bool drives_display;  // a display is attached to it (Continuum fork: ggml-metal-pace.h)
 
     enum ggml_metal_device_id device_id;
     int gpu_family;
@@ -367,6 +370,7 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev);
 
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total);
+size_t ggml_metal_device_get_allocated(ggml_metal_device_t dev); // Continuum fork (UNIFIED-PAGING.md, "The pager")
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op);
 
 const struct ggml_metal_device_props * ggml_metal_device_get_props(ggml_metal_device_t dev);
@@ -384,8 +388,18 @@ typedef struct ggml_metal_buffer * ggml_metal_buffer_t;
 
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared);
 ggml_metal_buffer_t ggml_metal_buffer_map (ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size);
+// Continuum fork (paged tensors): `size` bytes of address space and no memory: no Metal buffer, never resident, never
+// counted as allocated. Its tensors are paged roots, read only through their page tables (paged_at); binding one is the
+// nil buffer the device reports (ggml_metal_buffer_get_id), and a host access faults.
+ggml_metal_buffer_t ggml_metal_buffer_reserve(ggml_metal_device_t dev, size_t size);
 
 void   ggml_metal_buffer_free     (ggml_metal_buffer_t buf);
+void   ggml_metal_buffer_set_resident(ggml_metal_buffer_t buf, bool resident); // Continuum fork (UNIFIED-PAGING.md)
+void   ggml_metal_buffer_addressed(ggml_metal_buffer_t buf); // Continuum fork: read by address through a table (ggml-metal-residency.h)
+bool   ggml_metal_timing_last(double * busy_s, double * span_s, double * gap_s); // Continuum fork: the last graph's GPU times (ggml-metal-timing.h)
+void   ggml_metal_timing_profile_next(void); // Continuum fork: the next graph per op (ggml-metal-timing.h)
+int    ggml_metal_timing_last_ops(int * ops, double * seconds, int * kernels, long long * groups, long long * threads, double * again, long long * read, int cap); // Continuum fork (ggml-metal-timing.h)
+void   ggml_metal_timing_note_read(long long rows, long long row_bytes, long long listed, long long variant); // Continuum fork (ggml-metal-timing.h)
 void * ggml_metal_buffer_get_base (ggml_metal_buffer_t buf);
 bool   ggml_metal_buffer_is_shared(ggml_metal_buffer_t buf);
 

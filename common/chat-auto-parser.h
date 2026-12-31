@@ -75,6 +75,7 @@ struct generation_params {
 
     // texts of the media_marker parts, the renderer marks them with COMMON_CHAT_MARK_MEDIA
     std::vector<std::string> media_markers;
+    std::vector<common_chat_occurrence> occurrences;
 
     bool has_continuation() const {
         return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();

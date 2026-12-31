@@ -49,3 +49,4 @@ else()
 endif()
 add_subdirectory(moe-pack)
 add_subdirectory(moe-fit)
+add_subdirectory(in-place-quote) # Continuum fork

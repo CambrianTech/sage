@@ -1,0 +1,5 @@
+# llama-in-place-quote: what one in-place learning step costs at her real extent vs the whole context (Continuum fork)
+set(TARGET llama-in-place-quote)
+add_executable(${TARGET} in-place-quote.cpp)
+target_link_libraries(${TARGET} PRIVATE llama-common llama ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

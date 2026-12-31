@@ -12,8 +12,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <unordered_map>
 #include <vector>
+
+class llm_graph_result;
 
 struct llama_cparams;
 struct llama_hparams;
@@ -48,7 +51,10 @@ struct llama_walk_plan {
     uint32_t n_labels   = 0;
     int64_t  first      = -1;    // the exact walk's period end: the chunk its reverse pass trains last
 
-    static llama_walk_plan of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch);
+    // `edges`: positions, ascending, where a chunk must end (a lesson's planned windows); a chunk also ends every
+    // n_batch positions and where a run ends. Empty: cut every n_batch only.
+    static llama_walk_plan of(const std::vector<llama_token> & labels, uint32_t n_ctx, uint32_t n_batch,
+            const std::vector<uint32_t> & edges = {});
 
     // positions [begin, end) of a run, and the longest run's length (what the exact walk's K/V
     // gradient holds: a run's, never the window's)
@@ -76,12 +82,13 @@ struct llama_walk_plan {
 // THE EXACT WALK's gradients, in host memory, each added into in place by the backward: per
 // attention layer dL/d(cached K) and dL/d(cached V) of the run being trained, [n_embd_*_gqa,
 // position - its start] F32 (null for a recurrent layer), which the graph reads through cparams
-// while bound (never past the accumulator's life); per recurrent state tensor (a layer's conv
-// state r_l and its recurrent state s_l) dL/d(the state entering the chunk trained last), which
+// while bound (never past the accumulator's life); per recurrent state tensor (including PLE history) dL/d(the state entering the chunk trained last), which
 // is what the chunk before it puts on the state it leaves (state_ready once one is in)
 struct llama_walk_acc {
     std::vector<ggml_tensor *> k, v;
-    std::unordered_map<const ggml_tensor *, ggml_tensor *> state;
+    // Resolve the entire graph before registering any gradients. Reuse the bindings across tiles.
+    bool resolve_states(const llm_graph_result & graph, std::string & why);
+    ggml_tensor * gradient(size_t index) const { return resolved[index]; }
     bool state_ready = false;
 
     llama_walk_acc() = default;
@@ -92,21 +99,41 @@ struct llama_walk_acc {
     // zeroed accumulators for n_pos positions, bound into cparams; false: the host memory
     // could not be allocated
     bool init(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, llama_cparams & cparams);
+    // For a PRICE only (the walk's quote, llama-context-opt-measure.cpp): the same tensors by shape, for the run
+    // starting at `base`, every one over ONE untouched buffer the size of the largest, bound into cparams. A quote
+    // builds and measures a graph and computes nothing, so nothing reads or writes them; allocating and clearing the
+    // real accumulators to quote cost the host her whole gradient memory, twice cleared (the 5090, 2026-12-11 00:09Z:
+    // 6,968,139,776 B peak RSS just quoting a 27B lesson). Never trained with: start_run on it aborts.
+    bool describe(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos, uint32_t base, llama_cparams & cparams);
     // into `cparams` for one owner step, and out again: a walk that yields between steps (a live reply learning
     // in tiles) binds only while it runs, so a neighbour's decode between its steps never reads its accumulators
     void bind(llama_cparams & cparams);
     void unbind();
     // zeroed again for the run starting at position base (row 0)
     void start_run(uint32_t base);
+    // Continuum (IN-PROCESS-LEARNING.md, "Across a stop"): the accumulators as one block of bytes, kept at a tile
+    // boundary of a run's reverse and adopted by the same run's accumulator in a later walk of the same shape.
+    size_t   kept_bytes() const;
+    bool     keep(void * dst, size_t size) const;
+    bool     adopt(const void * src, size_t size, uint32_t run_base, bool ready);
+    uint32_t run_base() const { return base; }
 
-    // what init allocates for the K/V of n_pos positions, and one sequence's recurrent state
+    // what init allocates: the K/V gradients of n_pos positions and, with a recurrent memory, one row of gradient
+    // for each recurrent history with an adjoint; the walk's host price
+    static size_t acc_bytes(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos);
+    // the K/V part of it, and one sequence's recurrent state as a checkpoint holds it
     static size_t kv_bytes(const llama_hparams & hparams, uint32_t n_pos);
     static size_t state_bytes(const llama_memory_recurrent * recr);
 
 private:
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> state;
+    std::vector<ggml_tensor *> resolved;
     llama_cparams *         bound = nullptr;
     uint32_t                base  = 0;
+    bool                    described = false; // shapes over one shared buffer: a price, never a run
     ggml_context_ptr        ctx;
+    // the accumulators' tensors, unallocated; the bytes of all of them and of the largest
+    void shape(const llama_hparams & hparams, const llama_memory_recurrent * recr, uint32_t n_pos);
     ggml_backend_buffer_ptr buf;
 };
 

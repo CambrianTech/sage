@@ -62,6 +62,10 @@ struct llama_adapter_lora_weight {
 
 uint64_t llama_adapter_lora_next_serial(); // Continuum (llama-adapter-seq.cpp)
 
+// whether memory the host owns can be wrapped as a buffer of this type, zero copy (a host buffer, Metal on unified
+// memory): the one rule for where a shadow and her optimizer's block may live
+bool llama_buft_maps_host(ggml_backend_buffer_type_t buft);
+
 struct llama_adapter_lora {
     llama_model * model = nullptr;
 
@@ -72,6 +76,8 @@ struct llama_adapter_lora {
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     float alpha;
+    // where its tensors were placed (llama_adapter_lora_init_placed)
+    llama_adapter_placement placement = LLAMA_ADAPTER_PLACEMENT_DEVICE;
     // Failed/uncertain generation application prevents both serving and further learning.
     bool restore_quarantined = false;
 

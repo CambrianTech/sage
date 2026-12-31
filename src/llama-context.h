@@ -12,6 +12,7 @@
 #include "llama-graph-slots.h"
 #include "llama-output-ring.h"
 #include "llama-device-fences.h"
+#include "llama-device-rows.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -74,11 +75,31 @@ struct llama_context {
     llama_persona_move persona_load(llama_seq_id seq_id, uint32_t stream, llama_persona_blocks & in, const llama_persona_identity & who);
     // a move may exchange the KV storage a built graph points into: no graph is reused across it
     void persona_moved();
+    // Continuum (llama-context-persona.cpp): the rows a mind holds in a pool; more of them retakes the worst-case reserve
+    bool persona_pool_set_rows(uint32_t rows);
+    void persona_reserve_grow(); // llama-context-persona.cpp: a paged cache's reserve follows the rows its minds reach
+    // Continuum (llama-context-persona.cpp): the minds one step carries in a pool, said by the owner of that number.
+    // 0: never said (the reserve is upstream's, every sequence). The worst-case graph is reserved for that many
+    // minds each at her rows, and a batch carrying more is refused before anything is computed.
+    bool     persona_pool_set_minds(uint32_t minds);
+    uint32_t persona_pool_reserve_seqs() const;
+    static uint32_t persona_pool_minds_at_creation(uint32_t n_seq_step, uint32_t n_seq_max);
+    bool     persona_pool_refuses(const llama_batch_ext & batch) const;
+    // Continuum (llama-context-persona.cpp, tiles): a mind's oldest rows out of the pool and back by position
+    llama_persona_move persona_pool_save_below(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & out);
+    llama_persona_move persona_pool_load_from(llama_seq_id seq_id, llama_pos pos, llama_persona_blocks & in);
+    uint32_t persona_pool_minds = 0;
     void persona_copies_ready(); // Continuum: the copier her rows move by, built once the backends exist
     // load her into an empty stream the memory chooses (no_empty_stream when none is)
     llama_persona_move persona_bind(llama_seq_id seq_id, llama_persona_blocks & in, const llama_persona_identity & who);
     llama_persona_move persona_checkpoint(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out, const llama_persona_identity & who);
     llama_persona_move persona_rewind(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in, const llama_persona_identity & who);
+    // A kept point's rows in the caller's memory (an extent of her slab), llama-context-persona.cpp
+    size_t persona_checkpoint_rows_bytes() const;
+    llama_persona_move persona_checkpoint_into(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out, const llama_persona_identity & who, uint8_t * dst, size_t len, size_t * written);
+    llama_persona_move persona_rewind_from(llama_seq_id seq_id, llama_persona_checkpoint_blocks & in, const llama_persona_identity & who, const uint8_t * src, size_t len);
+    llama_persona_move persona_share(llama_seq_id donor, llama_seq_id her, const llama_persona_checkpoint_blocks & head); // llama-persona-share.cpp
+    llama_persona_move persona_share_from(llama_seq_id donor, llama_seq_id her, llama_persona_checkpoint_blocks & head, const uint8_t * src, size_t len); // llama-context-persona.cpp
     bool opt_state_write_initial(FILE * optimizer, const char * binding);
     bool opt_state_write(FILE * optimizer, const char * binding);
     bool opt_shadow_state_write(const llama_adapter_lora * shadow, FILE * optimizer, const char * binding);
@@ -250,11 +271,14 @@ struct llama_context {
     llama_routing_capture set_routing_capture(bool on);
     bool set_pinned_experts(llama_seq_id seq, int32_t n_layer, int32_t n_used, llama_pos pos0, int32_t n_pos, const int32_t * ids);
     bool pin_lived(llama_seq_id seq, llama_pos pos0, int32_t n_pos);
+    void pin_span(llama_seq_id seq, llama_pos pos0, int32_t n_pos); // Continuum: llama-lived-routing.cpp
     void clear_pin();
     bool routing_capture_alloc(int64_t rows);  // the capture buffer for `rows` tokens a graph
     void routing_capture_fit(uint32_t n_tokens); // grown before a larger graph is built
     void routing_queue(const llm_graph_result * res, const llama_ubatch & ubatch); // after a serving ubatch computes
     void routing_settle();                                                         // at synchronize
+    llama_routing_rows routing_take(llama_seq_id seq);                             // a mind saved out takes her rows
+    void routing_give(llama_seq_id seq, llama_routing_rows && rows);               // a mind bound in brings them
     void drop_reusable_graphs(); // no cached graph is reused across a change it cannot see
     void set_graph_slots(size_t n);    // each mind's decode graph kept across a switch (llama-graph-slots.cpp)
     size_t graph_slots_bytes() const;
@@ -263,11 +287,13 @@ struct llama_context {
     int32_t set_seq_adapters_lora(llama_seq_id seq, llama_adapter_lora ** adapters, size_t n_adapters, const float * scales);
     void clear_seq_adapters_lora(llama_seq_id seq);
     llama_adapter_set seq_adapters_context_set() const;
+    llama_adapter_lesson seq_adapters_lesson() const; // the selected shadow as grouping and refusal read it
     bool seq_adapters_refuse(const llama_batch_ext & batch) const;
     void seq_adapters_graph_params(llm_graph_params & params, const llama_ubatch & ubatch) const;
     uint32_t seq_adapters_max_nodes() const;
     llama_adapter_seq_sets seq_adapters;
     bool set_output_ring(bool on);       // Continuum: each decode's outputs readable by ticket (llama-output-ring.cpp)
+    bool device_rows_release(llama_device_rows * rows); // Continuum (llama-device-rows.cpp)
     const llama_device_fences & device_fences() const { return fences; } // Continuum: its receipts (waits, skips)
     int64_t output_ticket() const;
     float * ticket_logits(int64_t ticket, int32_t j);
@@ -292,8 +318,10 @@ struct llama_context {
     bool opt_init(struct llama_model * model, struct llama_opt_params lopt_params);
     // why `adapter` cannot train on this context, or nullptr; checked before anything is changed
     const char * opt_untrainable(const llama_adapter_lora * adapter, const struct llama_opt_params & lopt_params) const;
+    const char * opt_unreplaceable(const llama_adapter_lora * shadow, const llama_adapter_lora * replaces) const;
     // make `adapter` the trained shadow, creating its optimizer the first time it trains
     bool opt_select(const llama_adapter_lora * adapter, struct llama_opt_params lopt_params);
+    ggml_opt_context_t opt_new_optimizer(const llama_opt_params & lopt_params, const ggml_opt_params & params);
     // forget `adapter`'s optimizer (its moments go); false when it has none
     bool opt_release(const llama_adapter_lora * adapter);
     bool opt_release_workspace();
@@ -317,14 +345,28 @@ struct llama_context {
     // the largest training graph the allocation preflight measured on a GPU device (bytes)
     size_t opt_graph_bytes() const;
     void opt_visit_memory(llama_opt_memory_callback callback, void * user_data) const;
-    enum class opt_measure_phase { accumulation_and_commit, whole_reply_commit };
-    bool opt_measure_memory(llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, ggml_backend_sched_t held = nullptr, uint32_t reply_rows = 0, uint32_t lesson_rows = 0);
-    bool opt_measure_shadow(llama_opt_params params, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows = 0, uint32_t lesson_rows = 0);
+    enum class opt_measure_phase { accumulation_and_commit, whole_reply_commit, tile, in_place_step };
+    bool opt_measure_memory(llama_seq_id seq, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, ggml_backend_sched_t held = nullptr, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
+    size_t opt_measured_graph_nodes() const { return opt_measured_nodes; } // the largest learning graph the last measure built
+    bool opt_measure_shadow(llama_opt_params params, llama_seq_id seq, llama_opt_memory_callback callback, void * user_data, opt_measure_phase phase, uint32_t reply_rows = 0, uint32_t lesson_rows = 0, uint32_t tile_rows = 0);
     ggml_opt_params opt_params_for(llama_opt_params params);
     int64_t opt_shadow_steps(const llama_adapter_lora * shadow) const;
 
     struct opt_tiles; // a live reply learning in tiles through the exact walk (llama-context-learn-tiles.cpp)
     struct opt_tiles_free { void operator()(opt_tiles * tiles) const; };
+    // Continuum (llama-context-learn-park.cpp): a reply open between two tiles leaves the context with its mind's
+    // blocks and returns on whichever sequence she is bound to next.
+    struct opt_reply_away {
+        bool         gone   = false;
+        bool         pinned = false; // her lived routing was pinned on the sequence she left
+        uint64_t     persona = 0, epoch = 0;
+    };
+    void opt_reply_left(llama_seq_id seq, uint64_t persona, uint64_t epoch);
+    void opt_reply_returned(llama_seq_id seq, uint64_t persona, uint64_t epoch);
+    bool opt_reply_is_away();
+    bool opt_reply_drained_away(); // a drain while she is away ends the reply there
+    void opt_shadow_quarantine();  // a graph whose parameter effects are uncertain: its shadow serves and learns no more
+    void opt_reply_walk_seq(llama_seq_id seq); // the tiled walk's sequence (llama-context-learn-tiles.cpp, where opt_tiles is whole)
     struct opt_live_reply {
         llama_seq_id seq;
         llama_pos prefix;
@@ -352,6 +394,7 @@ struct llama_context {
         bool drain_graph = false;
         bool restoring = false;
         std::unique_ptr<opt_tiles, opt_tiles_free> tiles; // set: the reply learns in tiles, one per step
+        opt_reply_away away; // Continuum: where the reply is while its mind is saved out (llama-context-learn-park.cpp)
         std::string failure;
         ~opt_live_reply() { if (batch.token) { llama_batch_free_impl(batch); } }
     };
@@ -368,10 +411,17 @@ struct llama_context {
     bool opt_lesson_admits(int64_t n_labels) const;
     void opt_lesson_evaluated(int64_t n_labels);
     bool opt_learn_tile(uint32_t tile);
+    bool opt_learn_windows(const uint32_t * ends, uint32_t n_ends);
+    bool opt_learn_tiled(uint32_t tile, std::vector<uint32_t> edges);
     bool opt_tiles_past_ubatch();
     bool opt_tiles_admit(const llama_token * labels, int32_t n);
     llama_opt_learn_status opt_tiles_step();
     bool opt_tiles_unit(opt_tiles & tiles);
+    // Continuum (llama-context-learn-keep.cpp): an open walk's gradient kept over a stop, and resumed
+    llama_opt_learn_keeps opt_learn_keepable(size_t * bytes);
+    bool opt_learn_keep(void * dst, size_t size);
+    bool opt_learn_resume(const void * src, size_t size);
+    bool opt_tiles_adopt(opt_tiles & tiles, uint32_t run_base);
     llama_opt_learn_unit opt_last_unit = {0, 0}; // the last tiled step's work (llama_opt_learn_last_unit)
     bool opt_learn_drain();
     bool opt_learn_needs_gradient() const;
@@ -413,7 +463,7 @@ private:
     // plus the loss over the labelled rows, the backward and, at a period's end, the optimizer
     // step. A walk driving the decode adds its taps to that graph.
     bool opt_ubatch(llm_graph_result * res, ggml_cgraph * gf, const llama_ubatch & ubatch, bool prepare_restore = false);
-    bool opt_fa_back_native() const;
+    bool opt_fa_back_native(bool rows) const;
 
     //
     // output
@@ -462,6 +512,17 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): every backend computes again after a failed compute
+    // (ggml_backend_recover) and the scheduler drops the failed graph's assignment; buffers and memory are kept.
+    bool recover();
+    // whether a compute this context submitted failed on its device since it last recovered
+    bool failed() const;
+    // Continuum fork: the last graph's device times on the first backend that measures them (llama_last_graph_gpu)
+    bool last_graph_gpu(int64_t * busy_us, int64_t * span_us, int64_t * gap_us) const;
+    // Continuum fork: the next graph profiled per op, and what it measured (llama_profile_next_graph)
+    void profile_next_graph();
+    int32_t last_graph_ops(struct llama_op_time * out, int32_t cap) const;
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -502,6 +563,10 @@ private:
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+    // Continuum (llama-context-supported.cpp): whether every node of gf has a backend, and whether the node that had none
+    // was the reserved graph's fused op
+    bool graph_supported(ggml_cgraph * gf);
+    bool fused_unsupported(llm_fused_op op) const;
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -597,7 +662,15 @@ private:
     llama_graph_slots graph_slots;
     llama_output_ring output_ring; // Continuum (llama-output-ring.cpp)
     llama_device_fences fences { 8 }; // Continuum: the one owner of waiting on the device (llama-device-fences.cpp)
+    llama_device_rows_reads rows_read; // Continuum: the embedding rows on the device its steps read (llama-device-rows.cpp)
+    bool device_rows_readable(const llama_batch_ext & batch) const;
+    struct device_rows_scope { // a decode reads its batch's rows, and says which of its work did last
+        llama_context & ctx;
+        device_rows_scope(llama_context & c, llama_device_rows * rows) : ctx(c) { if (rows != nullptr) { ctx.rows_read.begin(rows); } }
+        ~device_rows_scope() { ctx.rows_read.end(ctx.fences.newest()); }
+    };
     llama_persona_copier persona_copier; // Continuum: how a mind's rows move on a device that cannot view host memory
+    llama_persona_pending persona_share_pending; // the row copies of a head shared between streams (llama-persona-share.cpp)
     void output_ring_swap();
     void output_ring_record();
     void graph_slot_swap(llama_graph_slot & slot);
@@ -674,11 +747,15 @@ private:
     uint32_t opt_n_ctx_train = 0;
     bool     opt_walk_exact   = false; // llama_opt_params::walk_exact
     uint32_t opt_walk_horizon_req = 0; // llama_opt_params::walk_horizon, as requested
+    size_t   opt_measured_nodes = 0;   // the largest learning graph the last measure built (llama-context-opt-measure.cpp)
     uint32_t opt_walk_horizon = 0;     // this window's: starts at the request, shrinks to fit the device
 
     // the adapter being trained (llama_opt_params::adapter): applied to labelled rows only
     // (llm_graph_params::shadow); null when the base itself trains
     const llama_adapter_lora * opt_shadow = nullptr;
+    // the gene the selected shadow stands in for on labelled rows (llama_opt_params::replaces): said with each
+    // selection, null when the shadow only adds, gone when the shadow is released
+    const llama_adapter_lora * opt_replaces = nullptr;
 
     // set by a walk for the decode it drives: whose taps join the graph, where the loss lands,
     // whether its labelled rows only fill the cache (the shadow on, no loss, no backward), and
@@ -686,6 +763,10 @@ private:
     opt_walk *        opt_walk_active   = nullptr;
     ggml_opt_result_t opt_result_active = nullptr;
     bool              opt_forward_only  = false;
+    // set when the ubatch being processed was a training step the optimizer refused (opt_train_ubatch), so decode
+    // answers 3, a refused lesson, and never -3, a failed device: a refusal must not condemn the engine (the M5,
+    // 2026-12-12 13:56Z: a backward pass that could not read paged K/V stopped every mind's serving)
+    bool              opt_step_refused  = false;
     // the batch's outputs feed only the in-graph loss (llama_opt_learn; a walk): no host logits are
     // reserved, copied or mapped for them (a 512-row chunk at a 248k vocabulary is 485 MiB of host RAM)
     bool              opt_outputs_internal = false;
@@ -712,6 +793,7 @@ private:
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
+    const ggml_tensor * reserve_unsupported = nullptr; // Continuum: the node the last reserve found no backend for
 
     llm_graph_result * gf_res_prev_active = nullptr;
 

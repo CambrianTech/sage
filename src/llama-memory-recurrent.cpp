@@ -175,6 +175,7 @@ llama_memory_recurrent::llama_memory_recurrent(
                 ggml_type_name(type_r), (float)memory_size_p / (1024.0f * 1024.0f));
     }
 
+    persona_list      = persona_collect();
     persona_layout_id = compute_persona_layout(); // the allocation layout is immutable from here
 }
 
@@ -465,7 +466,10 @@ static uint64_t rs_layout_mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x10000
 
 uint64_t llama_memory_recurrent::compute_persona_layout() const {
     uint64_t h = rs_layout_mix(0xcbf29ce484222325ull, r_l.size());
-    h = rs_layout_mix(h, size);
+    // her rows are one cell's in every snapshot group at any cell count, so the format names one cell, never the
+    // memory's count: a record written on the Core's one cell binds on a memory of several (the M5, 2026-12-09 19:18Z:
+    // all seven residents refused file_mismatch on four streams), and every record written before this fingerprinted 1
+    h = rs_layout_mix(h, 1);
     h = rs_layout_mix(h, n_rs_seq);
     for (size_t il = 0; il < r_l.size(); ++il) {
         for (const ggml_tensor * t : { r_l[il], s_l[il] }) {
@@ -473,23 +477,28 @@ uint64_t llama_memory_recurrent::compute_persona_layout() const {
             h = rs_layout_mix(h, t ? (uint64_t) t->ne[0] : 0);
         }
     }
+    // the parts after r and s (p, spk, spv, spgb) mix only where present, so a memory without them keeps the layout its
+    // minds' files were written for, and one with them refuses blocks that would leave them behind
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    for (size_t i = 0; i < own.size(); ++i) {
+        if (i % persona_parts >= 2 && own[i] != nullptr) {
+            h = rs_layout_mix(h, i);
+            h = rs_layout_mix(h, (uint64_t) own[i]->type);
+            h = rs_layout_mix(h, (uint64_t) own[i]->ne[0]);
+        }
+    }
     return h;
 }
 
 llama_persona_move llama_memory_recurrent::persona_prepare(llama_persona_blocks & blocks) const {
     blocks.rs_layout = persona_layout();
-    blocks.rs.r.resize(r_l.size());
-    blocks.rs.s.resize(s_l.size());
+    persona_reserve(blocks.rs.rows, false);
     // the bytes a save copies for a sequence that holds state (persona_check_save), recorded for a file read to check
     // before it allocates
-    const uint32_t n_groups = 1 + n_rs_seq;
-    blocks.geometry.r_bytes.resize(r_l.size());
-    blocks.geometry.s_bytes.resize(s_l.size());
-    for (size_t il = 0; il < r_l.size(); ++il) {
-        blocks.geometry.r_bytes[il] = r_l[il] ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0]) * n_groups : 0;
-    }
-    for (size_t il = 0; il < s_l.size(); ++il) {
-        blocks.geometry.s_bytes[il] = s_l[il] ? ggml_row_size(s_l[il]->type, s_l[il]->ne[0]) * n_groups : 0;
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    blocks.geometry.rs_bytes.resize(own.size());
+    for (size_t i = 0; i < own.size(); ++i) {
+        blocks.geometry.rs_bytes[i] = persona_rows_bytes(own[i]);
     }
     return llama_persona_move::done;
 }
@@ -501,22 +510,21 @@ llama_persona_move llama_memory_recurrent::persona_check_save(llama_seq_id seq_i
     if (out.rs_layout != persona_layout()) {
         return llama_persona_move::layout_mismatch;
     }
-    if (out.rs.r.size() != r_l.size() || out.rs.s.size() != s_l.size()) {
+    if (out.rs.rows.size() != persona_tensors().size()) {
         return llama_persona_move::cells_not_prepared;
     }
     const int32_t tail = cells[seq_id].tail;
     if (tail >= 0 && cells[tail].seq_id.size() != 1) {
         return llama_persona_move::shared_cell;
     }
-    if (persona_by_pointer() && out.rs.storage.held()) {
-        return llama_persona_move::done; // her rows are her storage: nothing to reserve, nothing copied
+    if (out.rs.storage.held()) {
+        return llama_persona_move::done; // her rows' home is her storage: nothing to reserve
     }
     // reserve: every byte the commit copies, so the commit never allocates
-    const uint32_t n_groups = 1 + n_rs_seq;
+    const std::vector<ggml_tensor *> & own = persona_tensors();
     ggml_backend_buffer_type_t rows_type = persona_copier ? persona_copier->rows_type() : nullptr; // pinned where the device has it
-    for (size_t il = 0; il < r_l.size(); ++il) {
-        out.rs.r[il].resize((tail >= 0 && r_l[il]) ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0]) * n_groups : 0, rows_type);
-        out.rs.s[il].resize((tail >= 0 && s_l[il]) ? ggml_row_size(s_l[il]->type, s_l[il]->ne[0]) * n_groups : 0, rows_type);
+    for (size_t i = 0; i < own.size(); ++i) {
+        out.rs.rows[i].resize(tail >= 0 ? persona_rows_bytes(own[i]) : 0, rows_type);
     }
     return llama_persona_move::done;
 }
@@ -526,12 +534,13 @@ void llama_memory_recurrent::persona_commit_save(llama_seq_id seq_id, llama_pers
     const int32_t tail = cells[seq_id].tail;
     rs.has_state = tail >= 0;
     out.seq = seq_id;
-    const bool by_pointer = persona_by_pointer() && rs.storage.held();
+    const bool by_pointer = rs.storage.viewed(); // a viewed storage exists only at the Core's one cell
+    const bool home       = rs.storage.copied();
     if (by_pointer && persona_viewed == &rs.storage) {
         persona_view(nullptr); // her rows stay in her storage; the memory reads its own again
     } else if (by_pointer && rs.has_state) {
         // decoded before she held storage: carried into it on the device, once
-        const std::vector<ggml_tensor *> own = persona_tensors();
+        const std::vector<ggml_tensor *> & own = persona_tensors();
         for (size_t i = 0; i < own.size(); ++i) {
             if (own[i] != nullptr) {
                 ggml_backend_tensor_copy(own[i], rs.storage.own.t[i]);
@@ -541,33 +550,51 @@ void llama_memory_recurrent::persona_commit_save(llama_seq_id seq_id, llama_pers
     if (!rs.has_state) {
         return;
     }
-    const uint32_t n_groups = 1 + n_rs_seq;
+    const uint32_t n_groups = persona_groups();
     // her row of one state tensor, in every snapshot group, into her reserved bytes (a memory without her storage),
     // queued behind the device's compute where it copies from pinned memory
     static const llama_persona_copier synchronous;
     const llama_persona_copier & copier = persona_copier ? *persona_copier : synchronous;
-    const auto rows_out = [&](const ggml_tensor * src, llama_persona_rows & dst) {
-        if (src == nullptr || dst.empty()) {
-            return;
+    if (home && persona_by_pointer()) {
+        // the Core's one cell: each tensor is her rows in every group, copied whole into her storage on the host
+        const std::vector<ggml_tensor *> & own = persona_tensors();
+        for (size_t i = 0; i < own.size(); ++i) {
+            if (own[i] != nullptr) {
+                copier.get(own[i], rs.storage.own.t[i]->data, 0, ggml_nbytes(own[i]), out.pending);
+                out.moved.rs += ggml_nbytes(own[i]);
+            }
+        }
+    }
+    // more cells than one: her cell's rows of every state tensor in every group, into her storage where she holds one,
+    // else into her row buffers
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    const bool by_rows = !by_pointer && !(home && persona_by_pointer()); // else viewed, or copied whole above
+    for (size_t i = 0; i < own.size() && by_rows; ++i) {
+        const ggml_tensor * src = own[i];
+        uint8_t * dst = home ? (rs.storage.own.t[i] ? static_cast<uint8_t *>(rs.storage.own.t[i]->data) : nullptr)
+                             : (rs.rows[i].empty() ? nullptr : rs.rows[i].data());
+        if (src == nullptr || dst == nullptr) {
+            continue;
         }
         const size_t row = ggml_row_size(src->type, src->ne[0]);
         for (uint32_t g = 0; g < n_groups; ++g) {
-            copier.get(src, dst.data() + g * row, (size_t) (g * size + tail) * src->nb[1], row, out.pending);
+            copier.get(src, dst + g * row, (size_t) (g * size + tail) * src->nb[1], row, out.pending);
             out.moved.rs += row;
         }
-    };
-    for (size_t il = 0; il < r_l.size() && !by_pointer; ++il) {
-        rows_out(r_l[il], rs.r[il]);
-        rows_out(s_l[il], rs.s[il]);
     }
     auto & cell = cells[tail];
-    rs.pos    = cell.pos;
-    rs.rs_idx = rs_idx[seq_id];
+    rs.pos     = cell.pos;
+    rs.rs_idx  = rs_idx[seq_id];
+    rs.rs_pend = cell.rs_pend;
+    rs.rs_max  = cell.rs_max;
     // her cell leaves with her
     cell.seq_id.clear();
     cell.pos  = -1;
     cell.src  = -1;
     cell.src0 = -1;
+    cell.rs_max  = 0;
+    cell.rs_pend = 0;
+    cell.rs_rep  = 0;
     cells[seq_id].tail = -1;
     rs_idx[seq_id] = 0;
     used -= 1;
@@ -591,20 +618,12 @@ llama_persona_move llama_memory_recurrent::persona_check_load(llama_seq_id seq_i
     if (!rs.has_state) {
         return llama_persona_move::done;
     }
-    if (rs.rs_idx > n_rs_seq) {
+    if (rs.rs_idx > n_rs_seq || rs.rs_max > n_rs_seq || rs.rs_pend > n_rs_seq + 1 || (!rs_replay && rs.rs_pend > 0)) {
         return llama_persona_move::invalid_rollback;
     }
-    if (rs.r.size() != r_l.size() || rs.s.size() != s_l.size()) {
-        return llama_persona_move::layout_mismatch;
-    }
-    const uint32_t n_groups = 1 + n_rs_seq;
     // rows she brings as bytes must be whole; rows in her storage are her storage, shaped as this memory by construction
-    for (size_t il = 0; il < r_l.size() && !(persona_by_pointer() && rs.storage.held()); ++il) {
-        const size_t r_bytes = r_l[il] ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0]) * n_groups : 0;
-        const size_t s_bytes = s_l[il] ? ggml_row_size(s_l[il]->type, s_l[il]->ne[0]) * n_groups : 0;
-        if (rs.r[il].size() != r_bytes || rs.s[il].size() != s_bytes) {
-            return llama_persona_move::layout_mismatch;
-        }
+    if (!rs.storage.held() && !persona_rows_whole(rs.rows)) {
+        return llama_persona_move::layout_mismatch;
     }
     for (uint32_t i = 0; i < size; ++i) {
         if (cells[i].is_empty() && cells[i].pos < 0) {
@@ -623,7 +642,8 @@ void llama_memory_recurrent::persona_commit_load(llama_seq_id seq_id, llama_pers
     auto & rs = in.rs;
     // her storage: the memory views it, so her rows are where her next step reads and writes them; nothing is copied.
     // Viewed even without state: her first step zeroes her cell into her own storage.
-    const bool by_pointer = persona_by_pointer() && rs.storage.held();
+    const bool by_pointer = rs.storage.viewed(); // a viewed storage exists only at the Core's one cell
+    const bool home       = rs.storage.copied();
     if (by_pointer) {
         persona_view(&rs.storage);
     }
@@ -631,28 +651,44 @@ void llama_memory_recurrent::persona_commit_load(llama_seq_id seq_id, llama_pers
         return;
     }
     const int32_t cell_id = slot.cell;
-    const uint32_t n_groups = 1 + n_rs_seq;
+    const uint32_t n_groups = persona_groups();
     // her row of one state tensor, in every snapshot group, from her bytes into the reserved cell
     static const llama_persona_copier synchronous;
     const llama_persona_copier & copier = persona_copier ? *persona_copier : synchronous;
-    const auto rows_in = [&](ggml_tensor * dst, const llama_persona_rows & src) {
-        if (dst == nullptr) {
-            return;
+    if (home && persona_by_pointer()) {
+        // the Core's one cell: each tensor whole from her storage on the host
+        const std::vector<ggml_tensor *> & own = persona_tensors();
+        for (size_t i = 0; i < own.size(); ++i) {
+            if (own[i] != nullptr) {
+                copier.set(own[i], rs.storage.own.t[i]->data, 0, ggml_nbytes(own[i]), in.pending);
+                in.moved.rs += ggml_nbytes(own[i]);
+            }
+        }
+    }
+    // more cells than one: her rows of every state tensor in every group, from her storage where she holds one, else from
+    // her row buffers, into the reserved cell
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    const bool by_rows = !by_pointer && !(home && persona_by_pointer()); // else viewed, or copied whole above
+    for (size_t i = 0; i < own.size() && by_rows; ++i) {
+        ggml_tensor * dst = own[i];
+        const uint8_t * src = home ? (rs.storage.own.t[i] ? static_cast<const uint8_t *>(rs.storage.own.t[i]->data) : nullptr)
+                                   : rs.rows[i].data();
+        if (dst == nullptr || src == nullptr) {
+            continue;
         }
         const size_t row = ggml_row_size(dst->type, dst->ne[0]);
         for (uint32_t g = 0; g < n_groups; ++g) {
-            copier.set(dst, src.data() + g * row, (size_t) (g * size + cell_id) * dst->nb[1], row, in.pending);
+            copier.set(dst, src + g * row, (size_t) (g * size + cell_id) * dst->nb[1], row, in.pending);
             in.moved.rs += row;
         }
-    };
-    for (size_t il = 0; il < r_l.size() && !by_pointer; ++il) {
-        rows_in(r_l[il], rs.r[il]);
-        rows_in(s_l[il], rs.s[il]);
     }
     auto & cell = cells[cell_id];
-    cell.pos  = rs.pos;
-    cell.src  = cell_id;
-    cell.src0 = cell_id;
+    cell.pos     = rs.pos;
+    cell.src     = cell_id;
+    cell.src0    = cell_id;
+    cell.rs_pend = rs.rs_pend; // her pending inputs, replayed by her next ubatch from the rows she brought
+    cell.rs_max  = rs.rs_max;
+    cell.rs_rep  = 0;
     cell.seq_id.insert(std::move(slot.node)); // the node reserved by check: no allocation
     cells[seq_id].tail = cell_id;
     rs_idx[seq_id] = rs.rs_idx;
@@ -670,14 +706,8 @@ llama_persona_move llama_memory_recurrent::persona_check_checkpoint_rows(llama_s
         return llama_persona_move::shared_cell;
     }
     // reserve: every byte the commit copies, so the commit never allocates
-    const uint32_t n_groups = 1 + n_rs_seq;
     out.rs_layout = persona_layout();
-    out.rs.r.resize(r_l.size());
-    out.rs.s.resize(s_l.size());
-    for (size_t il = 0; il < r_l.size(); ++il) {
-        out.rs.r[il].resize((tail >= 0 && r_l[il]) ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0]) * n_groups : 0);
-        out.rs.s[il].resize((tail >= 0 && s_l[il]) ? ggml_row_size(s_l[il]->type, s_l[il]->ne[0]) * n_groups : 0);
-    }
+    persona_reserve(out.rs.rows, tail >= 0);
     return llama_persona_move::done;
 }
 
@@ -689,7 +719,7 @@ void llama_memory_recurrent::persona_commit_checkpoint_rows(llama_seq_id seq_id,
     if (!rs.has_state) {
         return;
     }
-    const uint32_t n_groups = 1 + n_rs_seq;
+    const uint32_t n_groups = persona_groups();
     const auto rows_out = [&](const ggml_tensor * src, llama_persona_rows & dst) {
         if (src == nullptr || dst.empty()) {
             return;
@@ -699,12 +729,14 @@ void llama_memory_recurrent::persona_commit_checkpoint_rows(llama_seq_id seq_id,
             ggml_backend_tensor_get(src, dst.data() + g * row, (size_t) (g * size + tail) * src->nb[1], row);
         }
     };
-    for (size_t il = 0; il < r_l.size(); ++il) {
-        rows_out(r_l[il], rs.r[il]);
-        rows_out(s_l[il], rs.s[il]);
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    for (size_t i = 0; i < own.size(); ++i) {
+        rows_out(own[i], rs.rows[i]);
     }
-    rs.pos    = cells[tail].pos;
-    rs.rs_idx = rs_idx[seq_id];
+    rs.pos     = cells[tail].pos;
+    rs.rs_idx  = rs_idx[seq_id];
+    rs.rs_pend = cells[tail].rs_pend;
+    rs.rs_max  = cells[tail].rs_max;
 }
 
 llama_persona_move llama_memory_recurrent::persona_check_rewind_rows(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) const {
@@ -732,19 +764,11 @@ llama_persona_move llama_memory_recurrent::persona_check_rewind_rows(llama_seq_i
     if (rs.pos > cells[tail].pos) {
         return llama_persona_move::checkpoint_ahead;
     }
-    if (rs.rs_idx > n_rs_seq) {
+    if (rs.rs_idx > n_rs_seq || rs.rs_max > n_rs_seq || rs.rs_pend > n_rs_seq + 1 || (!rs_replay && rs.rs_pend > 0)) {
         return llama_persona_move::invalid_rollback;
     }
-    if (rs.r.size() != r_l.size() || rs.s.size() != s_l.size()) {
+    if (!persona_rows_whole(rs.rows)) {
         return llama_persona_move::layout_mismatch;
-    }
-    const uint32_t n_groups = 1 + n_rs_seq;
-    for (size_t il = 0; il < r_l.size(); ++il) {
-        const size_t r_bytes = r_l[il] ? ggml_row_size(r_l[il]->type, r_l[il]->ne[0]) * n_groups : 0;
-        const size_t s_bytes = s_l[il] ? ggml_row_size(s_l[il]->type, s_l[il]->ne[0]) * n_groups : 0;
-        if (rs.r[il].size() != r_bytes || rs.s[il].size() != s_bytes) {
-            return llama_persona_move::layout_mismatch;
-        }
     }
     return llama_persona_move::done;
 }
@@ -755,7 +779,7 @@ void llama_memory_recurrent::persona_commit_rewind_rows(llama_seq_id seq_id, con
         return;
     }
     const int32_t tail = cells[seq_id].tail;
-    const uint32_t n_groups = 1 + n_rs_seq;
+    const uint32_t n_groups = persona_groups();
     const auto rows_in = [&](ggml_tensor * dst, const llama_persona_rows & src) {
         if (dst == nullptr || src.empty()) {
             return;
@@ -765,12 +789,15 @@ void llama_memory_recurrent::persona_commit_rewind_rows(llama_seq_id seq_id, con
             ggml_backend_tensor_set(dst, src.data() + g * row, (size_t) (g * size + tail) * dst->nb[1], row);
         }
     };
-    for (size_t il = 0; il < r_l.size(); ++il) {
-        rows_in(r_l[il], rs.r[il]);
-        rows_in(s_l[il], rs.s[il]);
+    const std::vector<ggml_tensor *> & own = persona_tensors();
+    for (size_t i = 0; i < own.size(); ++i) {
+        rows_in(own[i], rs.rows[i]);
     }
-    cells[tail].pos = rs.pos;
-    rs_idx[seq_id]  = rs.rs_idx;
+    cells[tail].pos     = rs.pos;
+    cells[tail].rs_pend = rs.rs_pend;
+    cells[tail].rs_max  = rs.rs_max;
+    cells[tail].rs_rep  = 0;
+    rs_idx[seq_id]      = rs.rs_idx;
 }
 
 void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
@@ -1289,6 +1316,15 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     }
 }
 
+size_t llama_memory_recurrent::state_cell_bytes() const {
+    llama_io_write_dummy io(false);
+    const uint32_t cell_count = 1;
+    io.write(&cell_count, sizeof(cell_count));
+    state_write_meta(io, {{0, 1}}, 0); // any one cell: a sequence's own names no other
+    state_write_data(io, {{0, 1}});
+    return io.n_bytes();
+}
+
 void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id) const {
     for (const auto & range : cell_ranges) {
         for (uint32_t i = range.first; i < range.second; ++i) {
@@ -1745,6 +1781,16 @@ llama_memory_recurrent_context::llama_memory_recurrent_context(
         llama_memory_recurrent * mem,
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem), ubatches(std::move(ubatches)) {}
 
+llama_memory_recurrent_context::llama_memory_recurrent_context(
+        llama_memory_recurrent * mem,
+        const llama_planned_step & step) : status(LLAMA_MEMORY_STATUS_SUCCESS), mem(mem),
+        batch_n(1), batch_rs_z(-1), is_full(step.held == 0), planned(step.held != 0) {
+}
+
+llama_memory_context_ptr llama_memory_recurrent::init_full_single_stream(const llama_planned_step & step) {
+    return std::make_unique<llama_memory_recurrent_context>(this, step);
+}
+
 llama_memory_recurrent_context::~llama_memory_recurrent_context() = default;
 
 bool llama_memory_recurrent_context::next() {
@@ -1769,6 +1815,7 @@ bool llama_memory_recurrent_context::apply() {
     }
 
     mem->find_slot(ubatches[i_next]);
+    mem->persona_fence_range(); // Continuum: the sequences outside the ubatch whose cells its graph rewrites
     batch_head = mem->head;
     batch_n = mem->n;
     batch_rs_z = mem->rs_z;
@@ -1800,6 +1847,9 @@ int32_t llama_memory_recurrent_context::get_rs_z() const {
 
 bool llama_memory_recurrent_context::get_rs_in_place() const {
     // rollback snapshots, zeroed states and extra states go through the gather
+    if (planned) {
+        return !get_rs_snapshots(); // Continuum: a lone sequence's state stays in its own cell
+    }
     if (is_full || get_rs_snapshots() || mem->rs_z >= 0 || mem->n != get_ubatch().n_seqs) {
         return false;
     }
@@ -1892,7 +1942,7 @@ std::vector<llama_memory_cells> llama_memory_recurrent::cell_usage() const {
 // or written (load) by the CPU.
 llama_device_access llama_memory_recurrent::persona_save_access(llama_seq_id seq_id, const llama_persona_blocks & out) const {
     const bool has_state = seq_id >= 0 && (uint32_t) seq_id < size && cells[seq_id].tail >= 0;
-    if (!has_state || (persona_by_pointer() && out.rs.storage.held() && persona_viewed == &out.rs.storage)) {
+    if (!has_state || (persona_by_pointer() && out.rs.storage.viewed() && persona_viewed == &out.rs.storage)) {
         return llama_device_access::none;
     }
     return persona_copies_queued() ? llama_device_access::none : llama_device_access::reads; // queued behind her work
@@ -1900,6 +1950,20 @@ llama_device_access llama_memory_recurrent::persona_save_access(llama_seq_id seq
 
 void llama_memory_recurrent::persona_copy_with(const llama_persona_copier * copier) {
     persona_copier = copier;
+}
+
+// A step's graph rewrites every cell of its range (find_slot: `head`, `n`): its own sequences' states, and whichever
+// others' lie between them, gathered past the step's own and copied where they now sit. The next submitted graph is
+// those sequences' work too; one of the step's own is named again, which changes nothing.
+void llama_memory_recurrent::persona_fence_range() const {
+    if (persona_fences == nullptr) {
+        return;
+    }
+    for (uint32_t i = head; i < head + n; ++i) {
+        for (const llama_seq_id seq_id : cells[i].seq_id) {
+            persona_fences->touching_also(seq_id);
+        }
+    }
 }
 
 bool llama_memory_recurrent::persona_copies_queued() const {
@@ -1915,7 +1979,7 @@ bool llama_memory_recurrent::persona_copies_queued() const {
 }
 
 llama_device_access llama_memory_recurrent::persona_load_access(const llama_persona_blocks & in) const {
-    if (!in.rs.has_state || (persona_by_pointer() && in.rs.storage.held())) {
+    if (!in.rs.has_state || (persona_by_pointer() && in.rs.storage.viewed())) {
         return llama_device_access::none;
     }
     return persona_copies_queued() ? llama_device_access::none : llama_device_access::writes;

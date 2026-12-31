@@ -114,6 +114,11 @@ extern "C" {
     GGML_API bool ggml_backend_supports_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft);
     GGML_API bool ggml_backend_offload_op(ggml_backend_t backend, const struct ggml_tensor * op);
 
+    // Direct local copy only. A queue submits asynchronously. With a null queue
+    // the caller has fenced mapped buffers and requests their direct buffer copy.
+    // Neither form retries through host staging if the native operation refuses.
+    GGML_API bool ggml_backend_try_copy_local(ggml_backend_t queue, const struct ggml_tensor * src, struct ggml_tensor * dst);
+
     // asynchronous copy
     // the copy is performed after all the currently queued operations in backend_src
     // backend_dst will wait for the copy to complete before performing other operations
@@ -236,6 +241,45 @@ extern "C" {
     // false when the slot is not addressable by this backend (caller falls back to the copy path).
     typedef bool (*ggml_backend_moe_gather_entry_t)(const struct ggml_tensor * src0_cpy,
         ggml_backend_buffer_t slot_buf, size_t slot_off, int64_t * entry);
+
+    // Continuum fork (paged tensors): the entry of page table `table` (ggml_set_pages) for page memory at `off` inside
+    // `buf`, relative to the table's own start (the table is the pages' anchor: the paged root needs no memory), in the
+    // representation the table's backend addresses: a GPU virtual address delta on Metal. False when that backend cannot
+    // address `buf` from the table.
+    GGML_API bool ggml_backend_page_offset(const struct ggml_tensor * table, ggml_backend_buffer_t buf, size_t off, int64_t * out);
+
+    // Continuum fork (UNIFIED-PAGING.md, "The pager"): a kept buffer whose memory nothing reads now ends its residency, so
+    // the OS may page it out; `true` makes it resident again before it is read. Only the memory owner calls it (a parked
+    // mind's pages, never at a swap), and no submitted work reads a buffer it ends. A backend whose memory is never pinned
+    // resident for its device (the CPU's, CUDA's) has nothing to change.
+    GGML_API void ggml_backend_buffer_set_resident(ggml_backend_buffer_t buf, bool resident);
+    // Continuum fork: the last graph `backend` completed, on the device's own clock: the time its work ran (busy, summed
+    // over its command buffers), its span (first start to last end) and the device's idle gap before it, in us. False
+    // where the backend does not time its graphs, or before any graph completed.
+    // Continuum fork: the next graph `backend` computes runs one kernel at a time, its GPU time kept by leading op (a
+    // measuring step: serialized, so slower than production; ask it only for a step to be explained). Then up to `cap`
+    // ops that ran, read once it landed; 0 where the backend does not profile. `groups` and `threads`: the work those
+    // kernels handed the device (threadgroups, and threads over all of them).
+    struct ggml_backend_op_time { enum ggml_op op; int64_t gpu_us; int32_t kernels; int64_t groups; int64_t threads; int64_t again_us; int64_t rows; int64_t row_bytes; int64_t listed; int64_t variant; };
+    GGML_API void ggml_backend_profile_next_graph(ggml_backend_t backend);
+    GGML_API int  ggml_backend_last_graph_ops(ggml_backend_t backend, struct ggml_backend_op_time * out, int cap);
+    GGML_API bool ggml_backend_last_graph_gpu(ggml_backend_t backend, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);
+    // Continuum fork (paged tensors): `size` bytes of address space on `buft` and no memory, for tensors read only through
+    // page tables (ggml_set_pages): nothing allocated, resident or cleared, and any host access to its bytes aborts.
+    // NULL where the backend reads no page tables (it has nothing such a tensor could be read through).
+    GGML_API ggml_backend_buffer_t ggml_backend_buft_alloc_reserved(ggml_backend_buffer_type_t buft, size_t size);
+    // whether `buft`'s backend reserves (above), asked before anything is allocated
+    GGML_API bool ggml_backend_buft_reserves(ggml_backend_buffer_type_t buft);
+    // Continuum fork (UNIFIED-PAGING.md, "The pager"): the bytes `dev` has allocated now, resident or not, including past
+    // its recommended working set (ggml_backend_dev_memory's free stops at 0 there). False where the backend does not say.
+    GGML_API bool ggml_backend_dev_allocated(ggml_backend_dev_t dev, size_t * allocated);
+    // Continuum fork (SHARED-RESOURCES.md, "A need bubbles up"): a backend whose compute failed (out of memory) computes
+    // again: its failed work is waited out and dropped, its buffers kept. A backend that keeps no such state recovers
+    // trivially (true). The caller makes room before it computes again.
+    GGML_API bool ggml_backend_recover(ggml_backend_t backend);
+    // Continuum fork: whether a compute of `backend` failed since it last recovered, read once its work has landed
+    // (ggml_backend_synchronize reports nothing). A backend that keeps no such state never reads failed.
+    GGML_API bool ggml_backend_failed(ggml_backend_t backend);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
@@ -372,6 +416,9 @@ extern "C" {
 
     GGML_API int                  ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched);
     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
+    // Continuum fork (ggml-backend-supported.cpp): the first node of graph no backend of sched computes, or NULL; ask before
+    // splitting or measuring a graph that may hold an op its devices cannot read
+    GGML_API struct ggml_tensor * ggml_backend_sched_unsupported_node(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
     // Get the number of splits of the last graph
     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);

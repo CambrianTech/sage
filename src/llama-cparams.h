@@ -25,6 +25,7 @@ struct llama_cparams {
     // the attention backward is one op (ggml_flash_attn_back) on every device that would run it
     // (llama_context::opt_init probes them), else the composed tiles
     bool     fa_back_native = false;
+    bool     fa_back_rows   = false; // the one op also reads K/V through a row list (ggml_flash_attn_back's kv_rows)
     bool     walk_exact     = false;
     bool     walk_active    = false;
     uint32_t walk_grad_from = 0;
@@ -62,6 +63,7 @@ struct llama_cparams {
 
     bool embeddings;
     bool embeddings_only = false;
+    bool direct_pool = false; // single-pass causal attention over this batch alone
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
@@ -74,6 +76,8 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool fused_indexer_rows; // Continuum fork: the k-pool indexer reads its pooled keys in place, no gather
+    bool auto_fixr;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
     bool no_perf;

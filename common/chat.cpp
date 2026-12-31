@@ -1,3 +1,4 @@
+#include "chat-origin.h"
 #include "chat.h"
 
 #include "chat-auto-parser-helpers.h"
@@ -1279,6 +1280,18 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     }
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
+    // Overridden messages and parser probes have no verified correspondence.
+    if (!inputs.occurrences.empty() && inputs.mark_input && !messages_override && !additional_context &&
+            inp.at("messages").size() == inputs.messages.size()) {
+        for (auto occurrence : inputs.occurrences) {
+            const size_t i = occurrence.message;
+            if (i >= inputs.messages.size()) continue;
+            const auto & msg = inp.at("messages").at(i);
+            if (!msg.contains("content") || !msg.at("content").is_string()) continue;
+            auto & content = ctx.get_val("messages")->at(int64_t(i))->at("content");
+            jinja::value_mark_input(content, COMMON_CHAT_MARK_INPUT | chat_origin::encode(occurrence.message));
+        }
+    }
     if (!inputs.media_markers.empty()) {
         chat_mark_media(ctx.get_val("messages"), inputs.media_markers);
     }
@@ -1686,6 +1699,18 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         messages_to_render = &trimmed_messages;
     }
     params.media_markers = chat_collect_media_markers(*messages_to_render);
+    size_t previous_end = 0;
+    for (auto occurrence : inputs.occurrences) {
+        const size_t i = occurrence.message;
+        if (i >= inputs.messages.size() || i < previous_end) {
+            throw std::invalid_argument("invalid or unordered message occurrence");
+        }
+        previous_end = i + 1;
+        const auto & msg = inputs.messages[i];
+        if (i < messages_to_render->size() && !msg.content.empty() && msg.content_parts.empty() && msg.content == (*messages_to_render)[i].content) {
+            params.occurrences.push_back(occurrence);
+        }
+    }
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());

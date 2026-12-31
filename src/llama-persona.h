@@ -6,12 +6,14 @@
 
 #include "llama-persona-blocks.h"
 #include "llama-persona-tokens.h"
+#include "llama-routing-rows.h"
 
 #include <memory>
 
 struct llama_persona {
     llama_persona_blocks                  blocks;
     std::unique_ptr<llama_persona_tokens> tokens; // her token history, beside her blocks (llama-persona-tokens.h)
+    llama_routing_rows                    routing; // her lived routing while she is not bound (llama-routing-rows.h)
 };
 
 // a checkpoint of a bound mind (llama_persona_checkpoint_take): her recurrent rows and where she was, never her KV; its

@@ -21,6 +21,7 @@
 
 #include "llama.h"
 #include "llama-graph.h"
+#include "llama-routing-rows.h"
 
 #include "ggml-cpp.h"
 
@@ -50,10 +51,7 @@ struct llama_lived_routing {
     int64_t host_us = 0;
 
     // per sequence id: ids [position][layer][n_used], and whether serving routed that layer [position][layer]
-    struct seq_rows {
-        std::vector<uint8_t> ids;
-        std::vector<uint8_t> lived;
-    };
+    using seq_rows = llama_routing_rows; // the bound mind's, moved in at her bind and out at her save
     std::vector<seq_rows> seqs;
 
     // the layer's lived ids at (seq, pos), or nullptr where serving never routed it

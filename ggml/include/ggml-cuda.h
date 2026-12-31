@@ -24,6 +24,25 @@ GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);
 
 GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+// A valid continuum-pass plan over borrowed device ranges. The caller proves
+// the source extent, tap bounds and disjoint scratch, and owns them through
+// graph completion. The plan itself is copied into the kernel arguments.
+struct ggml_cuda_frame_job {
+    int device;
+    const uint8_t * frame;
+    const int32_t * tables;
+    void * scratch;
+    size_t scratch_bytes;
+    void * ready;
+    const void * passes;
+    size_t passes_bytes;
+};
+GGML_BACKEND_API bool ggml_backend_cuda_fit_frame(ggml_backend_t backend, struct ggml_tensor * input,
+        const struct ggml_cuda_frame_job * job);
+#endif
+
 // device buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
 

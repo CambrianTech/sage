@@ -1864,7 +1864,8 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
         /*.name         =*/ { 0 },
         /*.extra        =*/ NULL,
-        /*.padding      =*/ { 0 },
+        /*.pages        =*/ NULL,
+        /*.page_bytes   =*/ 0,
     };
 
     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
@@ -2192,6 +2193,8 @@ struct ggml_tensor * ggml_add_id(
 
 // ggml_acc
 
+#define GGML_ACC_OFFSET_LIMIT (1u << 30)
+
 static struct ggml_tensor * ggml_acc_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
@@ -2208,7 +2211,7 @@ static struct ggml_tensor * ggml_acc_impl(
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
 
-    GGML_ASSERT(offset < (size_t)(1 << 30));
+    GGML_ASSERT(offset < GGML_ACC_OFFSET_LIMIT);
     int32_t params[] = { nb1, nb2, nb3, offset, inplace ? 1 : 0 };
     ggml_set_op_params(result, params, sizeof(params));
 
@@ -5693,6 +5696,25 @@ void ggml_flash_attn_ext_set_grad_sinks(
     a->src[GGML_FA_SRC_V_CUR] = v_cur;
 }
 
+void ggml_flash_attn_ext_set_grad_tail(
+        struct ggml_tensor * a,
+        int32_t              rows) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[GGML_FA_SRC_K_CUR] != NULL && "a tail follows the grad sinks' rows");
+    const int64_t sunk = a->src[GGML_FA_SRC_K_CUR]->ne[2] + (a->src[GGML_FA_SRC_K_TAP] ? a->src[GGML_FA_SRC_K_TAP]->ne[2] : 0);
+    GGML_ASSERT(rows >= 0 && sunk + rows <= a->src[1]->ne[1]);
+    ggml_set_op_params_i32(a, 6, rows); // after the back tile (5)
+}
+
+void ggml_flash_attn_ext_set_back_mask(
+        struct ggml_tensor * a,
+        struct ggml_tensor * mask) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[GGML_FA_SRC_KV_ROWS] != NULL && "a back mask stands in for kv_rows");
+    const struct ggml_tensor * q = a->src[0];
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 && mask->ne[0] >= a->src[1]->ne[1] && mask->ne[1] >= q->ne[1]*q->ne[3] &&
+                mask->ne[2] == 1 && mask->ne[3] == 1);
+    a->src[GGML_FA_SRC_BACK_MASK] = mask;
+}
+
 void ggml_flash_attn_ext_set_n_kv_max(
         struct ggml_tensor * a,
         int32_t              n_kv_max) {
@@ -5819,15 +5841,21 @@ float ggml_flash_attn_back_scale(float max_abs_do) {
     return ldexpf(1.0f, k < -24 ? -24 : (k > 40 ? 40 : k));
 }
 
+int64_t ggml_flash_attn_back_n_keys(const struct ggml_tensor * back) {
+    const struct ggml_tensor * rows = back->src[GGML_FA_BACK_SRC_KV_ROWS];
+    return rows ? rows->ne[0] : back->src[1]->ne[1];
+}
+
 size_t ggml_flash_attn_back_offset(const struct ggml_tensor * back, int part) {
     const struct ggml_tensor * q = back->src[0];
     const struct ggml_tensor * k = back->src[1];
     const struct ggml_tensor * v = back->src[2];
-    const int64_t kv0 = ggml_get_op_params_i32(back, 1); // dK/dV hold the key rows [kv0, M)
+    const int64_t kv0 = ggml_get_op_params_i32(back, 1); // dK/dV hold the keys [kv0, M)
+    const int64_t M   = ggml_flash_attn_back_n_keys(back);
     const size_t sizes[3] = {
         GGML_PAD((size_t) q->ne[0]*q->ne[1]*q->ne[2]*sizeof(float), GGML_MEM_ALIGN),
-        GGML_PAD((size_t) k->ne[0]*(k->ne[1] - kv0)*k->ne[2]*sizeof(float), GGML_MEM_ALIGN),
-        GGML_PAD((size_t) v->ne[0]*(v->ne[1] - kv0)*v->ne[2]*sizeof(float), GGML_MEM_ALIGN),
+        GGML_PAD((size_t) k->ne[0]*(M - kv0)*k->ne[2]*sizeof(float), GGML_MEM_ALIGN),
+        GGML_PAD((size_t) v->ne[0]*(M - kv0)*v->ne[2]*sizeof(float), GGML_MEM_ALIGN),
     };
     size_t offs = 0;
     for (int i = 0; i < part; ++i) {
@@ -5841,22 +5869,25 @@ struct ggml_tensor * ggml_flash_attn_back(
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
         struct ggml_tensor  * v,
+        struct ggml_tensor  * kv_rows,
         struct ggml_tensor  * mask,
         struct ggml_tensor  * d,
         float                 scale,
         int64_t               kv0) {
-    // q [D, N, H, 1], k [D, M, Hkv, 1], v [Dv, M, Hkv, 1], d [Dv, H, N, 1], mask [M', N', 1|H, 1]
-    GGML_ASSERT(kv0 >= 0 && kv0 < k->ne[1] && kv0 <= INT32_MAX);
+    // q [D, N, H, 1], k [D, M, Hkv, 1], v [Dv, M, Hkv, 1], d [Dv, H, N, 1], mask [M', N', 1|H, 1]; with kv_rows M is the list's
+    GGML_ASSERT(!kv_rows || (kv_rows->type == GGML_TYPE_I32 && kv_rows->ne[1] == 1 && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1 && "one list: one query slice"));
+    const int64_t M = kv_rows ? kv_rows->ne[0] : k->ne[1];
+    GGML_ASSERT(kv0 >= 0 && kv0 < M && kv0 <= INT32_MAX);
     GGML_ASSERT(q->type == GGML_TYPE_F32 && d->type == GGML_TYPE_F32);
     GGML_ASSERT(q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && "one sequence stream");
     GGML_ASSERT(k->ne[0] == q->ne[0] && v->ne[1] == k->ne[1] && v->ne[2] == k->ne[2]);
     GGML_ASSERT(q->ne[2] % k->ne[2] == 0);
     GGML_ASSERT(d->ne[0] == v->ne[0] && d->ne[1] == q->ne[2] && d->ne[2] == q->ne[1]);
-    GGML_ASSERT(!mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= k->ne[1] && mask->ne[1] >= q->ne[1]));
+    GGML_ASSERT(!mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= M && mask->ne[1] >= q->ne[1]));
 
     const size_t rows  = (size_t) q->ne[1]*q->ne[2];
     struct ggml_tensor tmp = { 0 };
-    tmp.src[0] = q; tmp.src[1] = k; tmp.src[2] = v;
+    tmp.src[0] = q; tmp.src[1] = k; tmp.src[2] = v; tmp.src[GGML_FA_BACK_SRC_KV_ROWS] = kv_rows;
     ggml_set_op_params_i32(&tmp, 1, (int32_t) kv0);
     const size_t bytes = ggml_flash_attn_back_offset(&tmp, 3) + (2*rows + 1)*sizeof(float); // lse, D, the dO scale
 
@@ -5870,6 +5901,7 @@ struct ggml_tensor * ggml_flash_attn_back(
     result->src[2] = v;
     result->src[3] = mask;
     result->src[4] = d;
+    result->src[GGML_FA_BACK_SRC_KV_ROWS] = kv_rows;
 
     return result;
 }
@@ -6773,18 +6805,22 @@ struct ggml_tensor * ggml_gated_delta_net_back(
 
 // ggml_lightning_indexer
 
-struct ggml_tensor * ggml_lightning_indexer(
+static struct ggml_tensor * ggml_lightning_indexer_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,
         struct ggml_tensor  * k,
+        struct ggml_tensor  * rows,
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask) {
 
+    const int64_t n_kv = rows ? rows->ne[0] : k->ne[2];
+
+    GGML_ASSERT(!rows || (rows->type == GGML_TYPE_I32 && ggml_is_vector(rows)));
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
     GGML_ASSERT(    mask->type == GGML_TYPE_F16);
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
-    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
+    GGML_ASSERT(   mask->ne[0] == n_kv);
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
     GGML_ASSERT(   mask->ne[1] == q->ne[2]);
@@ -6795,7 +6831,7 @@ struct ggml_tensor * ggml_lightning_indexer(
     GGML_ASSERT(      k->ne[3] == weights->ne[3]);
     GGML_ASSERT(weights->ne[3] % mask->ne[3] == 0);
 
-    int64_t ne[4] = { k->ne[2], q->ne[2], 1, q->ne[3] };
+    int64_t ne[4] = { n_kv, q->ne[2], 1, q->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
 
     result->op   = GGML_OP_LIGHTNING_INDEXER;
@@ -6803,8 +6839,29 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[1] = k;
     result->src[2] = weights;
     result->src[3] = mask;
+    result->src[4] = rows;
 
     return result;
+}
+
+struct ggml_tensor * ggml_lightning_indexer(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask) {
+    return ggml_lightning_indexer_impl(ctx, q, k, NULL, weights, mask);
+}
+
+// Continuum fork: the keys read in place at rows of k (see ggml.h)
+struct ggml_tensor * ggml_lightning_indexer_rows(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * rows,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * mask) {
+    return ggml_lightning_indexer_impl(ctx, q, k, rows, weights, mask);
 }
 
 // ggml_dsv4_hc_comb
@@ -7265,6 +7322,16 @@ static void ggml_fa_back_route_kv(struct ggml_context * ctx, struct ggml_cgraph 
     }
 }
 
+// dQ of the backward's one stream [D, N, H] as the attention's q: [D, N/S, H, S] for S query slices, slice-major
+static struct ggml_tensor * ggml_fa_back_dq(struct ggml_context * ctx, struct ggml_tensor * dq, const struct ggml_tensor * q) {
+    dq = ggml_cont(ctx, dq);
+    if (q->ne[3] == 1) {
+        return ggml_reshape_4d(ctx, dq, q->ne[0], q->ne[1], q->ne[2], q->ne[3]);
+    }
+    const size_t row = q->ne[0]*sizeof(float);
+    return ggml_cont(ctx, ggml_view_4d(ctx, dq, q->ne[0], q->ne[1], q->ne[2], q->ne[3], row, row*q->ne[1]*q->ne[3], row*q->ne[1], 0));
+}
+
 static void ggml_flash_attn_ext_backward(
         struct ggml_context * ctx, struct ggml_cgraph * cgraph, struct ggml_tensor * tensor, struct ggml_tensor * grad,
         size_t isrc0, size_t isrc1, size_t isrc2, bool dq_needed, bool dk_needed, bool dv_needed, const bool * grads_needed) {
@@ -7272,6 +7339,25 @@ static void ggml_flash_attn_ext_backward(
     struct ggml_tensor * k    = tensor->src[1]; // [D,  M, Hkv, 1]
     struct ggml_tensor * v    = tensor->src[2]; // [Dv, M, Hkv, 1]
     struct ggml_tensor * mask = tensor->src[3]; // [M', N', 1|H, 1] F16, or NULL
+    const struct ggml_tensor * q_src = q;
+
+    // through kv_rows the backward reads K/V whole, every query slice as one stream, by the dense back mask
+    // (ggml_flash_attn_ext_set_back_mask): the forward stays serving's kernel, the gradient is the same attention's
+    // Without a back mask the backward reads K/V through the forward's own list and mask (ggml_flash_attn_back's
+    // kv_rows): the keys, kv0, the tail and dK/dV are then the LIST's, so the step costs her rows and never the cache's.
+    struct ggml_tensor * rows = NULL;
+    if (tensor->src[GGML_FA_SRC_KV_ROWS] != NULL && tensor->src[GGML_FA_SRC_BACK_MASK] == NULL) {
+        rows = tensor->src[GGML_FA_SRC_KV_ROWS];
+        GGML_ASSERT(ggml_get_op_params_i32(tensor, 5) == GGML_FA_BACK_NATIVE && "flash_attn_ext backward through kv_rows without a back mask is the one op");
+        GGML_ASSERT(rows->ne[1] == 1 && q->ne[3] == 1 && "flash_attn_ext backward through kv_rows without a back mask: one query slice");
+    } else if (tensor->src[GGML_FA_SRC_KV_ROWS] != NULL) {
+        mask = tensor->src[GGML_FA_SRC_BACK_MASK];
+        if (q->ne[3] > 1) {
+            const int64_t n = q->ne[1]*q->ne[3];
+            q    = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3)), q->ne[0], q->ne[2], n), 0, 2, 1, 3);
+            grad = ggml_reshape_4d(ctx, ggml_cont(ctx, grad), grad->ne[0], grad->ne[1], n, 1);
+        }
+    }
 
     // the native backward reads a quantized K/V itself: one the forward read through an F16 cast of
     // a quantized cache is read at the cast's source, so the window-sized cast is not kept alive
@@ -7293,9 +7379,12 @@ static void ggml_flash_attn_ext_backward(
     GGML_ASSERT(tensor->src[4] == NULL && "flash_attn_ext backward: sinks are not implemented");
     GGML_ASSERT(q->ne[3] == 1 && "flash_attn_ext backward: one sequence stream");
 
-    // with grad sinks only K/V's last rows carry a gradient: from kv0 on, and nothing to K/V itself
+    // with grad sinks only K/V's last rows carry a gradient: from kv0 on, and nothing to K/V itself; the masked tail after
+    // the sinks' rows (ggml_flash_attn_ext_set_grad_tail) is computed with them and routed to no one
     const bool sunk = tensor->src[GGML_FA_SRC_K_CUR] != NULL;
-    int64_t kv0 = sunk ? k->ne[1] - tensor->src[GGML_FA_SRC_K_CUR]->ne[2] - (tensor->src[GGML_FA_SRC_K_TAP] ? tensor->src[GGML_FA_SRC_K_TAP]->ne[2] : 0) : 0;
+    const int64_t tail = sunk ? ggml_get_op_params_i32(tensor, 6) : 0;
+    const int64_t n_keys = rows ? rows->ne[0] : k->ne[1];
+    int64_t kv0 = sunk ? n_keys - tail - tensor->src[GGML_FA_SRC_K_CUR]->ne[2] - (tensor->src[GGML_FA_SRC_K_TAP] ? tensor->src[GGML_FA_SRC_K_TAP]->ne[2] : 0) : 0;
     if (sunk) {
         size_t is = 0;
         dk_needed = ggml_backward_needs_grad(cgraph, grads_needed, tensor->src[GGML_FA_SRC_K_TAP], &is) || ggml_backward_needs_grad(cgraph, grads_needed, tensor->src[GGML_FA_SRC_K_CUR], &is);
@@ -7308,11 +7397,13 @@ static void ggml_flash_attn_ext_backward(
         // gradient, so the K/V gradient is one row, never the window: dQ alone still reads every cached row, as the forward
         // does (one labelled row at 32k cached: 103 ms of FLASH_ATTN_BACK writing dK/dV for all 32k rows, the M5 0.8B)
         if (!sunk && !dk_needed && !dv_needed) {
-            kv0 = k->ne[1] - 1;
+            kv0 = n_keys - 1;
         }
-        struct ggml_tensor * b = ggml_flash_attn_back(ctx, q, k, v, mask, grad, scale, kv0);
-        // views of the packed result: dQ shaped like q, dK/dV like k/v from row kv0
-        const int64_t L = k->ne[1] - kv0;
+        // a cache read through a list is a constant to the step: only sinks (the list's last rows) take a K/V gradient
+        GGML_ASSERT((rows == NULL || sunk || (!dk_needed && !dv_needed)) && "flash_attn_ext backward through kv_rows: K/V gradients go to grad sinks");
+        struct ggml_tensor * b = ggml_flash_attn_back(ctx, q, k, v, rows, mask, grad, scale, kv0);
+        // views of the packed result: dQ shaped like q, dK/dV like k/v from key kv0
+        const int64_t L = n_keys - kv0;
         struct ggml_tensor * dq = ggml_view_3d(ctx, b, q->ne[0], q->ne[1], q->ne[2], q->ne[0]*sizeof(float), q->ne[0]*q->ne[1]*sizeof(float),
                 ggml_flash_attn_back_offset(b, 0));
         struct ggml_tensor * dk = ggml_view_3d(ctx, b, k->ne[0], L, k->ne[2], k->ne[0]*sizeof(float), k->ne[0]*L*sizeof(float),
@@ -7320,7 +7411,7 @@ static void ggml_flash_attn_ext_backward(
         struct ggml_tensor * dv = ggml_view_3d(ctx, b, v->ne[0], L, v->ne[2], v->ne[0]*sizeof(float), v->ne[0]*L*sizeof(float),
                 ggml_flash_attn_back_offset(b, 2));
         if (dq_needed) {
-            ggml_add_or_set(ctx, cgraph, isrc0, ggml_reshape_4d(ctx, ggml_cont(ctx, dq), q->ne[0], q->ne[1], q->ne[2], q->ne[3]));
+            ggml_add_or_set(ctx, cgraph, isrc0, ggml_fa_back_dq(ctx, dq, q_src));
         }
         ggml_fa_back_route_kv(ctx, cgraph, grads_needed, tensor, 0, dk, isrc1, dk_needed);
         ggml_fa_back_route_kv(ctx, cgraph, grads_needed, tensor, 1, dv, isrc2, dv_needed);
@@ -7401,7 +7492,7 @@ static void ggml_flash_attn_ext_backward(
     }
 
     if (dq_needed) {
-        ggml_add_or_set(ctx, cgraph, isrc0, ggml_reshape_4d(ctx, ggml_cont(ctx, dq), q->ne[0], q->ne[1], q->ne[2], q->ne[3]));
+        ggml_add_or_set(ctx, cgraph, isrc0, ggml_fa_back_dq(ctx, dq, q_src));
     }
     // the tiles from t0 joined, then their rows from kv0 ([D, M - kv0, Hkv])
     for (int part = 0; part < 2; ++part) {
@@ -7510,6 +7601,47 @@ static bool ggml_backward_reaches_src(const struct ggml_tensor * node, int j) {
 
 // Returns NULL, or why the gradients it formed break the backward's contract (each source that
 // needs a gradient receives one of its own shape): the graph is then refused, never computed.
+// VIEW gradients are F32, even for packed sources. Share the representability
+// check between graph admission and expansion, before any narrowing to ACC.
+struct ggml_view_gradient {
+    size_t offset, nb1, nb2, nb3;
+    bool rows, acc;
+    int before, after;
+};
+
+static const char * ggml_plan_view_gradient(const struct ggml_tensor * view, struct ggml_view_gradient * plan) {
+    const struct ggml_tensor * src = view->src[0];
+    const size_t block = ggml_type_size(src->type);
+    const size_t scale = sizeof(float) * ggml_blck_size(src->type);
+    size_t offset;
+    memcpy(&offset, view->op_params, sizeof(offset));
+    size_t * fields[] = { &plan->offset, &plan->nb1, &plan->nb2, &plan->nb3 };
+    for (int i = 0; i < 4; ++i) {
+        const size_t bytes = i == 0 ? offset : view->nb[i];
+        if (bytes % block || bytes / block > SIZE_MAX / scale) {
+            return "view gradient cannot address whole blocks";
+        }
+        *fields[i] = (bytes / block) * scale;
+    }
+    plan->acc = plan->offset < GGML_ACC_OFFSET_LIMIT && plan->nb1 <= INT32_MAX &&
+                plan->nb2 <= INT32_MAX && plan->nb3 <= INT32_MAX;
+    plan->rows = false;
+    // Padding full rows writes a first gradient once, without a full zero
+    // tensor. Row coordinates also cover views beyond ACC's byte limit.
+    if (ggml_is_matrix(src) && ggml_is_matrix(view) && ggml_is_contiguous(src) &&
+            ggml_is_contiguous(view) && src->ne[0] == view->ne[0] && src->ne[0] <= INT32_MAX &&
+            src->ne[1] <= INT32_MAX && src->nb[1] && offset % src->nb[1] == 0) {
+        const size_t first = offset / src->nb[1];
+        if (first > (size_t) src->ne[1] || view->ne[1] > src->ne[1] - (int64_t) first) {
+            return "view gradient rows outside source";
+        }
+        plan->rows = true;
+        plan->before = (int) first;
+        plan->after = (int) (src->ne[1] - first - view->ne[1]);
+    }
+    return plan->rows || plan->acc ? NULL : "strided view gradient exceeds ACC parameters";
+}
+
 static const char * ggml_compute_backward(
         struct ggml_context * ctx, struct ggml_cgraph * cgraph, int i, const bool * grads_needed) {
     struct ggml_tensor * tensor = cgraph->nodes[i];
@@ -7801,29 +7933,17 @@ static const char * ggml_compute_backward(
         } break;
         case GGML_OP_VIEW: {
             if (src0_needs_grads) {
-                size_t offset;
-
-                memcpy(&offset, tensor->op_params, sizeof(offset));
-
-                size_t nb1 = tensor->nb[1];
-                size_t nb2 = tensor->nb[2];
-                size_t nb3 = tensor->nb[3];
-
-                if (src0->type != GGML_TYPE_F32) {
-                    // The gradient is F32 even when the viewed source stores quantized blocks.
-                    size_t ng = sizeof(float) * ggml_blck_size(src0->type);
-                    size_t n0 = ggml_type_size(src0->type);
-                    GGML_ASSERT(offset % n0 == 0);
-                    GGML_ASSERT(nb1 % n0 == 0);
-                    GGML_ASSERT(nb2 % n0 == 0);
-                    GGML_ASSERT(nb3 % n0 == 0);
-                    offset = (offset / n0) * ng;
-                    nb1 = (nb1 / n0) * ng;
-                    nb2 = (nb2 / n0) * ng;
-                    nb3 = (nb3 / n0) * ng;
+                struct ggml_view_gradient layout;
+                const char * why = ggml_plan_view_gradient(tensor, &layout);
+                if (why) {
+                    return why;
                 }
-
-                ggml_acc_or_set(ctx, cgraph, isrc0, grad, nb1, nb2, nb3, offset);
+                if (layout.rows && (!layout.acc || !cgraph->grads[isrc0])) {
+                    ggml_add_or_set(ctx, cgraph, isrc0,
+                        ggml_pad_ext(ctx, grad, 0, 0, layout.before, layout.after, 0, 0, 0, 0));
+                } else {
+                    ggml_acc_or_set(ctx, cgraph, isrc0, grad, layout.nb1, layout.nb2, layout.nb3, layout.offset);
+                }
             }
         } break;
         case GGML_OP_PERMUTE: {
@@ -8291,52 +8411,112 @@ void ggml_build_forward_order(struct ggml_cgraph * cgraph, struct ggml_tensor * 
 // returns the first one it cannot pass through (with why), else NULL. ggml_build_backward_expand
 // and ggml_graph_backward_refusal share it, so a caller that must not abort (a training request
 // on a serving process) refuses exactly the graphs the build would.
+// The sources of `node` its gradient never flows back to, whatever the graph (shapes, indices, positions, routing).
+static void ggml_backward_ignored_srcs(const struct ggml_tensor * node, bool ignore_src[GGML_MAX_SRC]) {
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        ignore_src[j] = false;
+    }
+    switch (node->op) {
+        // gradients in node->src[0] for one reason or another have no effect on output gradients
+        case GGML_OP_IM2COL:      // only used for its shape
+        case GGML_OP_IM2COL_BACK: // same as IM2COL
+            ignore_src[0] = true;
+            break;
+        case GGML_OP_UNARY: {
+            const enum ggml_unary_op uop = ggml_get_unary_op(node);
+            // SGN and STEP unary ops are piecewise constant
+            if (uop == GGML_UNARY_OP_SGN || uop == GGML_UNARY_OP_STEP) {
+                ignore_src[0] = true;
+            }
+        } break;
+
+        // a 0 / -inf mask of the picked cells: piecewise constant in every source, so no gradient reaches any (Continuum)
+        case GGML_OP_TOP_K_MASK:
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                ignore_src[j] = true;
+            }
+            break;
+
+        // gradients in node->src[1] for one reason or another have no effect on output gradients
+        case GGML_OP_CPY:           // gradients in CPY target are irrelevant
+        case GGML_OP_GET_ROWS:      // row indices not differentiable
+        case GGML_OP_GET_ROWS_BACK: // same as for GET_ROWS
+        case GGML_OP_ROPE:          // positions not differentiable
+            ignore_src[1] = true;
+            break;
+
+        // the routing (I32 ids) and the gather's expert pointer table (I64) are not
+        // differentiable; the experts and the activations are
+        case GGML_OP_MUL_MAT_ID:
+            ignore_src[2] = true;
+            ignore_src[3] = true;
+            break;
+
+        default:
+            break;
+    }
+}
+
+// Which nodes need a gradient: those that depend on a trained parameter AND lie on a path to the loss (Continuum fork).
+// Depending alone is not enough: a score that only ranks (qwen4exp's lightning indexer, read by an I32 top-k whose picks
+// build the attention mask) depends on her adapters but no gradient reaches it, so it needs no backward; the forward-only
+// rule refused every lesson on it (the 5090, 2026-12-08: "no backward through LIGHTNING_INDEXER", indexer_score-7).
+// A parameter, a loss and a tensor flagged for its gradient need one whatever the graph, as before.
 static struct ggml_tensor * ggml_backward_mark(const struct ggml_cgraph * cgraph, bool * grads_needed, const char ** why) {
+    const size_t size = cgraph->visited_hash_set.size;
+    bool * depends = calloc(size, sizeof(bool));
+    bool * reaches = calloc(size, sizeof(bool));
+    bool ignore_src[GGML_MAX_SRC];
+    struct ggml_tensor * refused = NULL;
+
+    // forward: what a parameter (or a flagged tensor) feeds
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         struct ggml_tensor * node = cgraph->nodes[i];
-
         if (node->type == GGML_TYPE_I32) {
             continue;
         }
-
-        bool node_needs_grad = (node->flags & (GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_LOSS | GGML_TENSOR_FLAG_GRAD)) != 0;
-        bool ignore_src[GGML_MAX_SRC] = {false};
-        switch (node->op) {
-            // gradients in node->src[0] for one reason or another have no effect on output gradients
-            case GGML_OP_IM2COL:      // only used for its shape
-            case GGML_OP_IM2COL_BACK: // same as IM2COL
-                ignore_src[0] = true;
-                break;
-            case GGML_OP_UNARY: {
-                const enum ggml_unary_op uop = ggml_get_unary_op(node);
-                // SGN and STEP unary ops are piecewise constant
-                if (uop == GGML_UNARY_OP_SGN || uop == GGML_UNARY_OP_STEP) {
-                    ignore_src[0] = true;
-                }
-            } break;
-
-            // gradients in node->src[1] for one reason or another have no effect on output gradients
-            case GGML_OP_CPY:           // gradients in CPY target are irrelevant
-            case GGML_OP_GET_ROWS:      // row indices not differentiable
-            case GGML_OP_GET_ROWS_BACK: // same as for GET_ROWS
-            case GGML_OP_ROPE:          // positions not differentiable
-                ignore_src[1] = true;
-                break;
-
-            // the routing (I32 ids) and the gather's expert pointer table (I64) are not
-            // differentiable; the experts and the activations are
-            case GGML_OP_MUL_MAT_ID:
-                ignore_src[2] = true;
-                ignore_src[3] = true;
-                break;
-
-            default:
-                break;
+        bool d = (node->flags & (GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_LOSS | GGML_TENSOR_FLAG_GRAD)) != 0;
+        ggml_backward_ignored_srcs(node, ignore_src);
+        for (int j = 0; j < GGML_MAX_SRC && !d; ++j) {
+            d = node->src[j] && !ignore_src[j] && depends[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])];
         }
+        depends[ggml_hash_find(&cgraph->visited_hash_set, node)] = d;
+    }
+    // backward: what the loss is computed from, through sources a gradient flows to
+    for (int i = cgraph->n_nodes - 1; i >= 0; --i) {
+        struct ggml_tensor * node = cgraph->nodes[i];
+        const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
+        reaches[ihash] = reaches[ihash] || (node->flags & GGML_TENSOR_FLAG_LOSS);
+        if (!reaches[ihash] || node->type == GGML_TYPE_I32) {
+            continue;
+        }
+        ggml_backward_ignored_srcs(node, ignore_src);
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            if (node->src[j] && !ignore_src[j]) {
+                reaches[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])] = true;
+            }
+        }
+    }
+
+    for (int i = 0; i < cgraph->n_nodes && !refused; ++i) {
+        struct ggml_tensor * node = cgraph->nodes[i];
+        if (node->type == GGML_TYPE_I32) {
+            continue;
+        }
+        const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
+        GGML_ASSERT(ihash != GGML_HASHSET_FULL);
+        GGML_ASSERT(ggml_bitset_get(cgraph->visited_hash_set.used, ihash));
+        const bool flagged = (node->flags & (GGML_TENSOR_FLAG_PARAM | GGML_TENSOR_FLAG_LOSS | GGML_TENSOR_FLAG_GRAD)) != 0;
+        if (!flagged && !(depends[ihash] && reaches[ihash])) {
+            continue;
+        }
+        ggml_backward_ignored_srcs(node, ignore_src);
+        bool from_src = false;
+        for (int j = 0; j < GGML_MAX_SRC && !refused; ++j) {
             if (!node->src[j] || ignore_src[j] || !grads_needed[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])]) {
                 continue;
             }
+            from_src = true;
             // A gradient is F32 whatever its tensor's type. A quantized source is admitted where
             // the backward only re-shapes the gradient or casts its tile to F32 (a training graph
             // that attends to a q8_0 cache in place, as serving does); every other op needs float.
@@ -8345,34 +8525,42 @@ static struct ggml_tensor * ggml_backward_mark(const struct ggml_cgraph * cgraph
             if (!(node->src[j]->type == GGML_TYPE_F32 || node->src[j]->type == GGML_TYPE_F16 ||
                     (shapes_only && ggml_is_quantized(node->src[j]->type)))) {
                 *why = "a source it must differentiate is neither F32 nor F16";
-                return node;
+                refused = node;
             }
-            node_needs_grad = true;
-            break;
         }
-        if (!node_needs_grad) {
+        if (refused || (!flagged && !from_src)) {
             continue;
         }
-
+        if (from_src && node->op == GGML_OP_VIEW) {
+            struct ggml_view_gradient layout;
+            const char * issue = ggml_plan_view_gradient(node, &layout);
+            if (issue) {
+                *why = issue;
+                refused = node;
+                break;
+            }
+        }
         if (!ggml_node_has_backward(node)) {
             *why = "its op has no backward, or it is an in-place write";
-            return node;
+            refused = node;
+            continue;
         }
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (node->src[j] && !ignore_src[j] && grads_needed[ggml_hash_find(&cgraph->visited_hash_set, node->src[j])] &&
                     !ggml_backward_reaches_src(node, j)) {
                 *why = "its backward gives no gradient to a source that needs one (a MoE's experts, a softmax mask, "
                        "rope frequency factors or loss labels)";
-                return node;
+                refused = node;
+                break;
             }
         }
-
-        const size_t ihash = ggml_hash_find(&cgraph->visited_hash_set, node);
-        GGML_ASSERT(ihash != GGML_HASHSET_FULL);
-        GGML_ASSERT(ggml_bitset_get(cgraph->visited_hash_set.used, ihash));
-        grads_needed[ihash] = true;
+        if (!refused) {
+            grads_needed[ihash] = true;
+        }
     }
-    return NULL;
+    free(depends);
+    free(reaches);
+    return refused;
 }
 
 struct ggml_tensor * ggml_graph_backward_refusal(const struct ggml_cgraph * cgraph, const char ** why) {
@@ -9201,4 +9389,18 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
     if (p0->poll       != p1->poll       ) return false;
     if (p0->strict_cpu != p1->strict_cpu ) return false;
     return memcmp(p0->cpumask, p1->cpumask, GGML_MAX_N_THREADS) == 0;
+}
+
+// Continuum fork (paged tensors)
+void ggml_set_pages(struct ggml_tensor * t, struct ggml_tensor * table, uint64_t page_bytes) {
+    GGML_ASSERT(t->view_src == NULL && "pages belong to the tensor every view resolves to");
+    GGML_ASSERT(table == NULL || (table->type == GGML_TYPE_I64 && page_bytes > 0 && ggml_nbytes(t) % page_bytes == 0 &&
+                                  (uint64_t) ggml_nelements(table) == ggml_nbytes(t) / page_bytes));
+    t->pages      = table;
+    t->page_bytes = table ? page_bytes : 0;
+}
+
+const struct ggml_tensor * ggml_paged_root(const struct ggml_tensor * t) {
+    const struct ggml_tensor * root = t->view_src ? t->view_src : t;
+    return root->pages ? root : NULL;
 }

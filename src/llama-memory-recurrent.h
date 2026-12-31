@@ -4,6 +4,8 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include "ggml-cpp.h"
+
 #include <map>
 #include <set>
 #include <vector>
@@ -42,7 +44,7 @@ public:
             bool embd_all) override;
 
     llama_memory_context_ptr init_full() override;
-    llama_memory_context_ptr init_full_single_stream(uint32_t rows) override { (void) rows; return init_full(); } // recurrent state has no rows to bound
+    llama_memory_context_ptr init_full_single_stream(const llama_planned_step & step) override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
     bool has_pending_update() const override { return false; }
@@ -74,6 +76,9 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
+
+    // what state_write writes for a sequence that holds one cell, whether or not it holds one yet
+    size_t state_cell_bytes() const;
 
     uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
     uint32_t size = 0; // total number of cells, shared across all sequences
@@ -110,19 +115,45 @@ public:
     void persona_commit_checkpoint_rows(llama_seq_id seq_id, llama_persona_checkpoint_blocks & out);
     llama_persona_move persona_check_rewind_rows(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in) const;
     void persona_commit_rewind_rows(llama_seq_id seq_id, const llama_persona_checkpoint_blocks & in);
+    // llama-persona-share.cpp: a checkpoint's rows placed in a free cell as an empty sequence's state
+    llama_persona_move persona_check_share_rows(llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot) const;
+    void persona_commit_share_rows(llama_seq_id her, const llama_persona_checkpoint_blocks & head, llama_persona_slot & slot);
 
     // Her recurrent state by pointer (llama-persona-recurrent-storage.cpp, UNIFIED-PAGING slice 2c): on the Core's one
     // cell each layer's r, s and p tensors are exactly her rows, so binding her points them at her storage and parking
     // her points them back; no row is copied.
     bool persona_by_pointer() const;
-    std::vector<ggml_tensor *> persona_tensors() const; // per layer r, s, p (nullptr where absent), layer-major
+    // her rows per cell in each state tensor: every rollback group, or one under replay (the pending columns are in r,
+    // and a rollback is applied by the step that verifies, so between steps her state is one row)
+    uint32_t persona_groups() const;
+    // every state tensor a mind's cell is made of, layer-major, persona_parts per layer: r, s, p (the PLE conv history) and,
+    // under rs_replay, spk, spv, spgb (the pending GDN inputs); nullptr where absent. The one list every move, checkpoint,
+    // file and the walk's accumulator follow, so no state of hers is left behind in a cell another mind takes next.
+    // Built once at construction (a view rewires the tensors' data, never the tensors), so a commit reads it unallocated.
+    static constexpr size_t persona_parts = 6;
+    // Maps a slot in persona_tensors() to its gradient source. A replay input
+    // travels with the cell but never carries an adjoint across tiles.
+    const ggml_tensor * persona_gradient_source(size_t slot) const;
+    const std::vector<ggml_tensor *> & persona_tensors() const { return persona_list; }
+    // bytes of her rows of `t` in every snapshot group (0 for nullptr), and her blocks' rows sized to them (0 without state)
+    size_t persona_rows_bytes(const ggml_tensor * t) const;
+    bool   persona_checkpoint_spans(std::vector<size_t> & bytes) const override;
+    void   persona_reserve(std::vector<llama_persona_rows> & rows, bool has_state) const;
+    bool   persona_rows_whole(const std::vector<llama_persona_rows> & rows) const;
+    // the shape a mind's storage takes: at one cell the tensors whole; at more, her one cell's rows of each state tensor in
+    // every snapshot group, as metadata held in `ctx`
+    struct persona_slot { ggml_context_ptr ctx; std::vector<ggml_tensor *> t; };
+    persona_slot persona_slot_tensors() const;
     void persona_view(llama_rs_storage * storage);
     void persona_copy_with(const llama_persona_copier * copier) override;
+    // Continuum: a step's graph rewrites every cell of its range, a sequence's outside its ubatch included (find_slot
+    // gathers the step's cells), so that sequence's next CPU access waits for the step too (llama-device-fences.h)
+    void persona_fences_with(llama_device_fences * fences) override { persona_fences = fences; }
+    void persona_fence_range() const;
     bool persona_copies_queued() const; // every state tensor's copy runs on its device's queue
     bool persona_clear_view(); // zero what the memory reads now, never a parked mind's storage
-    size_t persona_storage_bytes() const override;
+    size_t persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) const override;
     bool persona_storage_viewable() const override;
-    llama_persona_move persona_reserve_storage(llama_persona_blocks & blocks) const override;
     llama_persona_move persona_attach_storage(llama_persona_blocks & blocks, void * base, size_t bytes) const override;
 
     // an undo of a draft is pending on this sequence: its next read takes a snapshot group, not the
@@ -181,11 +212,14 @@ public:
 
 private:
     uint32_t protected_first = 0, protected_count = 0;
+    llama_device_fences * persona_fences = nullptr; // the context's owner of waiting on the device
 
     // this memory's persona layout fingerprint, computed once at construction (the allocation layout is immutable)
     uint64_t persona_layout_id = 0;
     uint64_t compute_persona_layout() const;
-    std::vector<llama_persona_memory> persona_own;        // per layer r, s, p: this memory's own, before its first view
+    std::vector<ggml_tensor *> persona_collect() const; // the list persona_tensors() holds, from the allocated tensors
+    std::vector<ggml_tensor *>        persona_list;       // persona_tensors()
+    std::vector<llama_persona_memory> persona_own;        // per entry of persona_tensors(): this memory's own, before its first view
     llama_rs_storage *                persona_viewed = nullptr; // the mind's storage this memory views now, or nullptr
     const llama_persona_copier *      persona_copier = nullptr; // how her rows move without storage of her own (the context's)
     //const llama_model & model;
@@ -222,6 +256,11 @@ public:
     // used to create a full-cache or update context
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem);
+
+    // Continuum: one sequence's planned step: its own state gathered, nobody else's and none zeroed
+    llama_memory_recurrent_context(
+            llama_memory_recurrent * mem,
+            const llama_planned_step & step);
 
     // used to create a batch processing context from a batch
     llama_memory_recurrent_context(
@@ -281,4 +320,5 @@ private:
     //
 
     const bool is_full = false;
+    const bool planned = false; // Continuum: a planned step has shapes and no batch
 };

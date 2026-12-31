@@ -1,5 +1,7 @@
 #include "llama-context.h"
 
+#include <utility>
+
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -166,6 +168,13 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// Continuum fork
+static const llm_fused_op_probe llm_fused_op_indexer_rows_probe = {
+    /*.op               =*/ LLM_FUSED_OP_INDEXER_ROWS,
+    /*.name             =*/ "lightning indexer over pooled rows",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -240,6 +249,8 @@ llama_context::llama_context(
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
     cparams.ctx_other = nullptr;
+
+    persona_pool_minds = persona_pool_minds_at_creation(params.n_seq_step, cparams.n_seq_max); // Continuum (llama-context-persona.cpp)
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
@@ -322,10 +333,21 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // Continuum fork: only the k-pool indexer models gather pooled keys, skip the probe for the others
+    cparams.fused_indexer_rows = true;
+    cparams.auto_fixr          = hparams.indexer_kpool > 0;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // Independent embedding windows have no prefix to retain or read. A
+    // stateful pooled session still needs every cache write, even at width 1.
+    cparams.direct_pool = params.independent_embeddings && cparams.embeddings_only &&
+        model.arch == LLM_ARCH_QWEN3 && cparams.causal_attn && params.n_seq_max == 1 &&
+        !params.kv_unified && !params.ctx_other && cparams.n_ubatch == cparams.n_batch &&
+        params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16;
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -514,7 +536,10 @@ llama_context::llama_context(
 
         // graph outputs buffer
         {
-            if (output_reserve(params.n_seq_max) < params.n_seq_max) {
+            // Quote the same output space the first full pooled batch requests.
+            const uint32_t rows = params.independent_embeddings && cparams.embeddings_only
+                ? cparams.n_outputs_max : params.n_seq_max;
+            if (output_reserve(rows) < rows) {
                 throw std::runtime_error("failed to reserve initial output buffer");
             }
 
@@ -535,7 +560,12 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        if (!cparams.direct_pool) {
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
+        if (memory) {
+            memory->persona_fences_with(&fences); // Continuum: the step view and a step's moved cells wait through the one owner
+        }
     }
 
     // init backends
@@ -667,6 +697,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
 
         auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        if (!gf && fused_unsupported(probe.op)) { // Continuum (llama-context-supported.cpp): no backend computes it
+            enabled = false;
+            LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
+            return;
+        }
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -731,6 +766,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_fixr) {
+        resolve(llm_fused_op_indexer_rows_probe, cparams.fused_indexer_rows);
+        cparams.auto_fixr = false;
     }
 }
 
@@ -802,7 +842,7 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    const uint32_t n_seqs = cparams.n_seq_max;
+    const uint32_t n_seqs = persona_pool_reserve_seqs(); // Continuum (llama-context-persona.cpp): the minds a step carries
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
@@ -1869,6 +1909,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    persona_reserve_grow(); // Continuum (llama-context-persona.cpp): a paged reserve follows the rows reached
 
     routing_capture_fit(ubatch.n_tokens); // Continuum: the routing capture holds this graph's rows (llama-lived-routing.cpp)
     graph_slot_enter(ubatch); // Continuum: this mind's own slot, where her kept graph is (llama-graph-slots.cpp)
@@ -2027,7 +2068,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     // always use non-causal attention for encoder graphs
     // TODO: this is a tmp solution until we have a proper way to support enc-dec models
     //       ref: https://github.com/ggml-org/llama.cpp/pull/12181#issuecomment-2730451223
-    cparams.causal_attn = false;
+    // decode() also uses this single-batch path for a cacheless decoder.
+    cparams.causal_attn = cparams.direct_pool && causal_attn_org;
 
     ggml_status status;
     const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_ENCODER, nullptr, status);
@@ -2213,6 +2255,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (seq_adapters_refuse(batch_inp)) { // Continuum: a token under two sequences' different sets (llama-adapter-seq.cpp)
         return -1;
     }
+    if (persona_pool_refuses(batch_inp)) { // Continuum: more minds than the pool's owner said a step carries
+        return -1;
+    }
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2231,7 +2276,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     const bool has_embd_row = !batch_inp.tokens.empty() && batch_inp.tokens[0].embd_row >= 0;
-    if (has_embd_row && !supports_embd_row()) {
+    if (has_embd_row && !(batch_inp.device_rows ? device_rows_readable(batch_inp) : supports_embd_row())) { // Continuum: rows of the caller's own
         LLAMA_LOG_ERROR("%s: this context cannot read embd rows (needs a DFlash/DSpark decoder and a layer input device buffer in ctx_other)\n", __func__);
         return -1;
     }
@@ -2412,7 +2457,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_tokens_prev  = 0;
 
     // ordering for the layer input device buffer
-    llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
+    llama_context * inject_src     = has_embd_row && !batch_inp.device_rows ? cparams.ctx_other : nullptr;
+    device_rows_scope rows_scope{*this, has_embd_row ? batch_inp.device_rows : nullptr}; // Continuum
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
@@ -2492,6 +2538,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 memory->seq_rm(s, pos_min[s], -1);
             }
 
+            if (std::exchange(opt_step_refused, false)) {
+                return 3; // a refused lesson, not a failed device (llama.h)
+            }
             switch (status) {
                 case GGML_STATUS_ABORTED:      return  2;
                 case GGML_STATUS_ALLOC_FAILED: return -2;
@@ -3170,6 +3219,8 @@ ggml_cgraph * llama_context::graph_reserve(
         }
     }
 
+    if (!graph_supported(gf)) { return nullptr; } // Continuum (llama-context-supported.cpp): the graph the scheduler splits
+
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
@@ -3205,7 +3256,7 @@ llm_graph_params llama_context::graph_params(
         /*.moe_cache   =*/ moe_cache.get(),
         /*.lm_head_coarse =*/ lm_head_coarse ? lm_head_coarse->tensor() : nullptr,
         /*.layer_inp_dev =*/ layer_inp_dev,
-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+        /*.layer_inp_src =*/ rows_read.now() ? rows_read.now() : supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
@@ -3216,6 +3267,7 @@ llm_graph_params llama_context::graph_params(
     };
     opt_graph_params(params, ubatch); // Continuum: the shadow, its rows and the streams (llama-context-opt.cpp)
     seq_adapters_graph_params(params, ubatch); // Continuum: each sequence's adapter set (llama-adapter-seq.cpp)
+    params.device_rows = rows_read.id(); // Continuum (llama-device-rows.h)
     return params;
 }
 
@@ -3398,32 +3450,6 @@ llm_graph_cb llama_context::graph_get_cb() const {
 //
 // state save/load
 //
-
-class llama_io_write_dummy : public llama_io_write_i {
-public:
-    llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
-
-    void write(const void * /* src */, size_t size) override {
-        size_written += size;
-    }
-
-    void write_tensor(ggml_tensor * /* tensor */, size_t /* offset */, size_t size) override {
-        if (skip_tensors) {
-            return;
-        }
-
-        size_written += size;
-    }
-
-    size_t n_bytes() override {
-        return size_written;
-    }
-
-private:
-    const bool skip_tensors;
-
-    size_t size_written = 0;
-};
 
 class llama_io_write_host : public llama_io_write_i {
 public:
@@ -4341,6 +4367,8 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.n_seq_step                  =*/ 0,
+        /*.independent_embeddings      =*/ false,
     };
 
     return result;
