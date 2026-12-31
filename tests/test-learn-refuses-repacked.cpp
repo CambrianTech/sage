@@ -85,7 +85,7 @@ static bool check(common_params params, bool repack, layout expect) {
 
     // the core's entry (core/llama/learn_boundary.cpp): a whole-reply commit graph, measured dry
     size_t bytes = 0;
-    const bool measured = ok && llama_opt_measure_shadow_graph(ctx, lopt, 16, 64, count_bytes, &bytes);
+    const bool measured = ok && llama_opt_measure_shadow_graph(ctx, lopt, 0, 16, 64, count_bytes, &bytes);
     const std::string measure_why = ctx && llama_opt_failure(ctx) ? llama_opt_failure(ctx) : "";
     if (ok && refuse_expected && (measured || !names(measure_why.c_str(), buft))) {
         fprintf(stderr, "FAIL default: the measure was not refused naming %s (failure: %s)\n", buft, measure_why.c_str());
