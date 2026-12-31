@@ -34,7 +34,7 @@ bool viewable(const std::vector<ggml_tensor *> & own);
 // How a memory reads a mind's storage: moves copy her changed rows (`copied`); it reads her rows where they lie, wrapped
 // for the device whole (`whole`: small storage, her recurrent state); or a page at a time as her rows reach each page
 // (`by_page`: a paged K/V cache, whose storage is her whole window and is never made resident whole).
-enum class viewing { copied, whole, by_page };
+enum class viewing { copied, whole, by_page, archive };
 
 // Her storage over `base..base+n`, memory the caller owns (her mapped file), laid out the same on every device. Where
 // the device wraps host memory (`ggml_backend_dev_buffer_from_host_ptr`; Metal: newBufferWithBytesNoCopy) the memory

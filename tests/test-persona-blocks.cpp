@@ -25,6 +25,12 @@
 #include <new>
 #include <cmath>
 #include <cerrno>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1228,7 +1234,14 @@ int main(int argc, char ** argv) {
         const std::string nowhere = (scratch("no-dir") / "a.cpb").string();
         require_move(st(llama_persona_write_file(saved, nowhere.c_str(), 7)), llama_persona_move::io_error, "a write into no directory");
         const llama_persona_io_receipt failed = llama_persona_last_io_failure(saved);
-        require(failed.step == LLAMA_PERSONA_IO_OPEN && failed.os_error == ENOENT, "the failed write names its open and ENOENT");
+        // The Windows publication lease opens with CreateFileA. Missing parents
+        // and missing leaf files have distinct OS codes on that path.
+#ifdef _WIN32
+        constexpr int missing_parent = ERROR_PATH_NOT_FOUND;
+#else
+        constexpr int missing_parent = ENOENT;
+#endif
+        require(failed.step == LLAMA_PERSONA_IO_OPEN && failed.os_error == missing_parent, "the failed write names its open and missing parent");
         require_move(st(llama_persona_write_file(saved, path.c_str(), 7)), llama_persona_move::done, "a written once more");
         require(llama_persona_last_io_failure(saved).step == LLAMA_PERSONA_IO_NONE, "a good write clears the failure");
         llama_persona_free(saved);

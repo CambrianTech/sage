@@ -20,7 +20,9 @@
 // Physical rows between planes in attached storage. Logical tensors retain the live stream shape.
 namespace llama_persona_view {
 struct plane_pitch {
-    explicit plane_pitch(uint32_t capacity) : rows(capacity) {}
+    enum class use { writable, source_only };
+    explicit plane_pitch(uint32_t capacity, use access = use::writable) : role(access), rows(capacity) {}
+    use role;
     uint32_t rows;
 };
 }

@@ -156,7 +156,8 @@ llama_persona_move llama_memory_recurrent::persona_attach_storage(llama_persona_
         return llama_persona_move::stream_not_empty;
     }
     return llama_persona_view::attach(persona_slot_tensors().t, base, bytes,
-        persona_by_pointer() ? llama_persona_view::viewing::whole : llama_persona_view::viewing::copied, blocks.rs.storage.own);
+        blocks.kv.storage.pitch && blocks.kv.storage.pitch->role == llama_persona_view::plane_pitch::use::source_only ?
+        llama_persona_view::viewing::copied : persona_by_pointer() ? llama_persona_view::viewing::whole : llama_persona_view::viewing::copied, blocks.rs.storage.own);
 }
 
 llama_memory_recurrent::~llama_memory_recurrent() {

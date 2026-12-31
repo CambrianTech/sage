@@ -1180,8 +1180,30 @@ extern "C" {
     // generation) is read as one holding her rows: the migration of minds a format-1 stop preserved. file_mismatch and
     // io_error leave her as she was. Bind her afterwards as after a save.
     LLAMA_API int32_t llama_persona_write_file(const struct llama_persona * persona, const char * path, uint64_t generation);
+    // Quote both extents without attaching pages or changing the blocks. A short source
+    // can only supply its occupied rows. It must never back a live writable tensor.
+    struct llama_persona_storage_plan {
+        size_t source_bytes;
+        size_t writable_bytes;
+        uint32_t source_rows;
+        uint32_t occupied_rows;
+        bool grow;
+    };
+    LLAMA_API int32_t llama_persona_plan_file(const struct llama_context * ctx, struct llama_persona * persona, const char * path, uint64_t generation, struct llama_persona_storage_plan * plan);
+
     // Check the record before opening its mapped storage. On success the fresh blocks retain
     // its physical plane pitch for attach. read_file still checks the record before commit.
+    // The driver describes a disjoint immutable source over a smaller mapping.
+    // Only fresh, unbound destination blocks may move with it to a worker. Keep
+    // both mappings leased, the destination exclusive, and the original durable
+    // until publication. No live context is touched by the worker.
+    struct llama_persona_source;
+    LLAMA_API int32_t llama_persona_source_init(const struct llama_context * ctx, struct llama_persona * destination,
+            const void * base, size_t bytes, uint32_t rows, struct llama_persona_source ** out);
+    LLAMA_API int32_t llama_persona_read_expanded(struct llama_persona * destination, const char * path,
+            uint64_t generation, const struct llama_persona_source * source);
+    LLAMA_API void llama_persona_source_free(struct llama_persona_source * source);
+
     LLAMA_API int32_t llama_persona_file_storage(const struct llama_context * ctx, struct llama_persona * persona, const char * path, uint64_t generation, size_t * bytes);
     LLAMA_API int32_t llama_persona_read_file(struct llama_persona * persona, const char * path, uint64_t generation);
 
