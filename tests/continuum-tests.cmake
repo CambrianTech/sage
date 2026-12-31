@@ -297,3 +297,7 @@ target_include_directories(test-frame-permit PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/mtmd ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test-frame-permit PRIVATE Threads::Threads)
 add_test(NAME test-frame-permit COMMAND test-frame-permit)
+
+# Needs a model that streams audio input, so it is built and not registered: a listener's S16 sound, taken part by part,
+# gives the rows of the whole clip.
+llama_build(test-audio-stream-rows.cpp LINK mtmd)

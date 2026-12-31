@@ -489,6 +489,10 @@ struct mtmd_audio_stream_params {
     // with the prompt of its "asr" chat template, LFM3-Audio transcribes live
     const llama_token * prompt;
     size_t              n_prompt;
+
+    // leave the audio markers out of the rows (default: false): a caller that takes the rows of an open stream part by
+    // part puts them around each part itself, see mtmd_audio_stream_get_marker_embd()
+    bool no_markers;
 };
 MTMD_API struct mtmd_audio_stream_params mtmd_audio_stream_params_default(void);
 
@@ -499,6 +503,13 @@ MTMD_API void                mtmd_audio_stream_free(mtmd_audio_stream * stream);
 // samples are PCM F32 at mtmd_get_audio_sample_rate()
 // returns 0 on success, 1 if the stream has ended
 MTMD_API int32_t mtmd_audio_stream_push(mtmd_audio_stream * stream, const float * samples, size_t n_samples);
+
+// the same for PCM S16, read where it lies and converted once, into the stream's own buffer
+MTMD_API int32_t mtmd_audio_stream_push_s16(mtmd_audio_stream * stream, const int16_t * samples, size_t n_samples);
+
+// the rows of the marker that opens (end = false) or closes (end = true) audio in this model, 0 when it has none
+// valid for as long as the stream
+MTMD_API int32_t mtmd_audio_stream_get_marker_embd(const mtmd_audio_stream * stream, bool end, const float ** rows);
 
 // pad the stream so that all pending rows can be produced
 // end = false: the stream stays open (use it on a pause, to get a partial transcript)
