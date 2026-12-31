@@ -16250,6 +16250,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 128, 9, GGML_TYPE_F16, 100, 2049));
     // the Q pass split over key ranges (few rows over a deep window, ggml_metal_op_flash_attn_back_splits): one row and a
     // few rows, a window no range divides evenly, the lesson's keys only, a quantized cache and a scattered row list
+    test_cases.emplace_back(new test_flash_attn_back(256, 24, 4, 8193, 1, GGML_TYPE_Q8_0, 8192));
+    test_cases.emplace_back(new test_flash_attn_back(512, 4, 2, 513, 1, GGML_TYPE_F16, 512));
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 2, 4096, 1, GGML_TYPE_F16, 4096 - 1));
     test_cases.emplace_back(new test_flash_attn_back(256, 16, 4, 3001, 3, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_back(128, 8, 2, 2500, 5, GGML_TYPE_Q4_0, 2500 - 5));
