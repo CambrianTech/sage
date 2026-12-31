@@ -197,6 +197,7 @@ struct mtmd_subcontext {
     // model and backends must outlive the subcontext
     mtmd_subcontext(const mtmd_model & model, mtmd_backends & backends, const mtmd_subctx_params & params);
 
+    bool frame_profile(int width, int height, struct mtmd_frame_profile & profile) const;
     bool encode(mtmd_subctx_encode_params * params);
 
     // reserve the compute buffers for the given batch

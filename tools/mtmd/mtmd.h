@@ -354,19 +354,56 @@ MTMD_API int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
 DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens),
            "use mtmd_encode_chunk() instead");
 
-// Continuum: pixels that are already on the device. `write` fills the projector's own input there and is called once,
-// inside the encode. The caller owns the frame's lease; the target is borrowed for the call: never keep it, never call
-// back into the projector, and finish the write (or order it on `backend`) before returning true.
+// A write owns one permit. Its target is accessible only inside submit,
+// once on the encoding thread. Release the permit even on refusal. The
+// target pointers are never kept by a device adapter. Enqueue on the
+// encoder stream or order the encoder after the write before returning.
+// Keep source, scratch and completion alive until landed (exactly once
+// for each write entered, after the graph joins or failure drains).
 struct ggml_tensor;
 struct ggml_backend;
+// Separable, antialiased Pillow sampling with 22-bit fixed point coefficients.
+// Zero is unspecified and must not select a kernel.
+enum mtmd_frame_filter {
+    MTMD_FRAME_PILLOW_BILINEAR = 1,
+    MTMD_FRAME_PILLOW_BICUBIC = 2,
+};
+// Exact shape after projector preprocessing. No graph, source bytes or
+// backend pointers are borrowed by a preparation worker.
+struct mtmd_frame_profile {
+    int32_t width, height;
+    float mean[3], stddev[3];
+    enum mtmd_frame_filter filter;
+};
+// Read only while installing the projector. Borrowed until mtmd_free.
+MTMD_API struct ggml_backend * mtmd_frame_backend(const mtmd_context * ctx);
+// What the image encoder's compute memory takes now, on every device it uses. It is made for the largest input encoded
+// so far (mtmd_context_params.warmup: for the largest the projector could take), so ask again after an encode.
+// Waits for an encode that is running.
+MTMD_API size_t mtmd_image_compute_bytes(mtmd_context * ctx);
+MTMD_API bool mtmd_describe_frame(const mtmd_context * ctx, const mtmd_input_chunk * chunk,
+                                  struct mtmd_frame_profile * profile);
 struct mtmd_frame_target {
     struct ggml_backend * backend;
-    struct ggml_tensor *  input;  // normalized F32 [width, height, 3, frames]
-    const float *         mean;   // [3], and
-    const float *         stddev; // [3]: the normalization the projector was trained with
+    struct ggml_tensor *  input;
+    const float *         mean;
+    const float *         stddev;
+    enum mtmd_frame_filter filter;
 };
+struct mtmd_frame_permit;
+typedef bool (*mtmd_frame_enqueue)(void * user, const struct mtmd_frame_target * target);
+MTMD_API bool mtmd_frame_submit(struct mtmd_frame_permit * permit, mtmd_frame_enqueue enqueue, void * user);
+MTMD_API void mtmd_frame_release(struct mtmd_frame_permit * permit);
+// Inside submit, on ANY backend: `fitted` is the whole input, planar [3][height][width] normalized floats in host
+// memory, moved by the backend's own ordered upload ahead of the graph. This is how a frame reaches a device whose
+// kernels cannot read the camera's memory (a card with memory of its own, the CPU, any backend without a frame
+// writer). `bytes` must be exactly the input's. Keep `fitted` unchanged until landed. False only for a target or a
+// size that is not this input: a caller's mistake, never a device that cannot.
+MTMD_API bool mtmd_frame_upload(const struct mtmd_frame_target * target, const void * fitted, size_t bytes);
+
 struct mtmd_frame {
-    bool (*write)(void * user, const struct mtmd_frame_target * target);
+    bool (*write)(void * user, struct mtmd_frame_permit * permit);
+    void (*landed)(void * user, bool success);
     void * user;
 };
 
@@ -375,7 +412,6 @@ enum mtmd_rows_status {
     MTMD_ROWS_NO_IMAGE  = 1, // not an image chunk, or a chunk without pixels and no frame given for it
     MTMD_ROWS_NO_FRAME  = 2, // this projector takes no frame of this shape
     MTMD_ROWS_NO_ROOM   = 3, // the rows are another width, or [at, at + tokens) is not inside them
-    MTMD_ROWS_NO_DEVICE = 4, // the projector's device cannot write the rows' memory
     MTMD_ROWS_FAILED    = 5, // the encode failed or `write` refused; the rows it was given hold nothing
 };
 

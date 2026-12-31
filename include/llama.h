@@ -460,6 +460,10 @@ extern "C" {
         // Continuum fork (llama-context-persona.cpp): the minds one step of a persona pool carries, known before the
         // first reserve; 0 = every sequence (n_seq_max)
         uint32_t n_seq_step;
+
+        // Each pooled batch is an independent sequence. Allows a decoder to
+        // omit persistent KV when it can process the entire sequence at once.
+        bool independent_embeddings;
     };
 
     struct llama_model_tensor_override {
@@ -1134,7 +1138,8 @@ extern "C" {
     // its device time kept by leading op (a measuring step, serialized: ask it only for a step to be explained). Then,
     // once it landed, up to `cap` ops that ran: the op's name (static), its device time and kernels; returns how many,
     // 0 where no backend profiles (CPU; CUDA until it does). A profiled step has no llama_last_graph_gpu.
-    struct llama_op_time { const char * op; int64_t gpu_us; int32_t kernels; };
+    // `groups` and `threads`: the work its kernels handed the device (threadgroups, and threads over all of them).
+    struct llama_op_time { const char * op; int64_t gpu_us; int32_t kernels; int64_t groups; int64_t threads; int64_t again_us; int64_t rows; int64_t row_bytes; int64_t listed; int64_t variant; };
     LLAMA_API void    llama_profile_next_graph(struct llama_context * ctx);
     LLAMA_API int32_t llama_last_graph_ops(const struct llama_context * ctx, struct llama_op_time * out, int32_t cap);
     LLAMA_API bool    llama_last_graph_gpu(const struct llama_context * ctx, int64_t * busy_us, int64_t * span_us, int64_t * gap_us);
@@ -1175,6 +1180,31 @@ extern "C" {
     // generation) is read as one holding her rows: the migration of minds a format-1 stop preserved. file_mismatch and
     // io_error leave her as she was. Bind her afterwards as after a save.
     LLAMA_API int32_t llama_persona_write_file(const struct llama_persona * persona, const char * path, uint64_t generation);
+    // Quote both extents without attaching pages or changing the blocks. A short source
+    // can only supply its occupied rows. It must never back a live writable tensor.
+    struct llama_persona_storage_plan {
+        size_t source_bytes;
+        size_t writable_bytes;
+        uint32_t source_rows;
+        uint32_t occupied_rows;
+        bool grow;
+    };
+    LLAMA_API int32_t llama_persona_plan_file(const struct llama_context * ctx, struct llama_persona * persona, const char * path, uint64_t generation, struct llama_persona_storage_plan * plan);
+
+    // Check the record before opening its mapped storage. On success the fresh blocks retain
+    // its physical plane pitch for attach. read_file still checks the record before commit.
+    // The driver describes a disjoint immutable source over a smaller mapping.
+    // Only fresh, unbound destination blocks may move with it to a worker. Keep
+    // both mappings leased, the destination exclusive, and the original durable
+    // until publication. No live context is touched by the worker.
+    struct llama_persona_source;
+    LLAMA_API int32_t llama_persona_source_init(const struct llama_context * ctx, struct llama_persona * destination,
+            const void * base, size_t bytes, uint32_t rows, struct llama_persona_source ** out);
+    LLAMA_API int32_t llama_persona_read_expanded(struct llama_persona * destination, const char * path,
+            uint64_t generation, const struct llama_persona_source * source);
+    LLAMA_API void llama_persona_source_free(struct llama_persona_source * source);
+
+    LLAMA_API int32_t llama_persona_file_storage(const struct llama_context * ctx, struct llama_persona * persona, const char * path, uint64_t generation, size_t * bytes);
     LLAMA_API int32_t llama_persona_read_file(struct llama_persona * persona, const char * path, uint64_t generation);
 
     LLAMA_API const char * llama_persona_status_name(int32_t status);

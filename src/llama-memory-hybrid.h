@@ -98,7 +98,7 @@ public:
         return mem_attn->persona_empty_stream(in, stream);
     }
     // her attention and recurrent storage in one run of memory (llama-persona-recurrent-storage.cpp)
-    size_t persona_storage_bytes() const override;
+    size_t persona_storage_bytes(std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) const override;
     uint32_t persona_page_rows() const override;
     uint32_t persona_pool_free_cells() const override { return mem_attn->persona_pool_free_cells(); }
     bool persona_pool_set_rows(uint32_t rows) override { return mem_attn->persona_pool_set_rows(rows); }

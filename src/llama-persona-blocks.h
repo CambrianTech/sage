@@ -12,9 +12,20 @@
 #include "ggml-cpp.h"
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <set>
 #include <vector>
+
+// Physical rows between planes in attached storage. Logical tensors retain the live stream shape.
+namespace llama_persona_view {
+struct plane_pitch {
+    enum class use { writable, source_only };
+    explicit plane_pitch(uint32_t capacity, use access = use::writable) : role(access), rows(capacity) {}
+    use role;
+    uint32_t rows;
+};
+}
 
 // her attention KV in storage of her own, for life, on the Core (one stream): per KV layer a K and a V tensor shaped
 // exactly as the Core's one stream, over memory the caller owns (her mapped file). The stream views it while she is
@@ -40,6 +51,7 @@ struct llama_kv_storage {
     // nonzero only when her storage is memory the caller owns (her mapped file): her rows are already in it, so
     // her record never carries them, and a record that says so binds only to storage of exactly these bytes
     size_t attached_bytes = 0;
+    std::optional<llama_persona_view::plane_pitch> pitch;
     // whether the device reads and writes her storage where it lies (unified memory, the CPU, or storage reserved in
     // the device's own memory), so the stream views it; otherwise (a discrete GPU over her mapped file) it is her rows'
     // home on the host and a move copies rows between it and the stream (UNIFIED-PAGING.md, "One kind of block")

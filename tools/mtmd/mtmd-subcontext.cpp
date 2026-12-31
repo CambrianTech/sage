@@ -1,3 +1,4 @@
+#include "mtmd-frame.h"
 #include "mtmd-subcontext.h"
 #include "mtmd-graph.h"
 #include "models/models.h"
@@ -606,6 +607,27 @@ bool mtmd_subcontext::encode_kokoro(mtmd_subctx_encode_params * params) {
     return true;
 }
 
+// Shared by preflight and the graph. Reject padded and unsupported filters
+// before allocating any fit tables or scratch.
+bool mtmd_subcontext::frame_profile(int width, int height, mtmd_frame_profile & profile) const {
+    const auto & hp = model.hparams;
+    if (width <= 0 || height <= 0 || hp.image_resize_pad != PAD_NONE) {
+        return false;
+    }
+    switch (hp.image_resize_algo) {
+        case RESIZE_ALGO_BILINEAR: profile.filter = MTMD_FRAME_PILLOW_BILINEAR; break;
+        case RESIZE_ALGO_BICUBIC:  profile.filter = MTMD_FRAME_PILLOW_BICUBIC;  break;
+        default: return false;
+    }
+    profile.width = width;
+    profile.height = height;
+    for (int i = 0; i < 3; ++i) {
+        profile.mean[i] = hp.image_mean[i];
+        profile.stddev[i] = hp.image_std[i];
+    }
+    return true;
+}
+
 bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const mtmd_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
@@ -649,18 +671,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
     ggml_tensor * embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
     mtmd_rows_tail tail; // Continuum: the output written to device rows by the graph itself
-    if (params->sink.rows && !tail.append(gf, params->sink)) {
+    if (params->sink.rows && !tail.append(gf, params->sink, backends.backend)) {
         return false;
     }
 
     if (params->frame) {
         auto * input = ggml_graph_get_tensor(gf, "inp_raw");
-        const auto device = ggml_backend_get_device(backends.backend);
-        if (!input || !device || !(input->flags & GGML_TENSOR_FLAG_INPUT)) {
-            return false;
-        }
-        const auto kind = ggml_backend_dev_type(device);
-        if (kind != GGML_BACKEND_DEVICE_TYPE_GPU && kind != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        if (!input || !(input->flags & GGML_TENSOR_FLAG_INPUT)) {
             return false;
         }
         ggml_backend_sched_set_tensor_backend(backends.sched.get(), input, backends.backend);
@@ -813,34 +830,25 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         set_input_attn_mask(mask);
     };
 
-    // The Rust walk owns the immutable source lease throughout encode().
-    // No normal-path wait: graph_compute already joins every backend.
-    // If a writer enqueues work and we return or unwind before that join,
-    // retire just its backend before control can release the source.
-    struct frame_submission {
-        ggml_backend_t pending = nullptr;
-        ~frame_submission() {
-            if (pending) {
-                ggml_backend_synchronize(pending);
-            }
-        }
-    } submission;
+    mtmd_inputs::frame_submission submission;
 
     // Fill the allocated graph input directly. A rejected lease never
     // falls through to the host pixel packer or executes the graph.
     if (params->frame) {
         auto * dst = ggml_graph_get_tensor(gf, "inp_raw");
         if (!dst || !(dst->flags & GGML_TENSOR_FLAG_INPUT) || !dst->buffer ||
-            ggml_backend_buft_get_device(ggml_backend_buffer_get_type(dst->buffer)) !=
-                ggml_backend_get_device(backends.backend) ||
+            !ggml_backend_supports_buft(backends.backend, ggml_backend_buffer_get_type(dst->buffer)) ||
             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
             dst->ne[0] != image_size_width || dst->ne[1] != image_size_height ||
             dst->ne[2] != 3 || dst->ne[3] != n_batch_cur) {
             return false;
         }
-        submission.pending = backends.backend;
-        const mtmd_frame_target target { backends.backend, dst, hparams.image_mean, hparams.image_std };
-        if (!params->frame->write(params->frame->user, &target)) {
+        mtmd_frame_profile fit{};
+        if (n_batch_cur != 1 || !frame_profile(image_size_width, image_size_height, fit)) {
+            return false;
+        }
+        const mtmd_frame_target target { backends.backend, dst, hparams.image_mean, hparams.image_std, fit.filter };
+        if (!submission.begin(*params->frame, target)) {
             return false;
         }
     } else if (!imgs.is_audio) {
@@ -2660,11 +2668,11 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
     auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
-    submission.pending = nullptr;
-    if (status != GGML_STATUS_SUCCESS) {
-        LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
+    if (!submission.joined(status == GGML_STATUS_SUCCESS)) {
+        LOG_ERR("%s: projector execution failed (graph status %d)\n", __func__, status);
         return false;
     }
+    tail.deliver();
 
     if (model.proj_type == PROJECTOR_TYPE_KOKORO) {
         const auto * io = params->kokoro;

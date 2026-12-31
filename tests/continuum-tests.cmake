@@ -85,6 +85,21 @@ llama_build_and_test(test-grad-leaf.cpp)
 # ggml-opt with per-step graphs (the llama training path) starts each optimizer period from zero accumulators
 llama_build_and_test(test-opt-dynamic-accum.cpp)
 llama_build_and_test(test-sched-measure.cpp)
+# The CUDA frame test requires a real device. Build explicitly on GPU nodes.
+if (GGML_CUDA AND TARGET ggml-cuda)
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(test-cuda-frame-target EXCLUDE_FROM_ALL test-cuda-frame-target.cpp)
+    target_link_libraries(test-cuda-frame-target PRIVATE ggml-cuda ggml-base CUDA::cudart)
+endif()
+# Its Metal twin needs only the Mac's own device: no model, no camera.
+if (GGML_METAL AND TARGET ggml-metal)
+    set_source_files_properties(test-metal-frame-target.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++")
+    add_executable(test-metal-frame-target test-metal-frame-target.mm)
+    target_compile_features(test-metal-frame-target PRIVATE cxx_std_17)
+    target_link_libraries(test-metal-frame-target PRIVATE ggml "-framework Metal" "-framework Foundation")
+    add_test(NAME test-metal-frame-target COMMAND test-metal-frame-target)
+    set_tests_properties(test-metal-frame-target PROPERTIES LABELS "main")
+endif()
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-walk-plan.cpp)
     llama_build_and_test(test-walk-recurrent.cpp)
@@ -173,6 +188,36 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
     )
     set_tests_properties(test-persona-blocks-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    # independent embedding windows without persistent KV give the cached path's vectors (by hand on a node's own model
+    # and device: -m a Qwen3 embedding model, -ngl 99)
+    llama_build(test-embed-independent.cpp)
+    llama_test(
+        test-embed-independent
+        NAME test-embed-independent-qwen3
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen3-dense.gguf"
+    )
+    set_tests_properties(test-embed-independent-qwen3 PROPERTIES FIXTURES_REQUIRED generate-models)
+    # a mind saved in a wide window, restored into a narrow one over the same storage, and back: her planes stay where the
+    # wide window put them, so her next tokens equal a control's (llama_persona_file_storage)
+    llama_build(test-persona-pitch.cpp)
+    llama_test(
+        test-persona-pitch
+        NAME test-persona-pitch-hybrid
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen35moe-moe.gguf"
+    )
+    set_tests_properties(test-persona-pitch-hybrid PROPERTIES FIXTURES_REQUIRED generate-models)
+    llama_test(
+        test-persona-pitch
+        NAME test-persona-pitch-indexer
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf"
+    )
+    set_tests_properties(test-persona-pitch-indexer PROPERTIES FIXTURES_REQUIRED generate-models)
+    # Two indexed layers exercise the physical stride between their planes.
+    llama_test(test-persona-pitch NAME test-persona-pitch-indexer-deep LABEL main ARGS -m "${DEEP_MODEL_DIR}/qwen4exp-moe.gguf")
+    set_tests_properties(test-persona-pitch-indexer-deep PROPERTIES FIXTURES_REQUIRED generate-deep-model)
     # the Core's one stream over a window of three pages (page rows are gcd(window, 65536), so 256): a 300-token mind
     # reaches two of them and never the third, so residency is proven a page at a time
     llama_test(
@@ -244,6 +289,14 @@ add_executable(test-moe-residency test-moe-residency.cpp)
 target_compile_features(test-moe-residency PRIVATE cxx_std_17)
 target_include_directories(test-moe-residency PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/include)
 add_test(NAME test-moe-residency COMMAND test-moe-residency)
+
+# Only the fence is a test double. No model or GPU needed.
+add_executable(test-frame-permit test-frame-permit.cpp ${PROJECT_SOURCE_DIR}/tools/mtmd/mtmd-frame.cpp)
+target_compile_features(test-frame-permit PRIVATE cxx_std_17)
+target_include_directories(test-frame-permit PRIVATE
+    ${PROJECT_SOURCE_DIR}/tools/mtmd ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(test-frame-permit PRIVATE Threads::Threads)
+add_test(NAME test-frame-permit COMMAND test-frame-permit)
 
 # Needs a model that streams audio input, so it is built and not registered: a listener's S16 sound, taken part by part,
 # gives the rows of the whole clip.

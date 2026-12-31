@@ -2101,7 +2101,6 @@ int main(int argc, char ** argv) {
     if (const char * env = getenv("WALK_LIVE_FROZEN")) {
         GGML_ASSERT(sscanf(env, "%f,%f", &g_frozen_scale, &g_shadow_scale) == 2 && g_frozen_scale != 0.0f && g_shadow_scale != 0.0f);
         write_spoken(model, init, targets, 42);
-        g_lr = 1e4f;
         const std::string frozen = init + ".frozen";
         write_spoken(model, frozen, targets, 43);
         g_frozen = llama_adapter_lora_init(model, frozen.c_str());
@@ -2138,6 +2137,31 @@ int main(int argc, char ** argv) {
     std::vector<llama_token> tokens = common_tokenize(tok_ctx, text, true);
     llama_free(tok_ctx);
     GGML_ASSERT(tokens.size() > REFUSAL_WINDOW + 1);
+
+    // WALK_LIVE_LATE_LABELS=K: her reply's first K rows unlabelled, so a run starts K rows past the served prefix
+    // and the walk decodes that context before it (Codex: a long unlabelled prefix must still be one tile per unit)
+    const uint32_t late = getenv("WALK_LIVE_LATE_LABELS") ? (uint32_t) atoi(getenv("WALK_LIVE_LATE_LABELS")) : 0;
+    std::vector<uint8_t> live_reply(WINDOW + 1, 0);
+    for (uint32_t i = WINDOW / 2 + 37 + late; i <= WINDOW; ++i) {
+        live_reply[i] = 1;
+    }
+    if (g_frozen) {
+        // Read a resolvable weight difference without making the next step overflow. A fixed
+        // 1e4 amplified a 27B step to weights above 9000 on both streams and a pool. Calibrate
+        // once from the independent F32 reference, before either layout or the no-gene control.
+        g_lr = 1.0f;
+        const auto unit = step_delta(params, model, init, tokens, live_reply, WINDOW, true);
+        float peak = 0.0f;
+        for (const float value : unit) {
+            GGML_ASSERT(std::isfinite(value));
+            peak = std::max(peak, std::abs(value));
+        }
+        GGML_ASSERT(peak > 0.0f);
+        // Keep the largest update within 1/16 of the seeded B scale. Never amplify
+        // further than the original small-fixture probe.
+        g_lr = std::min(1e4f, (0.25f / 16.0f) / peak);
+        printf("  frozen step calibration: unit peak %.9g, SGD rate %.9g\n", peak, g_lr);
+    }
 
     if (getenv("WALK_HEAD_ONLY")) {
         sparse_head_decode(params, model, init, tokens);
@@ -2405,13 +2429,7 @@ int main(int argc, char ** argv) {
         // the step must be the walk's exact step for the same window (one chunk per run), her
         // sequence must end as a stable decode of the reply would leave it, and the neighbour's
         // state must not change by a byte.
-        // WALK_LIVE_LATE_LABELS=K: her reply's first K rows unlabelled, so a run starts K rows past the served prefix
-        // and the walk decodes that context before it (Codex: a long unlabelled prefix must still be one tile per unit)
-        const uint32_t late = getenv("WALK_LIVE_LATE_LABELS") ? (uint32_t) atoi(getenv("WALK_LIVE_LATE_LABELS")) : 0;
-        std::vector<uint8_t> reply(WINDOW + 1, 0);
-        for (uint32_t i = WINDOW / 2 + 37 + late; i <= WINDOW; ++i) {
-            reply[i] = 1;
-        }
+        const auto & reply = live_reply;
         const llama_pos r0 = WINDOW / 2 + 36; // the first labelled position
         const auto want_f32 = step_delta(params, model, init, tokens, reply, WINDOW, true);
         // WALK_LIVE_KV_TYPE=q4_0|q8_0: the flash layouts keep a quantized cache, as serving does (the M5: Q4_0); the
