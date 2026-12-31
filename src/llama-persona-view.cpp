@@ -48,7 +48,7 @@ placement lay_out(const std::vector<ggml_tensor *> & own, Each && each, std::opt
         size_t span = logical;
         if (pitch) {
             if (!ggml_is_contiguous(t) || !ggml_is_matrix(t) || t->nb[1] == 0 ||
-                pitch->rows == 0 || pitch->rows < t->ne[1] || pitch->rows > SIZE_MAX / t->nb[1]) {
+                pitch->rows == 0 || (pitch->role == plane_pitch::use::writable && pitch->rows < t->ne[1]) || pitch->rows > SIZE_MAX / t->nb[1]) {
                 out.valid = false;
                 return out;
             }
@@ -103,6 +103,10 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
     if (base == nullptr) {
         return llama_persona_move::unsupported;
     }
+    // A saved source may describe fewer rows than the live tensor. Never expose it as a writable view.
+    if ((pitch && pitch->role == plane_pitch::use::source_only) != (how == viewing::archive)) {
+        return llama_persona_move::layout_mismatch;
+    }
     const placement probe = lay_out(own, no_placement, pitch);
     if (!probe.valid || (pitch && n > after(probe.bytes))) {
         return llama_persona_move::layout_mismatch;
@@ -110,7 +114,7 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
     if (!probe.one_device || probe.dev == nullptr) {
         return llama_persona_move::unsupported;
     }
-    const bool device_views = how != viewing::copied && viewable(own);
+    const bool device_views = how != viewing::archive && how != viewing::copied && viewable(own);
     if (n < probe.bytes) {
         return llama_persona_move::layout_mismatch;
     }
@@ -120,6 +124,17 @@ llama_persona_move attach(const std::vector<ggml_tensor *> & own, void * base, s
         return llama_persona_move::out_of_memory;
     }
     fresh.ctxs.emplace_back(ctx);
+    if (how == viewing::archive) {
+        // Metadata only. No writable backend buffer or device alias is created.
+        fresh.t.resize(own.size());
+        lay_out(own, [&](size_t i, size_t offset) {
+            const auto * t = own[i];
+            fresh.t[i] = ggml_new_tensor_2d(ctx, t->type, t->ne[0], pitch->rows);
+            fresh.t[i]->data = static_cast<char *>(base) + offset;
+        }, pitch);
+        out = std::move(fresh);
+        return llama_persona_move::done;
+    }
     for (const ggml_tensor * t : own) {
         fresh.t.push_back(t ? ggml_new_tensor(ctx, t->type, GGML_MAX_DIMS, t->ne) : nullptr);
     }

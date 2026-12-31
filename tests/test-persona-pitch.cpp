@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <random>
 #include <string>
 #include <vector>
@@ -130,7 +131,11 @@ int main(int argc, char ** argv) {
 
         // quoted before her storage is opened, then read into the narrow window
         size_t quoted = 0;
+        llama_persona_storage_plan plan = {};
         her = llama_persona_init(wide.ctx, HER, EPOCH);
+        done(llama_persona_plan_file(wide.ctx, her, from_wide.c_str(), 1, &plan), "same window plan");
+        require(!plan.grow && plan.source_bytes == wide_bytes && plan.writable_bytes == wide_bytes &&
+                plan.source_rows == WIDE && plan.occupied_rows == uint32_t(n), "no replacement at equal pitch");
         done(llama_persona_file_storage(wide.ctx, her, from_wide.c_str(), 1, &quoted), "same window storage quote");
         require(quoted == wide_bytes, "the quote covers every part of her original mapping");
         refused(llama_persona_storage_attach(wide.ctx, her, hers.at(), quoted - 1), "a truncated mapping is refused");
@@ -139,6 +144,9 @@ int main(int argc, char ** argv) {
         llama_persona_free(her);
         her = llama_persona_init(narrow.ctx, HER, EPOCH);
         refused(llama_persona_file_storage(narrow.ctx, her, from_wide.c_str(), 2, &quoted), "another stop's generation is not quoted");
+        done(llama_persona_plan_file(narrow.ctx, her, from_wide.c_str(), 1, &plan), "wide source plan");
+        require(!plan.grow && plan.source_bytes == wide_bytes && plan.writable_bytes == wide_bytes &&
+                plan.source_rows == WIDE && plan.occupied_rows == uint32_t(n), "retain a wide source at its original pitch");
         const auto status = llama_persona_file_storage(narrow.ctx, her, from_wide.c_str(), 1, &quoted);
         if (status != 0) { fprintf(stderr, "reason: %s\n", llama_persona_last_file_refusal(her)); }
         done(status, "her storage is quoted");
@@ -206,7 +214,53 @@ int main(int argc, char ** argv) {
         done(llama_persona_write_file(her, from_narrow.c_str(), 5), "her record over narrow storage");
         llama_persona_free(her);
         her = llama_persona_init(wide.ctx, HER, EPOCH);
+        done(llama_persona_plan_file(wide.ctx, her, from_narrow.c_str(), 5, &plan), "quote a narrow source");
+        require(plan.grow && plan.source_bytes == narrow_bytes && plan.writable_bytes == wide_bytes &&
+                plan.source_rows == NARROW && plan.occupied_rows == uint32_t(n), "exact occupied source and writable target");
+        refused(llama_persona_storage_attach(wide.ctx, her, small.at(), plan.source_bytes), "a source is never a writable attachment");
+        refused(llama_persona_plan_file(wide.ctx, her, from_narrow.c_str(), 6, &plan), "a stale generation is never a source");
+        require(!plan.grow && !plan.source_bytes && !plan.writable_bytes, "failed quote leaves no usable extent");
         refused(llama_persona_file_storage(wide.ctx, her, from_narrow.c_str(), 5, &quoted), "narrow planes cannot cover a wide stream");
+        require(quoted == 0, "an undersized plane is never attached as wide");
+
+        // A wider boot needs new storage. The same record must remain usable if that boot
+        // fails, including after a rejected extent or an interrupted publication.
+        const auto before = small.bytes;
+        memory grown(wide_bytes);
+        done(llama_persona_storage_attach(wide.ctx, her, grown.at(), wide_bytes), "fresh wide destination");
+        const auto untouched = grown.bytes;
+        llama_persona_source * src = nullptr;
+        const auto prepare = [&](const void * ptr, size_t bytes) {
+            return llama_persona_source_init(wide.ctx, her, ptr, bytes, NARROW, &src);
+        };
+        refused(prepare(grown.at(), narrow_bytes), "overlap cannot destroy the only recovery copy");
+        refused(prepare(small.at(), narrow_bytes - 1), "truncated planes cannot grow");
+        refused(prepare(small.at(), narrow_bytes + 1), "overlong planes cannot grow");
+        require(src == nullptr, "a refused source has no worker handle");
+        done(prepare(small.at(), narrow_bytes), "driver describes source without reading the rows");
+        refused(llama_persona_read_expanded(her, from_narrow.c_str(), 4, src), "a different generation is not a growth source");
+        require(untouched == grown.bytes, "rejected growth wrote no destination bytes");
+        auto transfer = std::async(std::launch::async, [her, src, &from_narrow] {
+            return llama_persona_read_expanded(her, from_narrow.c_str(), 5, src);
+        });
+        done(transfer.get(), "worker expands into a complete wider mapping without a context");
+        refused(llama_persona_read_expanded(her, from_narrow.c_str(), 5, src), "a completed destination cannot be overwritten");
+        llama_persona_source_free(src);
+        wide.clear();
+        done(llama_persona_bind(wide.ctx, 0, her), "bind after growth");
+        wide.read(n, n + 1);
+        wide.read(n + 1, n + 2);
+        same(wide_after, wide.read(n + 2, n + 3), "grown continuation equals the uninterrupted wide control");
+        wide.read(n + 3, NARROW + 1);
+        done(llama_persona_save(wide.ctx, 0, her), "saved past the old plane boundary");
+        done(llama_persona_write_file(her, from_wide.c_str(), 6), "publish the new physical capacity");
+        llama_persona_free(her);
+        require(before == small.bytes, "growth never writes the retained narrow source");
+        her = llama_persona_init(wide.ctx, HER, EPOCH);
+        done(llama_persona_file_storage(wide.ctx, her, from_wide.c_str(), 6, &quoted), "grown storage reopens normally");
+        require(quoted == wide_bytes, "republished planes span the new window");
+        done(llama_persona_storage_attach(wide.ctx, her, grown.at(), quoted), "reattach grown storage");
+        done(llama_persona_read_file(her, from_wide.c_str(), 6), "read back the expanded generation");
         llama_persona_free(her);
     }
     std::error_code ignored; // a run that cannot clean its scratch leaves it in the temp directory, nothing more

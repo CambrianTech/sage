@@ -278,13 +278,14 @@ enum class cells_read { done, mismatch, io };
 
 // her cells of one stream into `out`, a fresh stream-sized object, only once every index fits this stream; the table is
 // sized from `occupied` only once it is known to fit
-cells_read read_cells(reader & r, uint32_t format, uint32_t stream_cells, llama_seq_id seq, llama_kv_cells & out, std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt) {
+cells_read read_cells(reader & r, uint32_t format, uint32_t stream_cells, llama_seq_id seq, llama_kv_cells & out, std::optional<llama_persona_view::plane_pitch> pitch = std::nullopt, uint32_t * capacity = nullptr) {
     const size_t row = cell_bytes(format);
     const uint32_t n_cells = r.get<uint32_t>();
     const uint32_t occupied = r.get<uint32_t>();
     if (!r.ok) {
         return cells_read::io;
     }
+    if (capacity) { *capacity = n_cells; }
     if ((pitch && n_cells != pitch->rows) || occupied > n_cells || occupied > stream_cells) {
         return cells_read::mismatch;
     }
@@ -305,7 +306,7 @@ cells_read read_cells(reader & r, uint32_t format, uint32_t stream_cells, llama_
         if (format >= 5) {
             std::memcpy(&ext.tok, at + 16, 4); // before 5 her cells held no token: read as none (LLAMA_TOKEN_NULL)
         }
-        if (i >= stream_cells) {
+        if (i >= stream_cells || i >= n_cells || pos < 0 || !out.is_empty(i)) {
             return cells_read::mismatch;
         }
         out.pos_set(i, pos);
@@ -456,8 +457,81 @@ int32_t llama_persona_write_file(const llama_persona * persona, const char * pat
     return finish_write(b, w, publication, tmp, path);
 }
 
+// Expansion is a one-time move between two host mappings. Neither the live
+// device stream nor the source mapping is a scratch area.
+struct llama_persona_source {
+    const llama_persona * destination = nullptr;
+    llama_persona_blocks blocks;
+    const void * base;
+    size_t bytes;
+    uint64_t recorded = 0;
+
+    bool disjoint(const llama_persona_blocks & b) const {
+        const auto src = reinterpret_cast<uintptr_t>(base);
+        if (!src || !bytes || bytes > UINTPTR_MAX - src) { return false; }
+        const auto separate = [&](const auto & buffers) {
+            for (const auto & buf : buffers) {
+                const auto dst = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buf.get()));
+                if (!dst || (dst >= src ? dst - src < bytes : src - dst < ggml_backend_buffer_get_size(buf.get()))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        return separate(b.kv.storage.bufs) && separate(b.idx.storage.bufs) && separate(b.rs.storage.own.bufs);
+    }
+};
+
+namespace {
+struct growth_plan {
+    struct run { uint32_t first, count; };
+    struct plane { char * dst; const char * src; size_t stride; };
+    std::vector<run> runs;
+    std::vector<plane> planes;
+
+    bool add(const std::vector<ggml_tensor *> & from, const std::vector<ggml_tensor *> & to, uint32_t rows, bool whole = false) {
+        if (from.size() != to.size()) { return false; }
+        for (size_t i = 0; i < from.size(); ++i) {
+            const auto * a = from[i];
+            auto * z = to[i];
+            if (!a && !z) { continue; }
+            if (!a || !z || a->type != z->type) { return false; }
+            const size_t stride = whole ? ggml_nbytes(a) : a->nb[1];
+            if (!stride || stride != (whole ? ggml_nbytes(z) : z->nb[1]) ||
+                    rows > ggml_nbytes(a) / stride || rows > ggml_nbytes(z) / stride) { return false; }
+            planes.push_back({static_cast<char *>(z->data), static_cast<const char *>(a->data), stride});
+        }
+        return true;
+    }
+
+    bool cache(const llama_kv_storage & from, const llama_kv_storage & to, const llama_kv_cells & cells, uint32_t rows) {
+        if (cells.used_max_p1() > rows || !add(from.k, to.k, rows) || !add(from.v, to.v, rows)) { return false; }
+        if (cells.get_used() == rows) {
+            if (rows) { runs.push_back({0, rows}); }
+            return true;
+        }
+        for (uint32_t end = 0; end < rows;) {
+            if (cells.is_empty(end)) { ++end; continue; }
+            const uint32_t first = end;
+            do { ++end; } while (end < rows && !cells.is_empty(end));
+            runs.push_back({first, end - first});
+        }
+        return true;
+    }
+
+    void apply() const {
+        for (const auto & p : planes) {
+            for (const auto & r : runs) {
+                const size_t offset = r.first * p.stride;
+                std::memcpy(p.dst + offset, p.src + offset, r.count * p.stride);
+            }
+        }
+    }
+};
+} // namespace
+
 static int32_t read_record(llama_persona * persona, const char * path, uint64_t generation,
-                           llama_memory_t memory, size_t * mapping) {
+                           llama_memory_t memory, size_t * mapping, llama_persona_storage_plan * plan = nullptr, const llama_persona_source * saved = nullptr) {
     auto & b = persona->blocks;
     b.io_failed = { LLAMA_PERSONA_IO_NONE, 0 };
     if (!b.kv.storage.never_lent()) {
@@ -502,6 +576,11 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
     // format 2: this stop's record only, and where her rows are. A record whose rows are in storage binds only to attached
     // storage of exactly the bytes it names (her own file, mapped by the caller); one whose rows are here fills any storage.
     uint8_t rows_in = ROWS_IN_RECORD;
+    if (saved && (persona != saved->destination || version < 2 || !b.kv.storage.held() || b.owned || b.kv.storage.pitch ||
+                  b.kv.storage.viewer || b.idx.storage.viewer || b.rs.storage.viewer || b.kv.pool_most ||
+                  b.idx.pool_most || !saved->disjoint(b))) {
+        return refuse("growth requires fresh, disjoint, unbound stream storage");
+    }
     if (version >= 2) {
         const uint64_t written_in = r.get<uint64_t>();
         rows_in = r.get<uint8_t>();
@@ -512,7 +591,7 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
         if (written_in != generation || rows_in > ROWS_IN_STORAGE) {
             return refuse("the record is another stop's (generation), or says its rows are somewhere unknown");
         }
-        if (mapping && rows_in == ROWS_IN_STORAGE) {
+        if ((mapping || plan) && rows_in == ROWS_IN_STORAGE) {
             // Attached rows have no inline payload between the row count and cell table.
             const uint32_t used = r.get<uint32_t>();
             const uint32_t capacity = r.get<uint32_t>();
@@ -524,26 +603,39 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
                 return refuse("expected fresh blocks and rows fitting the live stream");
             }
             std::optional<llama_persona_view::plane_pitch> pitch;
-            auto expected = memory->persona_extents(pitch);
-            if (expected.recorded != storage_bytes) {
-                if (b.kv.pool_most || capacity <= limit || used > capacity) {
-                    return refuse("the saved backing cannot cover the live stream");
-                }
-                pitch.emplace(capacity);
+            const auto current = memory->persona_extents(pitch);
+            auto expected = current;
+            const bool grow = !b.kv.pool_most && capacity < limit;
+            if (!b.kv.pool_most && (!capacity || used > capacity)) {
+                return refuse("the occupied rows do not fit the saved planes");
+            }
+            if (grow && !plan) {
+                return refuse("the saved backing cannot cover the live stream");
+            }
+            if (!b.kv.pool_most && capacity != limit) {
+                using use = llama_persona_view::plane_pitch::use;
+                pitch.emplace(capacity, grow ? use::source_only : use::writable);
                 expected = memory->persona_extents(pitch);
             }
-            if (!expected.mapped || expected.recorded != storage_bytes) {
+            if (!current.mapped || !expected.mapped || expected.recorded != storage_bytes) {
                 return refuse("the physical plane layout disagrees with the saved extent");
+            }
+            if (plan) {
+                *plan = {expected.mapped, grow ? current.mapped : expected.mapped, capacity, used, grow};
+                return (int32_t) llama_persona_move::done;
             }
             b.kv.storage.pitch = pitch;
             *mapping = expected.mapped;
             return (int32_t) llama_persona_move::done;
         }
-        if (rows_in == ROWS_IN_STORAGE && (storage_bytes == 0 || storage_bytes != b.kv.storage.attached_bytes)) {
+        if (saved) {
+            if (rows_in != ROWS_IN_STORAGE || !storage_bytes) { return refuse("expected an attached record"); }
+            if (storage_bytes != saved->recorded) { return refuse("the record no longer matches the source mapping"); }
+        } else if (rows_in == ROWS_IN_STORAGE && (storage_bytes == 0 || storage_bytes != b.kv.storage.attached_bytes)) {
             return refuse("the record's rows are in storage of other bytes than the storage attached (none attached, or built for other rows)");
         }
     }
-    if (mapping) {
+    if (mapping || plan) {
         return refuse("the record does not name attached storage");
     }
     const uint32_t n_rows = r.get<uint32_t>();
@@ -566,7 +658,8 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
     }
     // her cells, a fresh stream-sized object committed below only when every check passed
     llama_kv_cells restored;
-    if (const cells_read got = read_cells(r, version, stream_cells, seq, restored, b.kv.storage.pitch); got != cells_read::done) {
+    uint32_t capacity = 0, idx_capacity = 0;
+    if (const cells_read got = read_cells(r, version, stream_cells, seq, restored, b.kv.storage.pitch, &capacity); got != cells_read::done) {
         return got == cells_read::mismatch ? refuse("a cell in the record lies outside this stream, or it names more cells than fit") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
     }
     const bool has_state = r.get<uint8_t>() != 0;
@@ -612,7 +705,7 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
                 || (!rows_here && !b.idx.storage.held() && (!r.rows(idx_k, idx_k_bytes) || !r.rows(idx_v, idx_v_bytes)))) {
             return r.ok ? refuse("the record's indexer rows are not the lengths this memory's have") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
-        if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored, b.idx.storage.pitch); got != cells_read::done) {
+        if (const cells_read got = read_cells(r, version, idx_cells, seq, idx_restored, b.idx.storage.pitch, &idx_capacity); got != cells_read::done) {
             return got == cells_read::mismatch ? refuse("an indexer cell in the record lies outside this stream") : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
     } else if (b.idx.rows_layout != 0) {
@@ -637,6 +730,28 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
         if (!r.raw(routing.lived, (size_t) n_flags) || !r.raw(routing.ids, (size_t) n_flags * n_used)) {
             return io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
         }
+    }
+    if (saved) {
+        const auto & source = saved->blocks;
+        growth_plan attention, indexer, recurrent;
+        if (!capacity || capacity >= stream_cells || n_rows > capacity ||
+                (b.idx.storage.held() && (idx_capacity != capacity || idx_rows > capacity))) {
+            return refuse("the saved rows do not fit the narrower physical planes");
+        }
+        if (!source.kv.storage.pitch || source.kv.storage.pitch->rows != capacity) {
+            return refuse("the saved pitch changed after preparation");
+        }
+        if (!attention.cache(source.kv.storage, b.kv.storage, restored, n_rows) ||
+                !indexer.cache(source.idx.storage, b.idx.storage, idx_restored, idx_rows) ||
+                (has_state && !recurrent.add(source.rs.storage.own.t, b.rs.storage.own.t, 1, true))) {
+            return refuse("the source and destination storage planes disagree");
+        }
+        if (has_state) { recurrent.runs.push_back({0, 1}); }
+        // Fresh destination only. Finish all checks before the first write.
+        b.pending.settle();
+        attention.apply();
+        indexer.apply();
+        recurrent.apply();
     }
     // every check passed: commit
     b.idx_layout.drop(); // her rows are replaced from the file: a layout she kept named the old ones (allocates nothing)
@@ -695,6 +810,18 @@ static int32_t read_record(llama_persona * persona, const char * path, uint64_t 
     return (int32_t) llama_persona_move::done;
 }
 
+int32_t llama_persona_plan_file(const llama_context * ctx, llama_persona * persona, const char * path, uint64_t generation, llama_persona_storage_plan * plan) {
+    if (!plan) {
+        return (int32_t) llama_persona_move::unsupported;
+    }
+    *plan = {};
+    const llama_memory_t memory = llama_get_memory(ctx);
+    if (!memory) {
+        return (int32_t) llama_persona_move::unsupported;
+    }
+    return read_record(persona, path, generation, memory, nullptr, plan);
+}
+
 int32_t llama_persona_file_storage(const llama_context * ctx, llama_persona * persona, const char * path, uint64_t generation, size_t * bytes) {
     const llama_memory_t memory = llama_get_memory(ctx);
     if (!memory || !bytes) {
@@ -702,6 +829,52 @@ int32_t llama_persona_file_storage(const llama_context * ctx, llama_persona * pe
     }
     *bytes = 0;
     return read_record(persona, path, generation, memory, bytes);
+}
+
+int32_t llama_persona_source_init(const llama_context * ctx, llama_persona * destination,
+        const void * base, size_t bytes, uint32_t rows, llama_persona_source ** out) {
+    if (!out) { return (int32_t) llama_persona_move::unsupported; }
+    *out = nullptr;
+    const auto memory = llama_get_memory(ctx);
+    if (!memory || !destination) { return (int32_t) llama_persona_move::unsupported; }
+    const auto & b = destination->blocks;
+    if (!rows || rows >= b.kv.cells.size() || b.owned || !b.kv.storage.held() || b.kv.storage.pitch ||
+            b.kv.pool_most || b.idx.pool_most || !b.kv.storage.never_lent()) {
+        return (int32_t) llama_persona_move::layout_mismatch;
+    }
+    try {
+        auto saved = std::make_unique<llama_persona_source>();
+        saved->base = base;
+        saved->bytes = bytes;
+        saved->destination = destination;
+        auto & pitch = saved->blocks.kv.storage.pitch;
+        pitch.emplace(rows, llama_persona_view::plane_pitch::use::source_only);
+        const auto extent = memory->persona_extents(pitch);
+        if (!extent.recorded || extent.mapped != bytes || !saved->disjoint(b)) {
+            return (int32_t) llama_persona_move::layout_mismatch;
+        }
+        saved->recorded = extent.recorded;
+        // The existing host wrapper requires void *. Source tensors are never
+        // exposed to a writable stream or wrapped by a device.
+        const auto rc = memory->persona_attach_storage(saved->blocks, const_cast<void *>(base), bytes);
+        if (rc != llama_persona_move::done) { return (int32_t) rc; }
+        *out = saved.release();
+        return (int32_t) llama_persona_move::done;
+    } catch (const std::bad_alloc &) {
+        return (int32_t) llama_persona_move::out_of_memory;
+    }
+}
+
+void llama_persona_source_free(llama_persona_source * source) { delete source; }
+
+int32_t llama_persona_read_expanded(llama_persona * destination, const char * path,
+        uint64_t generation, const llama_persona_source * source) {
+    if (!source || !destination) { return (int32_t) llama_persona_move::unsupported; }
+    try {
+        return read_record(destination, path, generation, nullptr, nullptr, nullptr, source);
+    } catch (const std::bad_alloc &) {
+        return (int32_t) llama_persona_move::out_of_memory;
+    }
 }
 
 int32_t llama_persona_read_file(llama_persona * persona, const char * path, uint64_t generation) {

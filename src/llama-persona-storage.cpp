@@ -191,8 +191,9 @@ llama_persona_move llama_kv_cache::persona_attach_storage(llama_persona_blocks &
     llama_persona_tensors built;
     const storage_shape shape(persona_slot_tensors(), persona_pool(), persona_rows);
     using llama_persona_view::viewing;
-    const viewing how = persona_paged() ? viewing::by_page : persona_by_pointer() ? viewing::whole : viewing::copied;
     const auto pitch = part.storage.pitch;
+    const viewing how = pitch && pitch->role == llama_persona_view::plane_pitch::use::source_only ? viewing::archive :
+                        persona_paged() ? viewing::by_page : persona_by_pointer() ? viewing::whole : viewing::copied;
     const llama_persona_move attached = llama_persona_view::attach(shape.t, base, bytes, how, built, pitch);
     if (attached == llama_persona_move::done) {
         part.storage = split(std::move(built));
