@@ -392,6 +392,14 @@ enum class llama_persona_move {
     lent,               // a cut, a record or a second share reaches rows in pages one stream reads of another's (llama-kv-cache-fork.cpp)
 };
 
+// A kept point's rows in the caller's memory (UNIFIED-PAGING.md, "A kept point is a block"): the tensors' rows lie one
+// after another, each at this boundary, and the bytes between them are zero. One owner of the boundary, for the take
+// that writes them there and the file read that lands them there.
+constexpr size_t llama_persona_kept_align = 64;
+inline size_t llama_persona_kept_span(size_t bytes) {
+    return (bytes + llama_persona_kept_align - 1) / llama_persona_kept_align * llama_persona_kept_align;
+}
+
 // A copy of a bound persona at one of her positions, taken WITHOUT moving her: her recurrent rows (every snapshot
 // group), her recurrent position and rollback index. Her attention KV is not copied: it stays in place, and a rewind
 // cuts it back past the checkpoint's position. So a checkpoint costs her recurrent rows, never her KV (CONTINUUM-ENGINE
