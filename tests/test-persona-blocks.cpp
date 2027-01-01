@@ -1534,11 +1534,56 @@ int main(int argc, char ** argv) {
                     read_header.rs_pend == taken_header.rs_pend && read_header.rs_max == taken_header.rs_max && read_header.has_state == taken_header.has_state,
                     "field for field what the take said, across the write and the read");
         }
+        // what this catches (the M5, 2027-01-01: 158 points read back whole into buffers of their own, 10.5 GB, written
+        // out again at every stop because nothing moved them into her slab): an inline checkpoint read straight into
+        // the caller's memory. The room receives byte for byte what the take wrote there, the handle holds her header
+        // and no rows, and it rewinds her from that room. A room of another length, a file cut short and a refused
+        // generation take nothing and say nothing was written; a header alone reads as ever and leaves the room unused.
+        std::vector<uint8_t> room_back(n_rows + 64, 0xEE);
+        uint8_t * landed = room_back.data() + (64 - (uintptr_t) room_back.data() % 64) % 64;
+        llama_persona_checkpoint * into = llama_persona_checkpoint_init();
+        require(into != nullptr, "a header for the point read into the caller's room");
+        {
+            size_t got = 7;
+            require_move(st(llama_persona_checkpoint_read_file_into(back, inline_file.c_str(), 21, into, landed, n_rows - 64, &got)), llama_persona_move::file_mismatch, "a room of another length");
+            require(got == 0 && llama_persona_checkpoint_pos(into) == -1, "takes nothing and reports nothing written");
+            got = 7;
+            require_move(st(llama_persona_checkpoint_read_file_into(back, inline_file.c_str(), 21, into, landed + 1, n_rows, &got)), llama_persona_move::file_mismatch, "a room off its boundary");
+            require(got == 0 && llama_persona_checkpoint_pos(into) == -1, "takes nothing");
+            got = 7;
+            require_move(st(llama_persona_checkpoint_read_file_into(back, inline_file.c_str(), 22, into, landed, n_rows, &got)), llama_persona_move::file_mismatch, "another stop's generation");
+            require(got == 0 && llama_persona_checkpoint_pos(into) == -1, "takes nothing");
+            const std::string cut = scratch("kept.cut").string();
+            {
+                std::ifstream in(inline_file, std::ios::binary);
+                std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                std::ofstream(cut, std::ios::binary).write(bytes.data(), (std::streamsize) bytes.size() - 1);
+            }
+            got = 7;
+            require(st(llama_persona_checkpoint_read_file_into(back, cut.c_str(), 21, into, landed, n_rows, &got)) != llama_persona_move::done, "a file cut short inside her rows is refused");
+            require(got == 0 && llama_persona_checkpoint_pos(into) == -1, "its header is never published over a partial room");
+            std::remove(cut.c_str());
+            got = 7;
+            require_move(st(llama_persona_checkpoint_read_file_into(back, header.c_str(), 21, into, landed, n_rows, &got)), llama_persona_move::done, "a header alone reads as ever");
+            require(got == 0 && llama_persona_checkpoint_bytes(into) == 0, "with nothing landed in the room");
+            got = 7;
+            require_move(st(llama_persona_checkpoint_read_file_into(back, inline_file.c_str(), 21, into, landed, n_rows, &got)), llama_persona_move::done, "her inline rows into the caller's room");
+            require(got == n_rows, "every row landed");
+            require(llama_persona_checkpoint_bytes(into) == 0, "the handle holds her header and no rows of its own");
+            require(memcmp(landed, rows, n_rows) == 0, "byte for byte what the take wrote into a room, the bytes between tensors included");
+            llama_persona_checkpoint_header into_header = {};
+            require_move(st(llama_persona_checkpoint_header_of(into, &into_header)), llama_persona_move::done, "it says its header");
+            require(into_header.pos == taken_header.pos && into_header.rs_pos == taken_header.rs_pos && into_header.rs_idx == taken_header.rs_idx &&
+                    into_header.rs_pend == taken_header.rs_pend && into_header.rs_max == taken_header.rs_max && into_header.has_state == taken_header.has_state,
+                    "the header the take said");
+        }
         llama_memory_clear(llama_get_memory(f.ctx), true);
         require_move(st(llama_persona_bind(f.ctx, 0, back)), llama_persona_move::done, "she binds from her record");
         require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, restored)), llama_persona_move::layout_mismatch, "a header alone never rewinds her");
+        require_move(st(llama_persona_checkpoint_rewind(f.ctx, 0, 0xA, 1, into)), llama_persona_move::layout_mismatch, "nor one whose rows were read into a room");
         require(f.pos_max(0) == f.n_prompt, "the refusal leaves her as she was");
-        require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, restored, rows, n_rows)), llama_persona_move::done, "paired with her rows it rewinds her");
+        require_move(st(llama_persona_checkpoint_rewind_from(f.ctx, 0, 0xA, 1, into, landed, n_rows)), llama_persona_move::done, "paired with the rows read from her file it rewinds her");
+        llama_persona_checkpoint_free(into);
         require(f.pos_max(0) == f.n_prompt - 1, "what she held past it is cut");
         require_identical("a different continuation after a restart, rows from the caller's memory", in_place, f.decode_one(0, other, f.n_prompt));
         llama_persona_checkpoint_free(restored);

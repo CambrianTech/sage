@@ -51,26 +51,20 @@ llama_persona_move llama_context::persona_rewind(llama_seq_id seq_id, const llam
 // A kept point's rows in the caller's memory (UNIFIED-PAGING.md, "A kept point is a block"). The tensors' rows lie one
 // after another in it, each at a 64-byte boundary; the handle views them only for the length of the call, so it holds
 // her header and no pointer into a slab that may move after.
-static const size_t persona_kept_align = 64;
-
-static size_t persona_kept_span(size_t bytes) {
-    return (bytes + persona_kept_align - 1) / persona_kept_align * persona_kept_align;
-}
-
 // View `at` as the checkpoint's rows, tensor by tensor. False, viewing nothing, unless `len` is exactly their bytes.
 static bool persona_kept_bind(const std::vector<size_t> & spans, std::vector<llama_persona_rows> & rows, uint8_t * at, size_t len) {
     size_t total = 0;
     for (size_t bytes : spans) {
-        total += persona_kept_span(bytes);
+        total += llama_persona_kept_span(bytes);
     }
-    if (at == nullptr || len != total || (uintptr_t) at % persona_kept_align != 0) {
+    if (at == nullptr || len != total || (uintptr_t) at % llama_persona_kept_align != 0) {
         return false;
     }
     rows.resize(spans.size());
     size_t off = 0;
     for (size_t i = 0; i < spans.size(); ++i) {
         rows[i].bind(at + off, spans[i]); // a checkpoint's rows queue no copies of their own: nothing to settle
-        off += persona_kept_span(spans[i]);
+        off += llama_persona_kept_span(spans[i]);
     }
     return true;
 }
@@ -85,7 +79,7 @@ static bool persona_kept_whole(const std::vector<size_t> & spans, const std::vec
         if (spans[i] > 0 && (!rows[i].bound() || rows[i].data() != at + off || rows[i].size() != spans[i])) {
             return false;
         }
-        off += persona_kept_span(spans[i]);
+        off += llama_persona_kept_span(spans[i]);
     }
     return true;
 }
@@ -116,7 +110,7 @@ size_t llama_context::persona_checkpoint_rows_bytes() const {
     }
     size_t total = 0;
     for (size_t bytes : spans) {
-        total += persona_kept_span(bytes);
+        total += llama_persona_kept_span(bytes);
     }
     return total;
 }
@@ -142,7 +136,7 @@ llama_persona_move llama_context::persona_checkpoint_into(llama_seq_id seq_id, l
     if (whole) {
         size_t off = 0;
         for (size_t bytes : spans) { // the bytes between tensors are part of what is kept and saved: never left as found
-            const size_t span = persona_kept_span(bytes);
+            const size_t span = llama_persona_kept_span(bytes);
             memset(dst + off + bytes, 0, span - bytes);
             off += span;
         }

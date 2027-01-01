@@ -1315,6 +1315,13 @@ extern "C" {
     // read leaves `out` holding nothing taken. 0 when done, else a status for llama_persona_status_name.
     LLAMA_API int32_t llama_persona_checkpoint_write_file(const struct llama_persona * persona, const struct llama_persona_checkpoint * checkpoint, const char * path, uint64_t generation);
     LLAMA_API int32_t llama_persona_checkpoint_read_file(struct llama_persona * persona, const char * path, uint64_t generation, struct llama_persona_checkpoint * out);
+    // The same read with her rows landed in the caller's memory (an extent of her slab) in place of buffers of the
+    // handle's own: `dst` is llama_persona_checkpoint_rows_bytes long and 64-byte aligned, and receives exactly what
+    // llama_persona_checkpoint_take_into would have written, straight from the file. `written` is `len` when her rows
+    // landed there and `out` holds her header alone (it rewinds by llama_persona_checkpoint_rewind_from), and 0 when
+    // the file holds none to land (a header alone, a point with no recurrent state): `out` is then as the plain read
+    // leaves it and `dst` was not written. A refused read leaves nothing taken and `dst` not to be kept.
+    LLAMA_API int32_t llama_persona_checkpoint_read_file_into(struct llama_persona * persona, const char * path, uint64_t generation, struct llama_persona_checkpoint * out, uint8_t * dst, size_t len, size_t * written);
 
     // Her blocks move only under her owner (the persona and epoch she was made for): a completed save stamps them; a
     // load of blocks stamped by another persona or another epoch of her returns wrong_owner before anything is

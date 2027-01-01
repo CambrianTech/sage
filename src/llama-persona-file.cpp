@@ -789,7 +789,49 @@ static int32_t checkpoint_write_file(const llama_persona * persona, const llama_
     return finish_write(b, w, publication, tmp, path);
 }
 
-static int32_t checkpoint_read_file(llama_persona * persona, const char * path, uint64_t generation, llama_persona_checkpoint * out) {
+// Where a read lands her rows when the caller keeps them (llama_persona_checkpoint_read_file_into): `len` bytes at `at`,
+// and whether they landed there.
+struct kept_room {
+    uint8_t * at;
+    size_t    len;
+    bool      landed = false;
+};
+
+// Her inline rows read from the file straight into the caller's memory, in the layout a take writes there (each
+// tensor's rows at the kept boundary, zero between): no buffer of the handle's own exists at any point. Every length
+// is this memory's geometry, never one the file claims, and the room is exactly their spans or nothing is read. A
+// file cut short leaves `room` partly written and is refused: the caller keeps the room only on `done`.
+static bool read_kept(reader & r, const std::vector<size_t> & geometry, kept_room & room, uint32_t & rs_pend, uint32_t & rs_max) {
+    size_t total = 0;
+    for (size_t bytes : geometry) {
+        total += llama_persona_kept_span(bytes);
+    }
+    if (room.at == nullptr || room.len != total || (uintptr_t) room.at % llama_persona_kept_align != 0) {
+        return false;
+    }
+    rs_pend = r.get<uint32_t>();
+    rs_max  = r.get<uint32_t>();
+    const uint32_t n = r.get<uint32_t>();
+    if (!r.ok || n != geometry.size()) {
+        return false;
+    }
+    size_t off = 0;
+    for (size_t bytes : geometry) {
+        if (r.get<uint64_t>() != bytes || !r.ok) {
+            return false;
+        }
+        r.ok = bytes == 0 || std::fread(room.at + off, 1, bytes, r.f) == bytes;
+        if (!r.ok) {
+            return false;
+        }
+        const size_t span = llama_persona_kept_span(bytes);
+        memset(room.at + off + bytes, 0, span - bytes);
+        off += span;
+    }
+    return true;
+}
+
+static int32_t checkpoint_read_file(llama_persona * persona, const char * path, uint64_t generation, llama_persona_checkpoint * out, kept_room * room) {
     auto & b = persona->blocks;
     auto & c = out->blocks;
     c.taken = false; // a refused read leaves nothing taken, never a stale checkpoint
@@ -842,6 +884,13 @@ static int32_t checkpoint_read_file(llama_persona * persona, const char * path, 
         if (!has_state || !r.ended()) {
             return std::ferror(f) ? io_failed(b, LLAMA_PERSONA_IO_READ, errno) : mismatch;
         }
+    // her rows into the caller's room: a stateful point written in the current record format. One of the first format
+    // (its one migration) or with no state is read as ever and the room is left unused.
+    } else if (room != nullptr && has_state && version >= 2) {
+        if (!read_kept(r, b.geometry.rs_bytes, *room, rs_pend, rs_max)) {
+            return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
+        }
+        room->landed = true;
     // the record's format each checkpoint version follows: 1 was written beside records 1-3, 2 and 3 beside 4
     } else if (!read_recurrent(r, version >= 2 ? 4 : 3, has_state, b.geometry.rs_bytes, rs_rows, rs_pend, rs_max)) {
         return r.ok ? mismatch : io_failed(b, LLAMA_PERSONA_IO_READ, r.os_error());
@@ -881,7 +930,22 @@ int32_t llama_persona_checkpoint_write_file(const llama_persona * persona, const
 
 int32_t llama_persona_checkpoint_read_file(llama_persona * persona, const char * path, uint64_t generation, llama_persona_checkpoint * out) {
     try {
-        return checkpoint_read_file(persona, path, generation, out);
+        return checkpoint_read_file(persona, path, generation, out, nullptr);
+    } catch (const std::bad_alloc &) {
+        out->blocks.taken = false;
+        return (int32_t) llama_persona_move::out_of_memory;
+    }
+}
+
+int32_t llama_persona_checkpoint_read_file_into(llama_persona * persona, const char * path, uint64_t generation, llama_persona_checkpoint * out, uint8_t * dst, size_t len, size_t * written) {
+    *written = 0;
+    try {
+        kept_room room { dst, len };
+        const int32_t read = checkpoint_read_file(persona, path, generation, out, &room);
+        if (read == (int32_t) llama_persona_move::done && room.landed) {
+            *written = len;
+        }
+        return read;
     } catch (const std::bad_alloc &) {
         out->blocks.taken = false;
         return (int32_t) llama_persona_move::out_of_memory;
